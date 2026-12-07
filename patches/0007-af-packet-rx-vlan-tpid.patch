@@ -1,0 +1,51 @@
+Problem: an af_packet interface receives an 802.1ad (0x88a8) frame as 802.1Q, because af-packet-input rebuilds the tag the kernel stripped with a fixed 0x8100; the frame then misses its dot1ad sub-interface and is dropped by ethernet-input as "unknown vlan".
+Fix: take the tag's ethertype from the ring header's tp_vlan_tpid when the kernel marks it valid (TP_STATUS_VLAN_TPID_VALID), in both the TPACKET_V3 and the TPACKET_V2 receive paths; 0x8100 as before otherwise.
+Upstream: not submitted: found 2026-11-30 in the lab on a dot1ad sub-interface of a host-interface; to be proposed on gerrit after checking master for the same code.
+Upstream-Status: local-only
+
+--- a/src/plugins/af_packet/node.c
++++ b/src/plugins/af_packet/node.c
+@@ -122,6 +122,22 @@
+   return s;
+ }
+ 
++/*
++ * The ethertype of the tag the kernel stripped from a received frame,
++ * in network order. The kernel reports the tag's TPID beside its TCI
++ * and marks it valid in tp_status; a status without the flag, or
++ * headers that predate it, is taken as 802.1Q as before.
++ */
++always_inline u16
++af_packet_rx_vlan_type (u32 tp_status, u16 tp_vlan_tpid)
++{
++#ifdef TP_STATUS_VLAN_TPID_VALID
++  if (PREDICT_TRUE (tp_status & TP_STATUS_VLAN_TPID_VALID))
++    return clib_host_to_net_u16 (tp_vlan_tpid);
++#endif
++  return clib_host_to_net_u16 (ETHERNET_TYPE_VLAN);
++}
++
+ always_inline void
+ buffer_add_to_chain (vlib_buffer_t *b, vlib_buffer_t *first_b,
+ 		     vlib_buffer_t *prev_b, u32 bi)
+@@ -379,8 +395,8 @@
+ 			  vlan->priority_cfi_and_id =
+ 			    clib_host_to_net_u16 (tph->hv1.tp_vlan_tci);
+ 			  vlan->type = eth->type;
+-			  eth->type =
+-			    clib_host_to_net_u16 (ETHERNET_TYPE_VLAN);
++			  eth->type = af_packet_rx_vlan_type (
++			    tph->tp_status, tph->hv1.tp_vlan_tpid);
+ 			  vlan_len = sizeof (ethernet_vlan_header_t);
+ 			  bytes_copied = sizeof (ethernet_header_t);
+ 			}
+@@ -633,7 +649,8 @@
+ 		      vlan->priority_cfi_and_id =
+ 			clib_host_to_net_u16 (tph->tp_vlan_tci);
+ 		      vlan->type = eth->type;
+-		      eth->type = clib_host_to_net_u16 (ETHERNET_TYPE_VLAN);
++		      eth->type = af_packet_rx_vlan_type (tph->tp_status,
++							  tph->tp_vlan_tpid);
+ 		      vlan_len = sizeof (ethernet_vlan_header_t);
+ 		      bytes_copied = sizeof (ethernet_header_t);
+ 		    }

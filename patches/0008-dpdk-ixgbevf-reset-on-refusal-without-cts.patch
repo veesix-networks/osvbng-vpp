@@ -1,0 +1,93 @@
+Problem: an Intel VF can miss its PF's reset for good. A Linux ixgbe PF that resets refuses every VF request but a VF reset and says so with one mailbox control message, never sent again; DPDK's ixgbevf raises RTE_ETH_EVENT_INTR_RESET from that message alone (patch 0004 restarts the port on it). The message is lost when it meets a request of the VF's in the mailbox, the PF's write failing on the VF's lock or its refusal of the request overwriting it, and a BNG makes exactly such a request at that moment: the link event that comes with the reset moves a resilience group, which adds or removes its virtual MAC on the VF. The VF then reads its link up, has no filters, and has every later request refused (seen on an X520 as a group that could not go active on a member whose port looked healthy; reproduced by keeping the VF busy on its mailbox while the PF pings it).
+Fix: a DPDK patch in VPP's external build. The refusal is the only message a PF sends without clear-to-send, so a reply without it marks the VF and the next link update, which the dpdk plugin polls, raises the reset event the control message would have. A VF start clears the mark.
+Upstream: not submitted: worth proposing to dpdk.org against net/ixgbe, where the event has the same single point of failure.
+Upstream-Status: local-only
+
+diff --git a/build/external/patches/dpdk_26.03/0001-net-ixgbe-ask-for-a-VF-reset-when-the-PF-answers-with.patch b/build/external/patches/dpdk_26.03/0001-net-ixgbe-ask-for-a-VF-reset-when-the-PF-answers-with.patch
+new file mode 100644
+index 0000000..3bc3ac4
+--- /dev/null
++++ b/build/external/patches/dpdk_26.03/0001-net-ixgbe-ask-for-a-VF-reset-when-the-PF-answers-with.patch
+@@ -0,0 +1,82 @@
++net/ixgbe: ask for a VF reset when the PF answers without clear-to-send
++
++A PF that reset refuses every VF request but a reset, and tells the VF
++with one control message that it does not send again. The message is
++lost when it meets a request of the VF's in the mailbox: the PF's write
++fails on the VF's lock, or its refusal of the request overwrites it.
++ixgbevf_mbx_process then never raises RTE_ETH_EVENT_INTR_RESET, the VF
++reads its link up and every request it makes is refused from then on.
++
++The refusal is the one message a PF sends without clear-to-send, so a
++reply without it marks the VF, and the next link update raises the
++event the control message would have. A VF start clears the mark.
++
++---
++--- a/drivers/net/intel/ixgbe/base/ixgbe_mbx.h
+++++ b/drivers/net/intel/ixgbe/base/ixgbe_mbx.h
++@@ -39,6 +39,8 @@ struct ixgbe_mbx_info {
++ 	u32 usec_delay;
++ 	u32 vf_mailbox;
++ 	u16 size;
+++	/* VF: the PF answered a request without clear-to-send */
+++	bool lost_cts;
++ };
++ 
++ #define IXGBE_VFMAILBOX_SIZE	16 /* 16 32 bit words - 64 bytes */
++--- a/drivers/net/intel/ixgbe/base/ixgbe_vf.c
+++++ b/drivers/net/intel/ixgbe/base/ixgbe_vf.c
++@@ -305,7 +305,19 @@ STATIC s32 ixgbevf_write_msg_read_ack(st
++ 	if (retval)
++ 		return retval;
++ 
++-	return ixgbe_poll_mbx(hw, retmsg, size, 0);
+++	retval = ixgbe_poll_mbx(hw, retmsg, size, 0);
+++
+++	/*
+++	 * A PF that reset refuses every request but a VF reset, and its
+++	 * refusal is the only message it sends without clear-to-send. The
+++	 * control message that announces the reset is sent once and is lost
+++	 * when it meets a request of ours in the mailbox, so this reply can
+++	 * be the only notice the VF gets.
+++	 */
+++	if (!retval && !(retmsg[0] & IXGBE_VT_MSGTYPE_CTS))
+++		hw->mbx.lost_cts = true;
+++
+++	return retval;
++ }
++ 
++ /**
++--- a/drivers/net/intel/ixgbe/ixgbe_ethdev.c
+++++ b/drivers/net/intel/ixgbe/ixgbe_ethdev.c
++@@ -4476,6 +4476,21 @@ ixgbe_dev_link_update(struct rte_eth_dev
++ static int
++ ixgbevf_dev_link_update(struct rte_eth_dev *dev, int wait_to_complete)
++ {
+++	struct ixgbe_hw *hw = IXGBE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
+++
+++	/*
+++	 * The PF refused a request for want of a VF reset and its control
+++	 * message did not arrive (ixgbevf_write_msg_read_ack): ask for the
+++	 * reset here, as ixgbevf_mbx_process does for the message.
+++	 */
+++	if (hw->mbx.lost_cts && !hw->adapter_stopped) {
+++		hw->mbx.lost_cts = false;
+++		PMD_DRV_LOG(ERR, "The PF answered without clear-to-send: "
+++			    "asking for a reset");
+++		rte_eth_dev_callback_process(dev, RTE_ETH_EVENT_INTR_RESET,
+++					     NULL);
+++	}
+++
++ 	return ixgbe_dev_link_update_share(dev, wait_to_complete, 1);
++ }
++ 
++@@ -5539,6 +5554,9 @@ ixgbevf_dev_start(struct rte_eth_dev *de
++ 
++ 	hw->mac.get_link_status = true;
++ 
+++	/* the reset above is what a refusal before it asked for */
+++	hw->mbx.lost_cts = false;
+++
++ 	/* negotiate mailbox API version to use with the PF. */
++ 	ixgbevf_negotiate_api(hw);
++ 

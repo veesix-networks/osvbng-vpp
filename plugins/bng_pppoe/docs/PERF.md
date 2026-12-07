@@ -1,0 +1,147 @@
+# bng_pppoe Clocks/Packet baseline
+
+Measured 2026-10-18 with `PERF_SCENARIO=pppoe-baseline.sh make
+vpp-perf` (method and validity limits: perf/README.md). Release build,
+VPP v26.06, containerized main thread on the dev workstation: numbers
+are same-box relative, never absolute. This is the "before" for every
+future change to this plugin; there is no earlier number because the
+plugin is new (ADR 0034: not a port of the upstream or v0 plugin).
+
+| scenario | paced 50kpps (clk/pkt, vec 1) | saturated (clk/pkt, vec 256) |
+| - | - | - |
+| decap: bng-pppoe-input, IPv4 of a programmed session | 100 | 23.7 |
+| spoofed: bng-pppoe-input, IPv4 from a wrong source, dropped | 94.5 | 21.2 |
+| encap: bng-pppoe-encap4, IPv4 routed to the client | 110 | 17.8 |
+
+The scenario also captures encapsulated frames leaving pg0 and checks
+their bytes at rfc2516's offsets, because the first lab run found the
+rewrite copy running into the IP header while every counter looked
+right; a counter is not a proof of the bytes.
+
+Context nodes at saturation for scale, same runs: ethernet-input 9.48,
+bng-punt-pppoe-sess 2.59, ip4-input 10.4, ip4-lookup 12.6, pg0-output
+2.73.
+
+Reading it:
+
+- The decap number is the bihash lookup, the header checks, the
+  source compare, the advance and the per-session counter, at 300 byte
+  frames. The spoofed drop is the same path without the counter and
+  the advance, which is what the difference says it costs.
+- The encap number is the session line load, the TTL and MRU checks,
+  the 32 byte rewrite copy and the LENGTH write; the DPO resolution
+  itself is in ip4-lookup's number, where a normal adjacency would also
+  be.
+- Memory: main heap flat across the three scenarios (255.89m populated
+  of 512m before and after); nothing on either path allocates.
+- The echo path is control-plane rate and is not measured; the
+  scenario proves it functionally instead (an Echo-Request answered,
+  requests generated on the interval, the miss count reaching the limit
+  with the event counted, a backup interface answering nothing and
+  holding the count at zero).
+
+Follow-up measurement owed: session add and delete under VPP's API
+barrier at storm rates (adds per second with workers forwarding), which
+decides whether the mp-safe handler with a preallocated pool is needed.
+
+## IPv6 (ADR 0042 amendment)
+
+Measured 2026-10-25 with `PERF_SCENARIO=pppoe6-baseline.sh make
+vpp-perf`, same box and method. The IPv4 scenarios above were re-run on
+this build and stayed within same-box noise of their baselines (decap
+98.1/23.9, spoofed 96.8/22.4, encap 108/17.5), so the second cache line
+and the added branches cost the IPv4 path nothing measurable.
+
+| scenario | paced 50kpps (clk/pkt, vec 1) | saturated (clk/pkt, vec 256) |
+| - | - | - |
+| forward6: bng-pppoe-input, IPv6 from the SLAAC /64 of a session | 105 | 25.5 |
+| forward6-pd: bng-pppoe-input, IPv6 from inside the delegated prefix | 106 | 27.7 |
+| spoofed6: bng-pppoe-input, IPv6 from a source outside every prefix, dropped | 106 | 27.9 |
+| encap6: bng-pppoe-encap6, IPv6 routed to the client | 122 | 17.9 |
+
+Reading it:
+
+- The decap6 saturated number is the bihash lookup, the second-line
+  prefetch, the source-scope test and the masked prefix compares, and
+  the advance; it sits just above the IPv4 decap because the prefix
+  compare is three masked tests on the second line rather than one /32
+  equality on the first. The forward6-pd and spoofed6 numbers are the
+  same path reaching the delegated-prefix compare and the all-miss drop.
+- The encap6 number is the session line load, the hop limit and MRU
+  checks, the rewrite copy with the 0x0057 patch and the LENGTH write;
+  the DPO resolution is in ip6-lookup's number as a normal adjacency
+  would be.
+- The shows prove the rest functionally (the rig asserts nothing): an
+  oversized packet drawing ICMPv6 Packet Too Big and never a fragment,
+  a link-local source to a global destination dropped `ip6 off link`,
+  and a DHCPv6 datagram to UDP 547 punted as PPPOE_SESSION.
+- The RA, the NA and the in-band DHCPv6 exchange on the wire are proven
+  by the osvbng lab's Robot suites (tests/07, 10 there), as the IPv4
+  echo rule is.
+
+## The MSS clamp (ADR 0043)
+
+Measured 2026-10-25 with `PERF_SCENARIO=pppoe-baseline.sh make vpp-perf`
+and the IPv6 scenario, same box and method, the session programmed with
+`mss 1452 1432` so every data packet takes the clamp's per-packet test
+(the protocol compare, then the SYN flag for TCP). Two runs of the IPv4
+scenario, one of the IPv6; the saturated column is the one to read.
+
+| scenario | before (clk/pkt, vec 256) | after, run 1 | after, run 2 |
+| - | - | - | - |
+| decap: bng-pppoe-input, IPv4 UDP of a session | 23.7 | 25.6 | 25.5 |
+| spoofed: bng-pppoe-input, dropped before the session line | 21.2 | 23.2 | 23.4 |
+| syn: bng-pppoe-input, every frame a TCP SYN with MSS 65535, clamped | - | 37.0 | 37.0 |
+| encap: bng-pppoe-encap4, IPv4 UDP to the client | 17.8 | 17.0 | 17.4 |
+| forward6: bng-pppoe-input, IPv6 from the SLAAC /64 | 25.5 | 27.5 | - |
+| forward6-pd: bng-pppoe-input, IPv6 from the delegated prefix | 27.7 | 30.9 | - |
+| spoofed6: bng-pppoe-input, dropped at the prefix compare | 27.9 | 27.8 | - |
+| encap6: bng-pppoe-encap6, IPv6 to the client | 17.9 | 17.9 | - |
+
+Reading it:
+
+- The input paths read about two clocks higher than the October 18
+  baseline, the spoofed drop included, which never reaches the clamp
+  (it leaves at the source compare, before any mss field is read). A
+  move the clamp cannot explain is this build's code layout, not the
+  clamp; the clamp's own cost on a non-SYN packet is the protocol
+  compare against a header already loaded and one u16 read from the
+  session line already loaded, bounded by the difference between the
+  decap and the spoofed moves, under a clock. The encap paths are flat
+  or lower on both runs.
+- The SYN path is the clamp's real cost and the rare one: 37.0 against
+  the 25.5 decap, so 11.5 clocks per SYN for the option walk (one
+  option here), the unaligned MSS store and the incremental checksum
+  fold. A connection pays it twice, once per direction, and never
+  again; "TCP SYN MSS clamped" counted every frame of the stream
+  (168985600 of 168985600 at saturation).
+- The shows prove the mechanism in the rig (the rig asserts nothing):
+  `show bng_pppoe sessions` prints `mss 1452 1432` on the circuit line,
+  and the counter names the rewrite. The values on the wire are proven
+  by the osvbng lab (tests/08, 10 there) with a raw SYN read on the far
+  side.
+
+## The bridge member (2.2)
+
+Measured 2026-12-04 with `pppoe-baseline.sh` and `pppoe6-baseline.sh`,
+once on main and once on the build that adds the bridge member, back
+to back on the same box. The input node tests one session flag before
+its IPv4 branch; the session line moved the owner ahead of a union of
+the MSS pair and the bridge index, so it did not grow. The budget is
+five clocks on every row.
+
+| scenario (saturated, clk/pkt) | before | after |
+| - | - | - |
+| decap: bng-pppoe-input, IPv4 UDP of a session | 28.2 | 28.3 |
+| spoofed: dropped before the session line | 34.6 | 35.8 |
+| syn: every frame clamped | 38.8 | 40.0 |
+| encap: bng-pppoe-encap4 | 20.5 | 20.2 |
+| forward6: IPv6 from the SLAAC /64 | 29.8 | 31.1 |
+| forward6-pd: IPv6 from the delegated prefix | 32.8 | 34.1 |
+| spoofed6: dropped at the prefix compare | 91.0 | 90.5 |
+| encap6: bng-pppoe-encap6 | 21.5 | 21.4 |
+
+Every row is inside the budget. The absolute figures are higher than
+October's on both builds, main included, so the box and the toolchain
+moved, not this path. The bridged path itself is measured in
+bng_l2tp's PERF.md.

@@ -1,0 +1,29 @@
+# Copyright 2026 The osvbng Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Headers, naming, style and sign-off only, on a hosted runner with no
+# secrets, so a fork's pull request never reaches the project's hosts.
+# VPP and the plugins are built on the designated build host, never
+# here.
+
+name: ci
+on:
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: make check
+      # Every commit of a pull request is signed off (the Developer
+      # Certificate of Origin, the project's contribution rule).
+      - name: DCO sign-off
+        if: github.event_name == 'pull_request'
+        run: scripts/dco-check.sh "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"

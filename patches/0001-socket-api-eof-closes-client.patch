@@ -1,0 +1,29 @@
+Problem: a binary API client that closes its socket can leave VPP's main thread spinning on the closed descriptor, with the CLI and every other API client unserved, because read returning 0 (peer closed) is only acted on when errno is not EAGAIN, and errno may hold EAGAIN from an earlier non-blocking read on another descriptor; a routing stack's netlink traffic makes that the common state.
+Upstream: not submitted: found 2026-10-23 in the lab, to be proposed on gerrit against master, which carries the same code
+Upstream-Status: local-only
+
+--- a/src/vlibmemory/socket_api.c
++++ b/src/vlibmemory/socket_api.c
+@@ -286,12 +286,19 @@
+ 
+   if (n <= 0)
+     {
+-      if (errno != EAGAIN)
++      /*
++       * read returns 0 when the peer closed the socket and leaves errno
++       * alone, so errno may still hold EAGAIN from an earlier
++       * non-blocking read on another descriptor. Only n < 0 with EAGAIN
++       * means "no data yet"; a closed peer must end the registration,
++       * or the descriptor stays readable forever and the main loop
++       * spins on it, serving no other client and no CLI.
++       */
++      if (n == 0 || errno != EAGAIN)
+ 	{
+-	  /* Severe error, close the file. */
++	  /* Peer closed or severe error, close the file. */
+ 	  vl_socket_request_remove_reg_index (reg_index);
+ 	}
+-      /* EAGAIN means we do not close the file, but no data to process anyway. */
+       return 0;
+     }
+ 

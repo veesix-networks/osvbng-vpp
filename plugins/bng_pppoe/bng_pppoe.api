@@ -1,0 +1,528 @@
+/*
+ * Copyright 2026 The osvbng Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * bng_pppoe: PPPoE session forwarding (rfc2516 section 4) with the LCP
+ * echo offload of TR-459 R-106 to R-108. A control plane programs each
+ * session it negotiated: the frame identity (session id, the two MACs,
+ * the encapsulation), the client's address and VRF, the MRU, and the
+ * echo parameters with both magic numbers. The plugin forwards, answers
+ * and generates echoes, and reports a keepalive timeout as an event; it
+ * never ends a session on its own (TR-459 4.5.39: the control plane
+ * deletes). A session names its group and which groups are in backup
+ * is the control plane's to say, per group (TR-459 4.4.3, R-108).
+ */
+
+option version = "2.2.0";
+import "vnet/interface_types.api";
+import "vnet/ethernet/ethernet_types.api";
+import "vnet/ip/ip_types.api";
+import "plugins/bng_qos/bng_qos_types.api";
+
+/** \brief What this plugin implements. Asked before a control plane
+    relies on a behavior; the keepalive offload is advertised from here.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_pppoe_capabilities_get
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief Plugin capabilities
+    @param context - sender context, to match reply w/ request
+    @param retval - 0 on success
+    @param api_version - this API's major.minor as (major << 16 | minor)
+    @param lcp_echo_offload - echoes generated, answered and verified in
+           the dataplane per session, with a keepalive event on failure
+    @param ipv4 - IPv4 sessions forwarded
+    @param ipv6 - IPv6 sessions forwarded: SLAAC, DHCPv6 and the
+           delegated prefix over PPP (ADR 0042 amendment)
+    @param mss_clamp - the TCP MSS option of a SYN crossing a session is
+           lowered to the per-session, per-family value given at the
+           add, in both directions (ADR 0043)
+    @param max_sessions - sessions this instance is sized for
+    @param replace - (1.4) a session add naming a programmed session is
+           its new shape in that one call, and a delete of an absent
+           session succeeds
+    @param framed_routes - (1.5) the add takes prefixes of either family
+           routed to the session beside its own addresses (RADIUS
+           Framed-Route and Framed-IPv6-Route, rfc2865 5.22, rfc3162
+           2.5), and the filter admits a source inside one of them
+    @param qos_policer - (1.6) the add takes a policer per direction
+           (bng_qos_types.api) that the input node applies to a
+           session's IP packets after the source check and the encap
+           nodes before the rewrite, on the session's owner worker,
+           rewritten in place by a re-add; false when bng_qos or VPP's
+           policer plugin is not loaded, and then an add naming a
+           policer is refused with VNET_API_ERROR_FEATURE_DISABLED
+    @param qos_scheduler - (1.7) the add takes a downstream scheduler
+           (bng_qos_types.api bng_qos_scheduler) that the encap nodes
+           queue into after the rewrite on the session's owner worker,
+           bng_qos's dequeue node sending what its shaper releases;
+           rewritten in place by a re-add; false when bng_qos is not
+           loaded, and then an add naming a scheduler is refused with
+           VNET_API_ERROR_FEATURE_DISABLED
+    @param qos_hierarchy - (1.8) a shaped session on a port that
+           carries a bng_qos port tree (bng_qos.api bng_qos_port_set)
+           is queued and sent on the tree's owner worker under the
+           port's and its S-VLAN group's shapers, attached by the
+           circuit's outer tag with nothing on the add; false when
+           bng_qos is not loaded
+    @param owner_by_address - (1.9) a session with an IPv4 address is
+           owned by the worker bng_qos's rule picks for a hash of its
+           table and address (the seed the cgnat plugin uses for the
+           mapping of that address, so a NAT subscriber's policer and
+           translation share a worker and its upstream takes one hop,
+           osvbng ADR 0062 point 5); a session without one by the index
+           as before; a re-add that gives a session its IPv4 address
+           (IPCP completing after IPv6CP) moves it, with its scheduler,
+           to the address's owner. False when bng_qos is not loaded
+    @param fragments - (1.9) a downstream IPv4 packet over the peer's
+           MRU with DF clear is fragmented and each fragment
+           encapsulated (rfc1812 4.2.2.7); with DF set it draws
+           Fragmentation Needed as before
+    @param group_gate - (2.0) a session names its group at the add and
+           the backup gate is per group (bng_pppoe_group_set_backup):
+           sessions of one port in different groups are gated apart
+           (TR-459 4.4.8) and a group leaving backup announces its own
+           sessions. The per-interface gate of 1.x is gone
+    @param l2tp_bridge - (2.2) a session can be handed off to an L2TP
+           tunnel (the add's l2tp_bridged): every PPP frame of it, LCP
+           included, goes to bng_l2tp's bridge node and what the tunnel
+           delivers for it leaves through this plugin's
+           bng-pppoe-bridge-encap, with the session's policers and
+           scheduler applied to the IP it carries. False when bng_l2tp
+           is not loaded, and then such an add is refused with
+           VNET_API_ERROR_FEATURE_DISABLED
+*/
+define bng_pppoe_capabilities_get_reply
+{
+  u32 context;
+  i32 retval;
+  u32 api_version;
+  bool lcp_echo_offload;
+  bool ipv4;
+  bool ipv6;
+  bool mss_clamp;
+  u32 max_sessions;
+  bool replace;
+  bool framed_routes;
+  bool qos_policer;
+  bool qos_scheduler;
+  bool qos_hierarchy;
+  bool owner_by_address;
+  bool fragments;
+  bool group_gate;
+  bool l2tp_bridge;
+};
+
+/** \brief Program one PPPoE session
+    The session is identified by the client MAC and the session id
+    (rfc2516 section 4). Downstream frames are built from local_mac,
+    client_mac, the tags given here and the session id; upstream IPv4
+    is looked up in vrf_id after the source address is checked against
+    client_ip4. With echo_enabled the plugin sends an Echo-Request every
+    echo_interval seconds carrying tx_magic, answers the peer's
+    Echo-Requests with tx_magic, verifies received echoes against
+    rx_magic when it is not zero, and raises a keepalive event after
+    echo_max_missed intervals without a valid echo from the peer;
+    without it every LCP frame of the session is punted.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param session_id - PPPoE SESSION_ID, host order
+    @param client_mac - the peer's MAC
+    @param local_mac - the MAC this session answers from
+    @param encap_sw_if_index - the interface the session was learnt on;
+           frames leave on its hardware port with the tags below
+    @param outer_vlan - outer tag, 0 for untagged
+    @param inner_vlan - inner tag, 0 for a single tag
+    @param outer_tpid - outer TPID, 0 for 0x8100
+    @param client_ip4 - the address the peer sends from and is routed
+           to, 0.0.0.0 for a session with no IPv4 (an IPv6-only or
+           not-yet-addressed link)
+    @param slaac_prefix - the SLAAC prefix the peer forms its addresses
+           in, a /64, routed to this session and admitted as a source
+           (rfc5072 sec 5); the unspecified prefix for none
+    @param delegated_prefix - the IA_PD prefix routed to the
+           subscriber's network at its own length; length 0 for none
+    @param client_ip6 - the IA_NA /128 the peer was assigned; :: none
+    @param client_ll - the peer's link-local (the RA destination and
+           the dump), never a lookup
+    @param vrf_id - the table the client is routed in, both families
+    @param ppp_mtu - the peer's MRU: the largest IP packet sent downstream
+    @param echo_enabled - run the echo offload for this session
+    @param echo_interval - seconds between Echo-Requests
+    @param echo_max_missed - intervals without a valid echo before the event
+    @param tx_magic - our LCP Magic-Number, zero when none was negotiated
+    @param rx_magic - the peer's, zero to verify nothing
+    @param mss4 - the TCP MSS clamp for IPv4 SYNs of this session, both
+           directions: an MSS option above it is lowered to it, one at or
+           below it is left alone, a SYN without one is not given one
+           (rfc9293 3.2, 3.7.1; rfc879 sec 3); 0 clamps nothing
+    @param mss6 - the same for IPv6; a SYN behind an extension header is
+           not inspected
+    @param n_framed_routes - (1.5) how many framed routes follow, at
+           most 16
+    @param framed_routes - prefixes of either family routed to this
+           session in vrf_id beside its own addresses, the peer being
+           their next hop (rfc2865 5.22: a gateway of 0.0.0.0 is the
+           user's address), and admitted as its upstream sources when
+           the source is not the session's own: a source inside one
+           resolves in the session's table to this session. A prefix
+           equal to one of the session's own routes changes nothing; a
+           prefix another session of the table holds refuses the add
+           with VNET_API_ERROR_ENTRY_ALREADY_EXISTS. The list is the
+           whole set: a re-add with a shorter list withdraws what it
+           left out, in this one call
+    @param up_policer - (1.6) the policer of the peer's upstream IP
+           packets, metered after the source check (type NONE for
+           none): the session's own object, kept across re-adds that
+           change nothing of it, rewritten in place with its buckets
+           when the rates, bursts or actions change, freed when a
+           re-add names NONE; LCP is never metered. Both policers are
+           checked before either is touched, so a refused add changes
+           nothing: INVALID_VALUE for a shape the type does not take,
+           FEATURE_DISABLED without the bng_qos plugin
+    @param down_policer - the same for the packets routed to the peer,
+           metered before the rewrite
+    @param down_scheduler - (1.7) the scheduler of the packets routed
+           to the peer (mode NONE for none): queued by class after the
+           policer and the rewrite, released at its rate by bng_qos's
+           dequeue node to the port, the session's own object kept
+           across re-adds, rewritten in place with its queues when the
+           rate or the shape changes, freed with its queued packets
+           when a re-add names NONE. Checked with the policers before
+           anything is touched: INVALID_VALUE for a zero rate, burst,
+           limit or target, a target at or above the interval, an
+           overhead or MPU outside bng_qos_types.api's range;
+           FEATURE_DISABLED without the bng_qos plugin. The shaper is
+           charged with the whole frame, the PPPoE and PPP headers
+           included
+    @param group - (2.0) the session's group (TR-459 4.4.3: a session
+           is tagged with its SGRP at establishment), the key of the
+           backup gate and the unit of the activation announce, up to
+           63 bytes, interned on first mention; empty for a session in
+           no group, which the gate never holds. Nothing here ties the
+           name to another plugin's groups: the control plane keeps
+           them the same
+    @param l2tp_bridged - (2.2) the session is handed off to an L2TP
+           tunnel (a LAC's session, rfc2661 5.3): no frame of it is
+           decapsulated or punted here. Every PPP frame the peer sends,
+           LCP included, is passed to bng_l2tp with l2tp_session_index
+           after the upstream policer has metered the IPv4 and IPv6
+           among them, and the frames bng_l2tp delivers for the session
+           are sent to the peer with the PPPoE header rebuilt, the IP
+           among them through the downstream policer and every frame
+           through the scheduler (a frame that is not IP in its best
+           effort class). A handed-off session has nothing of a
+           terminated one: an address, a prefix, a framed route, an
+           MSS clamp or echo_enabled beside l2tp_bridged is refused
+           with INVALID_VALUE. Setting or clearing it on a programmed
+           session is a change in place like any other. Refused with
+           FEATURE_DISABLED when bng_l2tp is not loaded
+    @param l2tp_session_index - the index bng_l2tp returned for the
+           bridged session (its bng_l2tp_bridge_add reply), read only
+           with l2tp_bridged. Node-local, as every index here
+*/
+define bng_pppoe_session_add
+{
+  u32 client_index;
+  u32 context;
+  u16 session_id;
+  vl_api_mac_address_t client_mac;
+  vl_api_mac_address_t local_mac;
+  vl_api_interface_index_t encap_sw_if_index;
+  u16 outer_vlan;
+  u16 inner_vlan;
+  u16 outer_tpid;
+  vl_api_ip4_address_t client_ip4;
+  vl_api_ip6_prefix_t slaac_prefix;
+  vl_api_ip6_prefix_t delegated_prefix;
+  vl_api_ip6_address_t client_ip6;
+  vl_api_ip6_address_t client_ll;
+  u32 vrf_id;
+  u16 ppp_mtu;
+  bool echo_enabled;
+  u32 echo_interval;
+  u32 echo_max_missed;
+  u32 tx_magic;
+  u32 rx_magic;
+  u16 mss4;
+  u16 mss6;
+  vl_api_bng_qos_policer_t up_policer;
+  vl_api_bng_qos_policer_t down_policer;
+  vl_api_bng_qos_scheduler_t down_scheduler;
+  string group[64];
+  bool l2tp_bridged;
+  u32 l2tp_session_index;
+  u8 n_framed_routes;
+  vl_api_prefix_t framed_routes[n_framed_routes];
+};
+
+/** \brief Reply for a session add
+    @param context - sender context, to match reply w/ request
+    @param retval - 0 on success; an add with the client MAC and
+           session id of a programmed session is that session's new
+           shape, applied in this one call on the same index with its
+           counters running on (identical, nothing changes; the echo
+           offload restarts only when its own parameters change)
+    @param session_index - the plugin's index, carried in events and
+           dumps; node-local, never identity outside this VPP
+*/
+define bng_pppoe_session_add_reply
+{
+  u32 context;
+  i32 retval;
+  u32 session_index;
+};
+
+/** \brief Delete one PPPoE session by its identity; deleting a session
+    that is not programmed succeeds
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param session_id - PPPoE SESSION_ID, host order
+    @param client_mac - the peer's MAC
+*/
+autoreply define bng_pppoe_session_del
+{
+  u32 client_index;
+  u32 context;
+  u16 session_id;
+  vl_api_mac_address_t client_mac;
+};
+
+/** \brief Mark a group backup or active (TR-459 R-108; 2.0)
+    Sessions of a marked group generate no Echo-Request and drop a
+    received one; their miss count is held at zero. Clearing the mark
+    announces every session of the group with its Echo-Request, paced
+    (ADR 0035), the stint starting from zero; clearing a group that is
+    not marked announces nothing, so a control plane re-applies the
+    gate freely. A group not yet named is created active by this call;
+    an empty name is refused with INVALID_VALUE. Which groups are
+    backup is policy above this API.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param group - the group, as sessions name it
+    @param backup - true to mark, false to clear
+*/
+autoreply define bng_pppoe_group_set_backup
+{
+  u32 client_index;
+  u32 context;
+  string group[64];
+  bool backup;
+};
+
+/** \brief Announce a group's sessions again (2.1)
+    Every session of the group is announced with its Echo-Request, paced
+    as an activation is (ADR 0035), the stint starting from zero: what a
+    control plane asks of the active member once every other member has
+    stopped sending from the group's MAC, so the access network's last
+    word on where the MAC lives is the active member's (ADR 0083), and
+    what an operator's re-announce is. A group that is marked backup
+    announces nothing (TR-459 R-108) and the call succeeds; a group not
+    yet named is created active with nothing to announce; an empty name
+    is refused with INVALID_VALUE.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param group - the group, as sessions name it
+*/
+autoreply define bng_pppoe_group_announce
+{
+  u32 client_index;
+  u32 context;
+  string group[64];
+};
+
+/** \brief Dump every group named so far, one details each (2.0)
+    What `show bng_pppoe groups` prints, for a control plane that
+    reads the gate back (an operator's show, an adoption).
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_pppoe_group_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief One group
+    @param context - sender context, to match reply w/ request
+    @param group - the group
+    @param backup - the gate: true while marked
+    @param sessions - sessions naming the group
+*/
+define bng_pppoe_group_details
+{
+  u32 context;
+  string group[64];
+  bool backup;
+  u32 sessions;
+};
+
+/** \brief Dump sessions, so a control plane that restarted adopts them
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_pppoe_session_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief One session as programmed, with its echo state and counters
+    @param context - sender context, to match reply w/ request
+    @param session_index - the plugin's index
+    @param session_id - PPPoE SESSION_ID, host order
+    @param client_mac - the peer's MAC
+    @param local_mac - ours
+    @param encap_sw_if_index - the interface given at add
+    @param outer_vlan - outer tag, 0 for untagged
+    @param inner_vlan - inner tag, 0 for a single tag
+    @param outer_tpid - outer TPID as written, 0 for untagged
+    @param client_ip4 - the client's address
+    @param vrf_id - the IPv4 table
+    @param ppp_mtu - the peer's MRU
+    @param echo_enabled - the offload runs
+    @param echo_interval - seconds
+    @param echo_max_missed - intervals
+    @param tx_magic - ours
+    @param rx_magic - the peer's
+    @param echo_missed - intervals missed so far
+    @param echo_timed_out - a timeout was reported and generation stopped
+    @param echo_sent - Echo-Requests this plugin generated for the
+           session, the activation announce included; with the offload
+           disabled, the announces alone
+    @param echo_timeouts_reported - keepalive events reported for the
+           session
+    @param slaac_prefix - the SLAAC /64, the unspecified prefix for none
+    @param delegated_prefix - the IA_PD prefix, length 0 for none
+    @param client_ip6 - the IA_NA /128, :: for none
+    @param client_ll - the peer's link-local
+    @param rx_packets - upstream IPv4 packets forwarded, all threads
+    @param rx_bytes - their bytes
+    @param tx_packets - downstream IPv4 packets encapsulated, all threads
+    @param tx_bytes - their bytes
+    @param rx6_packets - upstream IPv6 packets forwarded, all threads
+    @param rx6_bytes - their bytes
+    @param tx6_packets - downstream IPv6 packets encapsulated, all threads
+    @param tx6_bytes - their bytes
+    @param mss4 - the IPv4 TCP MSS clamp as given, 0 for none
+    @param mss6 - the IPv6 one
+    @param up_policer - (1.6) the upstream policer as given, type NONE
+           for none
+    @param down_policer - the downstream one
+    @param up_counters - the upstream policer's packets and IP bytes
+           per color, every thread summed; zero without a policer
+    @param down_counters - the downstream policer's
+    @param owner_thread - the worker the session's policers and
+           scheduler live on, this plugin's choice (ADR 0060 point 3);
+           node-local, shown for operators and the lab, never identity
+    @param down_scheduler - (1.7) the downstream scheduler as given,
+           mode NONE for none
+    @param down_sched_counters - its four classes' counters, as the
+           owner wrote them; zero without a scheduler
+    @param group - (2.0) the session's group as given, empty for none
+    @param l2tp_bridged - (2.2) the session is handed off
+    @param l2tp_session_index - bng_l2tp's index as given, 0 when the
+           session is not handed off
+*/
+define bng_pppoe_session_details
+{
+  u32 context;
+  u32 session_index;
+  u16 session_id;
+  vl_api_mac_address_t client_mac;
+  vl_api_mac_address_t local_mac;
+  vl_api_interface_index_t encap_sw_if_index;
+  u16 outer_vlan;
+  u16 inner_vlan;
+  u16 outer_tpid;
+  vl_api_ip4_address_t client_ip4;
+  u32 vrf_id;
+  u16 ppp_mtu;
+  bool echo_enabled;
+  u32 echo_interval;
+  u32 echo_max_missed;
+  u32 tx_magic;
+  u32 rx_magic;
+  u32 echo_missed;
+  bool echo_timed_out;
+  u64 echo_sent;
+  u64 echo_timeouts_reported;
+  vl_api_ip6_prefix_t slaac_prefix;
+  vl_api_ip6_prefix_t delegated_prefix;
+  vl_api_ip6_address_t client_ip6;
+  vl_api_ip6_address_t client_ll;
+  u64 rx_packets;
+  u64 rx_bytes;
+  u64 tx_packets;
+  u64 tx_bytes;
+  u64 rx6_packets;
+  u64 rx6_bytes;
+  u64 tx6_packets;
+  u64 tx6_bytes;
+  u16 mss4;
+  u16 mss6;
+  vl_api_bng_qos_policer_t up_policer;
+  vl_api_bng_qos_policer_t down_policer;
+  vl_api_bng_qos_policer_counters_t up_counters;
+  vl_api_bng_qos_policer_counters_t down_counters;
+  u16 owner_thread;
+  vl_api_bng_qos_scheduler_t down_scheduler;
+  vl_api_bng_qos_scheduler_counters_t down_sched_counters;
+  string group[64];
+  bool l2tp_bridged;
+  u32 l2tp_session_index;
+  u8 n_framed_routes;
+  vl_api_prefix_t framed_routes[n_framed_routes];
+};
+
+/** \brief Register for keepalive events
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param enable_disable - true to register, false to cancel
+    @param pid - sender's pid, echoed in every event
+*/
+autoreply define want_bng_pppoe_keepalive_events
+{
+  u32 client_index;
+  u32 context;
+  bool enable_disable;
+  u32 pid;
+};
+
+/** \brief A session's keepalive timed out (TR-459 4.5.39 step 2)
+    Sent when echo_max_missed intervals passed without a valid echo
+    from the peer, and again once per interval while the session stays
+    programmed and silent: the plugin stops generating, keeps
+    forwarding and keeps the session until the control plane deletes
+    it (TR-459 4.5.40, the control plane terminates). A valid echo from
+    the peer clears the state and resumes generation.
+    @param client_index - the registered client
+    @param pid - the registered pid
+    @param session_index - the plugin's index
+    @param session_id - PPPoE SESSION_ID, host order
+    @param client_mac - the peer's MAC
+    @param encap_sw_if_index - the interface given at add
+    @param missed - intervals missed when this event was sent
+*/
+define bng_pppoe_keepalive_event
+{
+  u32 client_index;
+  u32 pid;
+  u32 session_index;
+  u16 session_id;
+  vl_api_mac_address_t client_mac;
+  vl_api_interface_index_t encap_sw_if_index;
+  u32 missed;
+};
+
+service {
+  rpc want_bng_pppoe_keepalive_events returns want_bng_pppoe_keepalive_events_reply
+    events bng_pppoe_keepalive_event;
+};

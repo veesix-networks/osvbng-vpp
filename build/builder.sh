@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Copyright 2026 The osvbng Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Shared plumbing for the ADR 0012 build container. Sourced by build.sh
+# (release artifacts) and dev.sh (incremental loop) so both always use
+# the same image and the same volumes: a dev build that ran somewhere
+# other than the release build's tree would be worthless as a check.
+
+TAG="${VPP_TAG:-v26.06}"
+IMG="osvbng-vpp-builder:${TAG}"
+WORK_VOL=osvbng-vpp-work
+CCACHE_VOL=osvbng-vpp-ccache
+
+ensure_builder() {
+  if ! docker image inspect "$IMG" >/dev/null 2>&1; then
+    docker build -t "$IMG" --build-arg VPP_TAG="$TAG" \
+      -f build/Dockerfile.builder build
+  fi
+  docker volume create "$WORK_VOL" >/dev/null
+  docker volume create "$CCACHE_VOL" >/dev/null
+}
+
+# Runs one build container and owns it. The release build and the dev
+# loop write the same tree in the same volume, so they share one
+# container name: a second build is refused by that name instead of
+# cleaning or reconfiguring the tree under the first. The container is
+# removed on any exit of the calling script. Killing the docker client
+# alone (a timeout, a cancelled job) does not stop a container, which
+# is why the client runs in the background: a trap only fires once the
+# shell is no longer waiting on a foreground child.
+BUILD_NAME=osvbng-vpp-build
+
+run_build() {
+  # The trap removes by id, after the name is ours: removing by name
+  # after a refused create would stop the build that holds it.
+  if ! BUILD_ID=$(docker create --rm --name "$BUILD_NAME" "$@"); then
+    echo "a VPP build may already be running on $WORK_VOL (container $BUILD_NAME)" >&2
+    exit 1
+  fi
+  trap 'docker rm -f "$BUILD_ID" >/dev/null 2>&1 || true' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  docker start -a "$BUILD_ID" &
+  wait $!
+}

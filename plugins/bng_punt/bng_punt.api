@@ -1,0 +1,176 @@
+/*
+ * Copyright 2026 The osvbng Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+option version = "1.2.0";
+
+import "vnet/interface_types.api";
+
+/** \brief What this plugin supports and where its shared memory lives.
+
+    Asked by the UP driver before it attaches. Nothing about the punt
+    transport is assumed on either side: the driver learns the region
+    path, the protocol version and the ring geometry from here, so a
+    plugin and a driver from different builds fail loudly on version
+    rather than silently misreading descriptors (up-contract.md, driver
+    punt boundary; per-plugin capability query, plugins/CLAUDE.md).
+
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_punt_capabilities_get
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief Punt capabilities and shared memory geometry
+    @param context - sender context, to match reply w/ request
+    @param retval - 0 on success
+    @param api_version - this API's major.minor as (major << 16 | minor);
+           1.1 is the first to carry it: an enable of an enabled
+           interface and a disable of one never enabled change nothing,
+           the receive routes they imply included. 1.2: L2TP is no
+           longer enabled per interface (bng_punt_enable_disable refuses
+           it) and a PPP protocol joins it, both punted by the plugin
+           that terminates the tunnel with a handle of what the frame
+           belongs to (shm version 3)
+    @param shm_version - node-internal protocol version the plugin speaks
+    @param supported_protocols - bitmap, bit N set means protocol N is
+           supported; ARP and IPv6 ND are absent by design and never punt
+    @param n_punt_rings - punt rings in the region, one per VPP thread
+    @param punt_ring_size - descriptors per punt ring
+    @param egress_ring_size - descriptors in the egress ring
+    @param slot_size - bytes per frame slot, both directions
+    @param ready - true once the region exists and can be attached to
+    @param attached - true while a driver holds the eventfds
+    @param shm_path - shared memory region path
+    @param event_socket - unix socket that hands out the eventfds
+*/
+define bng_punt_capabilities_get_reply
+{
+  u32 context;
+  i32 retval;
+  u32 api_version;
+  u32 shm_version;
+  u32 supported_protocols;
+  u32 n_punt_rings;
+  u32 punt_ring_size;
+  u32 egress_ring_size;
+  u32 slot_size;
+  bool ready;
+  bool attached;
+  string shm_path[256];
+  string event_socket[256];
+};
+
+/** \brief Enable or disable punt for one protocol on one interface
+
+    Punt selection is CP desired state (up-contract.md, CPRi notes): the
+    dataplane punts what it is told to punt, nothing more. Idempotent:
+    the interface's enable is state, so a repeated enable and a disable
+    of an interface never enabled change nothing, and the receive route
+    an enable implies is held once per interface in its table.
+
+    L2TP (4) and PPP (6) are not enabled per interface and are refused
+    with VNET_API_ERROR_UNSUPPORTED (1.2): what is redirected of them
+    follows from the tunnels, sessions and circuits the tunnel's plugin
+    holds, never from an interface.
+
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param sw_if_index - interface index
+    @param protocol - 0 DHCPv4, 1 DHCPv6, 2 PPPoE discovery,
+           3 PPPoE session, 5 L2GW trigger
+    @param enable - true to enable, false to disable
+*/
+autoreply define bng_punt_enable_disable
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  u8 protocol;
+  bool enable;
+};
+
+/** \brief Dump per-protocol punt counters
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_punt_stats_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief Per-protocol punt counters, summed across threads
+    @param context - sender context, to match reply w/ request
+    @param protocol - protocol these counters belong to
+    @param packets_punted - frames placed in a punt ring
+    @param packets_dropped - frames dropped, punt ring full
+    @param packets_policed - frames dropped by the punt policer
+    @param policer_rate - configured aggregate rate, packets per second
+    @param policer_burst - configured burst of each thread, packets
+*/
+define bng_punt_stats_details
+{
+  u32 context;
+  u8 protocol;
+  u64 packets_punted;
+  u64 packets_dropped;
+  u64 packets_policed;
+  f64 policer_rate;
+  u32 policer_burst;
+};
+
+/** \brief Configure the punt policer for one protocol
+
+    Rates are aggregate across threads; the plugin divides them into
+    per-thread buckets so the punt path stays lock-free. The burst is
+    each thread's own and is not divided.
+
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param protocol - protocol to configure
+    @param rate - packets per second, 0 for unlimited
+    @param burst - burst size in packets, 0 to leave unchanged
+*/
+autoreply define bng_punt_policer_configure
+{
+  u32 client_index;
+  u32 context;
+  u8 protocol;
+  f64 rate;
+  u32 burst;
+};
+
+/** \brief Dump which interfaces have punt enabled
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param sw_if_index - one interface, or ~0 for all
+*/
+define bng_punt_registration_dump
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+};
+
+/** \brief One enabled (interface, protocol) pair
+    @param context - sender context, to match reply w/ request
+    @param sw_if_index - interface index
+    @param protocol - protocol enabled on it
+*/
+define bng_punt_registration_details
+{
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  u8 protocol;
+};
+
+/*
+ * Local Variables:
+ * eval: (c-set-style "gnu")
+ * End:
+ */

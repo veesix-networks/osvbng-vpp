@@ -1,0 +1,619 @@
+/*
+ * Copyright 2026 The osvbng Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * bng_srg: subscriber resilience groups in the dataplane (TR-459 4.4)
+ * and the access circuit's IPv6 Neighbor Discovery (rfc4861).
+ * A group is a virtual MAC, the circuits it spans and the gateway
+ * addresses it answers for. The control plane sets the group active or
+ * backup; the plugin owns the virtual MAC on the circuits' ports, the
+ * gateway ARP and NA responders gated by that state (TR-459 6.2.2), the
+ * announcement on activation, and per circuit the Router Advertisement
+ * sender and the ND hygiene node. Which groups exist, when they
+ * switch, what a circuit advertises and which sessions listen are
+ * policy above this API.
+ */
+
+option version = "1.8.0";
+import "vnet/interface_types.api";
+import "vnet/ethernet/ethernet_types.api";
+import "vnet/ip/ip_types.api";
+
+/** \brief What this plugin implements. Asked before a control plane
+    relies on a behavior: a driver built for a later version fails
+    loudly here rather than assuming.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_srg_capabilities_get
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief Plugin capabilities
+    @param context - sender context, to match reply w/ request
+    @param retval - 0 on success
+    @param api_version - this API's major.minor as (major << 16 | minor)
+    @param arp_responder - gateway ARP answered in the dataplane, gated
+           by group state and sourced from the virtual MAC
+    @param na_responder - gateway NS answered likewise, the gateway
+           defended against DAD, the IPv6 announce entries accepted
+    @param ra_sender - the Router Advertisement per circuit from the
+           parameters given, the RS answered here, gated by group state
+    @param max_groups - groups this build will hold
+    @param replace - (1.3) a group add naming an existing group is its
+           new shape in that one call, circuits joining and leaving
+           without the virtual MAC leaving the circuits that stay, and
+           every delete of something absent succeeds
+    @param multi_group - (1.5) a circuit may belong to several groups
+           (TR-459 4.4.8), whose virtual MACs differ and whose gateways
+           do not overlap: a gateway ARP or NS on the circuit resolves
+           to the group whose gateway the target is, each group's
+           link-local is a receive entry on the circuit, a listener and
+           a PPP link's RA name their group (srg_name) and are sourced
+           from it, and an RA naming no group comes from every group
+           active on the circuit
+    @param local_address - (1.6) a group owns addresses in a FIB table
+           (bng_srg_local_address_add_del): a receive entry for each
+           whatever the group's state
+    @param ra_l2tp_link - (1.7) bng_srg_ra_config takes an L2TP link
+           (l2tp_link): the RA of a session bng_l2tp terminates, sent
+           into the session; false when bng_l2tp is not loaded, and
+           then such an add is refused with
+           VNET_API_ERROR_FEATURE_DISABLED
+    @param rs_l2tp_link - (1.8) a Router Solicitation received inside
+           a session that has an L2TP link's RA is answered here: by
+           multicast into the session after a random delay of up to
+           MAX_RA_DELAY_TIME, no more often than once per
+           MIN_DELAY_BETWEEN_RAS on that session, with every option,
+           gated by the link's group (rfc4861 6.2.6). No message
+           carries it: bng_l2tp hands the solicitation over. False
+           when bng_l2tp is not loaded
+*/
+define bng_srg_capabilities_get_reply
+{
+  u32 context;
+  i32 retval;
+  u32 api_version;
+  bool arp_responder;
+  bool na_responder;
+  bool ra_sender;
+  u32 max_groups;
+  bool replace;
+  bool multi_group;
+  bool local_address;
+  bool ra_l2tp_link;
+  bool rs_l2tp_link;
+};
+
+/** \brief Create or delete a group with its virtual MAC and circuits
+    The circuits are the sub-interfaces (or ports, for untagged
+    circuits) the group spans; the virtual MAC is added to their
+    hardware ports when the group is active and the gateway responders
+    are enabled on each of them. The virtual MAC's EUI-64, the gateway
+    link-local every member shares (rfc4862 5.3), becomes a receive
+    entry on each ip6-enabled circuit. (1.5) A circuit may belong to
+    several groups (TR-459 4.4.8): their virtual MACs must differ and
+    their gateways must not overlap, so a request on the circuit
+    resolves to one group by its target; a circuit whose other group
+    has this virtual MAC, or a gateway of this group, refuses the add
+    with VNET_API_ERROR_VALUE_EXIST and nothing changes. An add naming
+    an existing group is its new shape: identical,
+    nothing changes; otherwise the circuits that leave lose the virtual
+    MAC, the responders and the gateway link-local, the circuits that
+    join take them in the group's current state, the circuits that stay
+    are untouched, and a pending announce stays queued less the entries
+    of a circuit that left. A new virtual MAC moves to every member in
+    the same call. A member circuit deleted from VPP leaves its group
+    as such an add would, before it goes. (1.4) On an active group a
+    port that refuses the virtual MAC refuses the change with
+    VNET_API_ERROR_UNSUPPORTED and the group is left as it was; a new
+    MAC is added before the old one leaves. Deleting an active group deactivates it first and
+    sends the final RAs of its advertising circuits; deleting an absent
+    group succeeds.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param is_add - true to create, false to delete
+    @param name - group name, unique, up to 63 bytes
+    @param virtual_mac - the group's virtual MAC (TR-459 4.4.6)
+    @param sw_if_count - number of circuits
+    @param sw_if_indices - the circuits
+*/
+autoreply define bng_srg_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  string name[64];
+  vl_api_mac_address_t virtual_mac;
+  u32 sw_if_count;
+  vl_api_interface_index_t sw_if_indices[sw_if_count];
+};
+
+/** \brief Set a group active or backup
+    Active: the virtual MAC is added to the circuits' hardware ports
+    (refcounted across groups sharing a port), the gateway responders
+    answer and the circuits' RAs start with their initial burst.
+    Backup: the MAC is removed, the responders drop (TR-459 6.2.2), no
+    RA leaves and pending RS answers are dropped (rfc4861 6.2.4).
+    Idempotent. (1.4) A port that refuses the virtual MAC (a hardware
+    MAC filter that is full or absent) refuses the activation with
+    VNET_API_ERROR_UNSUPPORTED and the group stays backup, nothing
+    changed; the plugin logs the port and the device's error.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param name - group name
+    @param is_active - true for active, false for backup
+*/
+autoreply define bng_srg_set_state
+{
+  u32 client_index;
+  u32 context;
+  string name[64];
+  bool is_active;
+};
+
+/** \brief Add or remove a gateway address the group answers for
+    An ARP request or a Neighbor Solicitation for one of these on a
+    group circuit is answered with the virtual MAC when the group is
+    active and dropped when backup. The group's link-local is derived,
+    never listed here. Idempotent: adding a listed address or removing
+    an absent one (or one of an absent group) changes nothing.
+    (1.5) An address another group of one of this group's circuits
+    answers for is refused with VNET_API_ERROR_VALUE_EXIST: the groups
+    of a circuit share no gateway.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param name - group name
+    @param is_add - true to add, false to remove
+    @param address - gateway address, IPv4 or IPv6
+*/
+autoreply define bng_srg_gateway_add_del
+{
+  u32 client_index;
+  u32 context;
+  string name[64];
+  bool is_add;
+  vl_api_address_t address;
+};
+
+/** \brief One announcement: a gateway address the group answers for
+    and the exact access encapsulation to announce it on. Tags come
+    from the caller because a circuit matching any inner tag has no
+    single rewrite of its own. The address is the group's own, never a
+    subscriber's: a frame claiming a subscriber's address from the
+    virtual MAC is an address conflict for that subscriber (rfc5227
+    2.4, rfc4862 5.4.4).
+    @param sw_if_index - the circuit; the frame leaves on its port
+    @param outer_vlan - outer tag, 0 for untagged
+    @param inner_vlan - inner tag, 0 for a single tag
+    @param outer_tpid - outer TPID, 0 for 0x8100
+    @param ip_address - IPv4 sends an ARP Announcement (rfc5227 1.1);
+           IPv6 an unsolicited Neighbor Advertisement (rfc4861 7.2.6)
+           with the target the address, the router and override flags
+           set and the virtual MAC as the target link-layer address;
+           the caller lists the group's link-local as an entry of its
+           own
+*/
+typedef bng_srg_announce_entry
+{
+  vl_api_interface_index_t sw_if_index;
+  u16 outer_vlan;
+  u16 inner_vlan;
+  u16 outer_tpid;
+  vl_api_address_t ip_address;
+};
+
+/** \brief Announce the group from its virtual MAC so the access
+    network learns the port it is now active on (TR-459 4.5.47.2).
+    The entries are queued and sent at one frame (256) per second per
+    group, the first at once; a call replaces what the group still had
+    pending, except that the very list still pending keeps its place
+    (a repeat is no restart), a group set backup drops it, and a call
+    for a backup
+    group is refused (it would move the MAC to the wrong port).
+    Entries whose interface cannot transmit are skipped and counted.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param name - group name
+    @param count - number of entries
+    @param entries - the announcements
+*/
+autoreply define bng_srg_announce
+{
+  u32 client_index;
+  u32 context;
+  string name[64];
+  u32 count;
+  vl_api_bng_srg_announce_entry_t entries[count];
+};
+
+/** \brief Run the ND node on an access circuit, or stop it
+    On an enabled circuit every ND message from the subscriber side is
+    the plugin's: a Router Solicitation is answered from the circuit's
+    RA parameters, a Neighbor Solicitation for a gateway of one of the
+    circuit's groups is answered with that group's virtual MAC when it
+    is active and dropped when backup, a Neighbor Advertisement is dropped (nothing
+    is learnt from the wire), a Router Advertisement or a Redirect is
+    dropped and counted (RA guard). Idempotent. Which interfaces are
+    access circuits is the control plane's to say.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param sw_if_index - the circuit
+    @param enable - true to run the node, false to stop it
+*/
+autoreply define bng_srg_nd_enable_disable
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  bool enable;
+};
+
+/** \brief Set or clear a circuit's Router Advertisement parameters
+    (rfc4861 6.2.1 as the control plane narrows them). With parameters
+    the circuit answers a Router Solicitation after a random delay of
+    up to MAX_RA_DELAY_TIME, unicast to the solicitor when it gave its
+    address, and sends unsolicited RAs between MinRtrAdvInterval and
+    max_interval while it has a listener and its group is active or
+    absent; MinRtrAdvInterval is 0.33 of max_interval when that is 9 or
+    more and max_interval otherwise. A change applies in place and
+    restarts the initial burst; the parameters already held change
+    nothing and send nothing. Clearing sends one final RA with Router
+    Lifetime 0 (6.2.5) and frees the state with the circuit's
+    listeners; clearing what is not set succeeds.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param sw_if_index - the circuit
+    @param is_add - true to set, false to clear
+    @param max_interval - MaxRtrAdvInterval, 4 to 1800 seconds
+    @param router_lifetime - Router Lifetime, 0 or max_interval to 9000
+    @param hop_limit - Cur Hop Limit
+    @param mtu - the MTU option; 0 for the circuit's IPv6 MTU
+    @param managed - the M flag
+    @param other - the O flag
+    @param n_dns - how many of dns are set, up to 8
+    @param dns - the RDNSS addresses (rfc8106 5.1)
+    @param dnssl_len - octets of dnssl in use, up to 240
+    @param dnssl - the DNSSL names, rfc1035 3.1 labels never
+           compressed, concatenated (rfc8106 5.2); the plugin pads to a
+           multiple of 8
+    @param pppoe_session_id - a PPP link's session id when non-zero,
+           framing the RA in the session to client_mac with the tags
+           below (ADR 0041 amendment point 1); 0 is the circuit itself,
+           as before. A link add sends the first RA at once and starts
+           the burst; its delete sends no final RA
+    @param client_mac - the peer's MAC, the link RA's destination
+    @param outer_vlan - the link's outer tag, 0 for untagged
+    @param inner_vlan - the link's inner tag, 0 for a single tag
+    @param outer_tpid - the link's outer TPID, 0 for 0x8100
+    @param n_prefixes - Prefix Information options, up to 4 (rfc4861
+           4.6.2); a PPP link carries its SLAAC /64, an IPoE circuit none
+    @param prefix - the prefixes and their lengths
+    @param prefix_valid - each prefix's Valid Lifetime, seconds
+    @param prefix_preferred - each prefix's Preferred Lifetime, seconds
+           (MUST NOT exceed the valid one)
+    @param prefix_flags - each prefix's byte: 0x80 L on-link, 0x40 A
+           autonomous (the 4.6.2 layout)
+    @param srg_name - (1.5) a PPP link's group: the identity its RAs
+           are sourced from and the state that gates them. Empty names
+           the circuit's one group (or none on an ungrouped circuit, the
+           link then speaking from the port) and is refused with
+           INVALID_VALUE on a circuit in several groups; a group the
+           circuit is not in is refused with NO_SUCH_ENTRY. Ignored on
+           a circuit's RA, which every group active on the circuit
+           sends from its own identity
+    @param l2tp_link - (1.7) the link is a session bng_l2tp terminates
+           (osvbng ADR 0087 point 6), named by l2tp_session_index, and
+           sw_if_index, client_mac and the tags are not read; a
+           non-zero pppoe_session_id beside it is refused with
+           INVALID_VALUE. The RA is the one a PPP link carries (the
+           Prefix Information options, no Source Link-Layer Address
+           option, to ff02::1), sent into the session as PPP protocol
+           0x0057 behind the session's data header as bng_l2tp frames
+           a control plane's PPP frame, with the Priority bit. The add
+           sends the first RA at once and starts the burst, a change
+           applies in place, the delete sends no final RA. srg_name is
+           required (INVALID_VALUE when empty) and is found by name
+           alone, NO_SUCH_ENTRY when no such group exists: the group
+           need hold no circuit, its link-local is the RA's source and
+           its state the gate, so a backup member sends nothing. mtu is
+           required too (INVALID_VALUE when 0): a session in a tunnel
+           has no interface whose MTU a zero could mean. Refused with
+           FEATURE_DISABLED when bng_l2tp is not loaded. A Router
+           Solicitation from inside the session is answered (1.8,
+           rs_l2tp_link): bng_l2tp hands it here, and the answer is
+           this RA by multicast into the session, after a random delay
+           of up to MAX_RA_DELAY_TIME and no sooner than
+           MIN_DELAY_BETWEEN_RAS after the session's last, both kept
+           per session; no more than one solicitation a second is
+           taken from a session and the rest are dropped and counted
+    @param l2tp_session_index - (1.7) bng_l2tp's index of the session
+           (bng_l2tp_session_add's reply), the key of the link's RA
+           state. An index of 1048576 or more is refused with
+           INVALID_VALUE (1.8). Below that it is not checked: an RA
+           for an index that
+           names no terminated session is dropped and counted by
+           bng-l2tp-cp-encap, so the RA state of a deleted session
+           sends nothing until it is deleted or its index is a
+           session's again; a caller deletes the RA state before the
+           session
+*/
+autoreply define bng_srg_ra_config
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  bool is_add;
+  u16 max_interval;
+  u16 router_lifetime;
+  u8 hop_limit;
+  u32 mtu;
+  bool managed;
+  bool other;
+  u8 n_dns;
+  vl_api_ip6_address_t dns[8];
+  u8 dnssl_len;
+  u8 dnssl[240];
+  u16 pppoe_session_id;
+  vl_api_mac_address_t client_mac;
+  u16 outer_vlan;
+  u16 inner_vlan;
+  u16 outer_tpid;
+  u8 n_prefixes;
+  vl_api_ip6_prefix_t prefix[4];
+  u32 prefix_valid[4];
+  u32 prefix_preferred[4];
+  u8 prefix_flags[4];
+  string srg_name[64];
+  bool l2tp_link;
+  u32 l2tp_session_index;
+};
+
+/** \brief Count a listener on a circuit: a session whose subscriber
+    the circuit's RA teaches. The add sends one RA unicast to the
+    listener at once (the session's install) and the circuit sends
+    unsolicited RAs while its count is above zero; the first listener
+    starts the initial burst. The listeners are a set keyed by the
+    circuit, client_mac and client_ll: adding one already there
+    changes nothing and sends no second RA, removing one not there
+    (or from a circuit without RA parameters) succeeds. The control
+    plane says which sessions count. (1.5) The listener's group is the
+    identity its unicast RA and the answers to its Router Solicitations
+    come from, and nothing is sent to it while that group is backup
+    here; the unsolicited RA comes from every group active on the
+    circuit.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param sw_if_index - the circuit, which must have RA parameters
+    @param is_add - true to add, false to remove
+    @param client_mac - the subscriber's MAC, the unicast RA's
+           destination
+    @param client_ll - the subscriber's link-local, the unicast RA's
+           IPv6 destination
+    @param outer_vlan - outer tag, 0 for untagged
+    @param inner_vlan - inner tag, 0 for a single tag
+    @param outer_tpid - outer TPID, 0 for 0x8100
+    @param srg_name - (1.5) the listener's group, resolved on the
+           circuit as bng_srg_ra_config's srg_name is: empty is the
+           circuit's one group, refused with INVALID_VALUE on a circuit
+           in several; a group the circuit is not in is NO_SUCH_ENTRY
+*/
+autoreply define bng_srg_ra_listener_add_del
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  bool is_add;
+  vl_api_mac_address_t client_mac;
+  vl_api_ip6_address_t client_ll;
+  u16 outer_vlan;
+  u16 inner_vlan;
+  u16 outer_tpid;
+  string srg_name[64];
+};
+
+/** \brief Dump the circuits the ND node runs on with their RA
+    parameters, so a restarted control plane adopts them exactly
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_srg_nd_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief One circuit with the ND node
+    @param context - sender context, to match reply w/ request
+    @param sw_if_index - the circuit
+    @param ra_configured - whether RA parameters are set; the fields
+           below are meaningful only then
+    @param max_interval - as configured
+    @param router_lifetime - as configured
+    @param hop_limit - as configured
+    @param mtu - as configured (0 for the interface's)
+    @param managed - as configured
+    @param other - as configured
+    @param n_dns - as configured
+    @param dns - as configured
+    @param dnssl_len - as configured
+    @param dnssl - as configured
+    @param listeners - the listener count
+*/
+define bng_srg_nd_details
+{
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  bool ra_configured;
+  u16 max_interval;
+  u16 router_lifetime;
+  u8 hop_limit;
+  u32 mtu;
+  bool managed;
+  bool other;
+  u8 n_dns;
+  vl_api_ip6_address_t dns[8];
+  u8 dnssl_len;
+  u8 dnssl[240];
+  u32 listeners;
+};
+
+/** \brief Dump groups with their state and counters
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param name - one group, or empty for all
+*/
+define bng_srg_dump
+{
+  u32 client_index;
+  u32 context;
+  string name[64];
+};
+
+/** \brief One group
+    @param context - sender context, to match reply w/ request
+    @param name - group name
+    @param virtual_mac - the group's virtual MAC
+    @param is_active - current dataplane state
+    @param n_interfaces - circuits in the group
+    @param n_gateways - gateway addresses, both families
+    @param arp_replied - gateway ARP requests answered, all threads
+    @param arp_dropped_backup - gateway ARP requests dropped while backup
+    @param na_replied - gateway NS answered, all threads
+    @param na_dropped_backup - gateway NS dropped while backup
+    @param garp_sent - ARP Announcements sent
+    @param na_sent - unsolicited NAs sent
+    @param announce_skipped - announcements refused (no transmit path)
+    @param mac_adds - virtual MAC added to a port
+    @param mac_removes - virtual MAC removed from a port
+*/
+define bng_srg_details
+{
+  u32 context;
+  string name[64];
+  vl_api_mac_address_t virtual_mac;
+  bool is_active;
+  u32 n_interfaces;
+  u32 n_gateways;
+  u64 arp_replied;
+  u64 arp_dropped_backup;
+  u64 na_replied;
+  u64 na_dropped_backup;
+  u64 garp_sent;
+  u64 na_sent;
+  u64 announce_skipped;
+  u64 mac_adds;
+  u64 mac_removes;
+};
+
+/** \brief Dump a group's member circuits, one details per member, so a
+    control plane that restarted can adopt the group exactly instead of
+    recreating it (a recreate drops the virtual MAC for a moment).
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param name - group name
+*/
+define bng_srg_member_dump
+{
+  u32 client_index;
+  u32 context;
+  string name[64];
+};
+
+/** \brief One member circuit of a group
+    @param context - sender context, to match reply w/ request
+    @param name - group name
+    @param sw_if_index - the circuit
+*/
+define bng_srg_member_details
+{
+  u32 context;
+  string name[64];
+  vl_api_interface_index_t sw_if_index;
+};
+
+/** \brief Dump a group's gateway addresses, one details per address,
+    both families
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param name - group name
+*/
+define bng_srg_gateway_dump
+{
+  u32 client_index;
+  u32 context;
+  string name[64];
+};
+
+/** \brief One gateway address of a group
+    @param context - sender context, to match reply w/ request
+    @param name - group name
+    @param address - the gateway address
+*/
+define bng_srg_gateway_details
+{
+  u32 context;
+  string name[64];
+  vl_api_address_t address;
+};
+
+/** \brief Add or remove an address the group owns in a FIB table (1.6)
+    The address is a receive entry for its host prefix in the table,
+    held whatever the group's state: this VPP accepts packets addressed
+    to it, answers them where it has a responder and sources from it.
+    Nothing here follows the group's state; which holder of the address
+    attracts its traffic is the routing stack's advertisement, the
+    control plane's to move. A tunnel endpoint every member of a group
+    shares is the first use. Idempotent: adding an address held or
+    removing an absent one (or one of an absent group) changes nothing.
+    A deleted group's addresses leave with it. An address another group
+    owns in the same table is refused with VNET_API_ERROR_VALUE_EXIST,
+    a table VPP does not hold with VNET_API_ERROR_NO_SUCH_FIB.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param name - group name
+    @param is_add - true to add, false to remove
+    @param table_id - the FIB table of the address's family, 0 for the
+           default table
+    @param address - the address, IPv4 or IPv6
+*/
+autoreply define bng_srg_local_address_add_del
+{
+  u32 client_index;
+  u32 context;
+  string name[64];
+  bool is_add;
+  u32 table_id;
+  vl_api_address_t address;
+};
+
+/** \brief Dump a group's local addresses, for adoption by a restarted
+    control plane
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param name - group name
+*/
+define bng_srg_local_address_dump
+{
+  u32 client_index;
+  u32 context;
+  string name[64];
+};
+
+/** \brief One local address of a group
+    @param context - sender context, to match reply w/ request
+    @param name - group name
+    @param table_id - the FIB table the address is owned in
+    @param address - the address
+*/
+define bng_srg_local_address_details
+{
+  u32 context;
+  string name[64];
+  u32 table_id;
+  vl_api_address_t address;
+};

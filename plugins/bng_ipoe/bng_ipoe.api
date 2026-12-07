@@ -1,0 +1,369 @@
+/*
+ * Copyright 2026 The osvbng Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * bng_ipoe: IPoE session forwarding with per-session counters and the
+ * anti-spoof filter of an access circuit (TR-459 6.8.1.5: the source
+ * MAC identifies the subscriber and is the broadband anti-spoof
+ * filter; 4.5.46: per-session statistics), for IPv4 and IPv6. A
+ * control plane programs each session it admitted: the circuit it was
+ * learnt on, the client's addresses, MAC and VRF, the local MAC the
+ * downstream frame is sourced from and the tags it carries. The plugin
+ * forwards and counts; it learns nothing from the wire (up-contract.md:
+ * the session is the neighbour entry) and ends nothing on its own.
+ */
+
+option version = "1.8.0";
+import "vnet/interface_types.api";
+import "vnet/ethernet/ethernet_types.api";
+import "vnet/ip/ip_types.api";
+import "plugins/bng_qos/bng_qos_types.api";
+
+/** \brief What this plugin implements. Asked before a control plane
+    relies on a behavior.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_ipoe_capabilities_get
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief Plugin capabilities
+    @param context - sender context, to match reply w/ request
+    @param retval - 0 on success
+    @param api_version - this API's major.minor as (major << 16 | minor)
+    @param ipv4 - IPv4 sessions forwarded and counted
+    @param ipv6 - IPv6 sessions forwarded and counted: the IA_NA
+           address and the delegated prefix routed to the client, the
+           upstream admitted by a lookup of its source in the circuit's
+           FIB (ADR 0042)
+    @param anti_spoof - on an enabled interface a source that names no
+           session, or a session with another MAC, is dropped
+    @param mss_clamp - the TCP MSS option of a SYN crossing a session is
+           lowered to the per-session, per-family value given at the
+           add, in both directions (ADR 0043)
+    @param replace - the add is an upsert: an add whose addresses name
+           a programmed session is that session's new shape, changed in
+           one call with no moment where a family that stays is absent;
+           an identical add and a delete of an absent session succeed
+    @param max_sessions - sessions this instance is sized for
+    @param framed_routes - (1.4) the add takes prefixes of either family
+           routed to the session beside its own addresses (RADIUS
+           Framed-Route and Framed-IPv6-Route, rfc2865 5.22, rfc3162
+           2.5), and the filter admits a source inside one of them
+    @param qos_policer - (1.5) the add takes a policer per direction
+           (bng_qos_types.api) that the input nodes apply after the
+           session is found and the encap nodes before the rewrite, on
+           the session's owner worker, rewritten in place by a re-add;
+           false when bng_qos or VPP's policer plugin is not loaded,
+           and then an add naming a policer is refused with
+           VNET_API_ERROR_FEATURE_DISABLED
+    @param qos_scheduler - (1.6) the add takes a downstream scheduler
+           (bng_qos_types.api bng_qos_scheduler) that the encap nodes
+           queue into after the rewrite on the session's owner worker,
+           bng_qos's dequeue node sending what its shaper releases;
+           rewritten in place by a re-add; false when bng_qos is not
+           loaded, and then an add naming a scheduler is refused with
+           VNET_API_ERROR_FEATURE_DISABLED
+    @param qos_hierarchy - (1.7) a shaped session on a port that
+           carries a bng_qos port tree (bng_qos.api bng_qos_port_set)
+           is queued and sent on the tree's owner worker under the
+           port's and its S-VLAN group's shapers, attached by the
+           circuit's outer tag with nothing on the add; false when
+           bng_qos is not loaded
+    @param owner_by_address - (1.8) a session with an IPv4 address is
+           owned by the worker bng_qos's rule picks for a hash of its
+           table and address (the seed the cgnat plugin uses for the
+           mapping of that address, so a NAT subscriber's policer and
+           translation share a worker and its upstream takes one hop,
+           osvbng ADR 0062 point 5); a session without one by the index
+           as before; a re-add that gives a session its IPv4 address
+           moves it, with its scheduler, to the address's owner. False
+           when bng_qos is not loaded
+*/
+define bng_ipoe_capabilities_get_reply
+{
+  u32 context;
+  i32 retval;
+  u32 api_version;
+  bool ipv4;
+  bool ipv6;
+  bool anti_spoof;
+  bool mss_clamp;
+  bool replace;
+  u32 max_sessions;
+  bool framed_routes;
+  bool qos_policer;
+  bool qos_scheduler;
+  bool qos_hierarchy;
+  bool owner_by_address;
+};
+
+/** \brief Program one IPoE session, or change one in place
+    The session is identified by the interface it was learnt on and
+    the client's addresses; it holds IPv4, IPv6 or both. When one of
+    the addresses names a session already programmed on the interface,
+    this is that session's new shape: a family joining or leaving, a
+    new MAC, tags, VRF or MSS take effect in this one call, the session
+    keeps its index and counters, and a family present before and after
+    forwards throughout. An add identical to the session changes
+    nothing. Upstream,
+    IPv4 from client_ip4 with the source MAC client_mac on
+    encap_sw_if_index is counted and looked up in vrf_id; IPv6 whose
+    source is client_ip6 or inside delegated_prefix, with the same MAC,
+    likewise. Downstream, the client's /32, its /128 and its delegated
+    prefix in vrf_id are routed to a frame built from local_mac,
+    client_mac and the tags given here, leaving on the interface's
+    hardware port.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param client_mac - the subscriber's MAC
+    @param local_mac - the MAC downstream frames are sourced from
+    @param encap_sw_if_index - the interface the session was learnt on
+    @param outer_vlan - outer tag, 0 for untagged
+    @param inner_vlan - inner tag, 0 for a single tag
+    @param outer_tpid - outer TPID, 0 for 0x8100
+    @param client_ip4 - the IPv4 address the subscriber sends from and
+           is routed to; 0.0.0.0 for a session without IPv4
+    @param client_ip6 - the IA_NA address, likewise; :: for none
+    @param delegated_prefix - the IA_PD prefix routed to the subscriber
+           and admitted as its source (rfc8987 R-1, R-3); length 0 for
+           none. At least one of the three addresses is required.
+    @param client_ll - the subscriber's link-local address, carried for
+           the dump; never a lookup key
+    @param vrf_id - the table the subscriber is routed in, both families
+    @param mss4 - the TCP MSS clamp for IPv4 SYNs of this session, both
+           directions: an MSS option above it is lowered to it, one at or
+           below it is left alone, a SYN without one is not given one
+           (rfc9293 3.2, 3.7.1; rfc879 sec 3); 0 clamps nothing
+    @param mss6 - the same for IPv6; a SYN behind an extension header is
+           not inspected
+    @param n_framed_routes - (1.4) how many framed routes follow, at
+           most 16
+    @param framed_routes - prefixes of either family routed to this
+           session in vrf_id beside its own addresses, the subscriber
+           being their next hop (rfc2865 5.22: a gateway of 0.0.0.0 is
+           the user's address), and admitted as its upstream sources by
+           the same lookup that admits the delegated prefix. A prefix
+           equal to one of the session's own routes changes nothing; a
+           prefix another session of the table holds refuses the add
+           with VNET_API_ERROR_ENTRY_ALREADY_EXISTS. The list is the
+           whole set: a re-add with a shorter list withdraws what it
+           left out, in this one call
+    @param up_policer - (1.5) the policer of the subscriber's upstream,
+           metered after the session is found (type NONE for none):
+           the session's own object, kept across re-adds that change
+           nothing of it, rewritten in place with its buckets when the
+           rates, bursts or actions change, freed when a re-add names
+           NONE. Both policers are checked before either is touched, so
+           a refused add changes nothing: INVALID_VALUE for a shape the
+           type does not take (a zero rate or burst, a one-rate policer
+           with a peak rate, a peak rate below the committed one, a
+           DSCP without a MARK_DSCP action), FEATURE_DISABLED without
+           the bng_qos plugin
+    @param down_policer - the same for the packets routed to the
+           subscriber, metered before the rewrite
+    @param down_scheduler - (1.6) the scheduler of the packets routed
+           to the subscriber (mode NONE for none): queued by class
+           after the policer and the rewrite, released at its rate by
+           bng_qos's dequeue node to the port, the session's own
+           object kept across re-adds, rewritten in place with its
+           queues when the rate or the shape changes, freed with its
+           queued packets when a re-add names NONE. Checked with the
+           policers before anything is touched: INVALID_VALUE for a
+           zero rate, burst, limit or target, a target at or above the
+           interval, an overhead or MPU outside bng_qos_types.api's
+           range; FEATURE_DISABLED without the bng_qos plugin
+*/
+define bng_ipoe_session_add
+{
+  u32 client_index;
+  u32 context;
+  vl_api_mac_address_t client_mac;
+  vl_api_mac_address_t local_mac;
+  vl_api_interface_index_t encap_sw_if_index;
+  u16 outer_vlan;
+  u16 inner_vlan;
+  u16 outer_tpid;
+  vl_api_ip4_address_t client_ip4;
+  vl_api_ip6_address_t client_ip6;
+  vl_api_ip6_prefix_t delegated_prefix;
+  vl_api_ip6_address_t client_ll;
+  u32 vrf_id;
+  u16 mss4;
+  u16 mss6;
+  vl_api_bng_qos_policer_t up_policer;
+  vl_api_bng_qos_policer_t down_policer;
+  vl_api_bng_qos_scheduler_t down_scheduler;
+  u8 n_framed_routes;
+  vl_api_prefix_t framed_routes[n_framed_routes];
+};
+
+/** \brief Reply for a session add
+    @param context - sender context, to match reply w/ request
+    @param retval - 0 on success; addresses that name two different
+           sessions on the interface refuse with
+           VNET_API_ERROR_ENTRY_ALREADY_EXISTS
+    @param session_index - the plugin's index, carried in dumps;
+           node-local, never identity outside this VPP
+*/
+define bng_ipoe_session_add_reply
+{
+  u32 context;
+  i32 retval;
+  u32 session_index;
+};
+
+/** \brief Delete one IPoE session by its identity
+    The IPv4 address names the session when it has one; otherwise the
+    IPv6 address, or the delegated prefix of a PD-only session, as
+    given at the add. Deleting a session that is not programmed
+    succeeds.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param encap_sw_if_index - the interface given at add
+    @param client_ip4 - the subscriber's IPv4 address, or 0.0.0.0
+    @param client_ip6 - the subscriber's IPv6 address, or ::
+    @param delegated_prefix - the delegated prefix, or length 0
+*/
+autoreply define bng_ipoe_session_del
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t encap_sw_if_index;
+  vl_api_ip4_address_t client_ip4;
+  vl_api_ip6_address_t client_ip6;
+  vl_api_ip6_prefix_t delegated_prefix;
+};
+
+/** \brief Run the anti-spoof input nodes on an interface
+    Every IPv4 and IPv6 packet received on an enabled interface passes
+    the node of its family: a source that names a session with the
+    packet's source MAC is counted and forwarded, an IPv4 source of
+    0.0.0.0 passes (DHCP), an IPv6 link-local or unspecified source
+    passes to a link-local or multicast destination (ND, DHCPv6),
+    anything else is dropped and counted. Which interfaces are access
+    circuits is the control plane's to say.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param sw_if_index - the interface
+    @param enable - true to run the nodes, false to stop them
+*/
+autoreply define bng_ipoe_interface_enable_disable
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  bool enable;
+};
+
+/** \brief Dump the interfaces the nodes run on, for adoption
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_ipoe_interface_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief One enabled interface
+    @param context - sender context, to match reply w/ request
+    @param sw_if_index - the interface
+*/
+define bng_ipoe_interface_details
+{
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+};
+
+/** \brief Dump sessions, so a control plane that restarted adopts them
+    and reads their counters
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_ipoe_session_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief One session as programmed, with its counters
+    @param context - sender context, to match reply w/ request
+    @param session_index - the plugin's index
+    @param client_mac - the subscriber's MAC
+    @param local_mac - ours
+    @param encap_sw_if_index - the interface given at add
+    @param outer_vlan - outer tag, 0 for untagged
+    @param inner_vlan - inner tag, 0 for a single tag
+    @param outer_tpid - outer TPID as written, 0 for untagged
+    @param client_ip4 - the subscriber's IPv4 address, or 0.0.0.0
+    @param client_ip6 - the subscriber's IPv6 address, or ::
+    @param delegated_prefix - the delegated prefix, or length 0
+    @param client_ll - the subscriber's link-local as given
+    @param vrf_id - the table
+    @param rx_packets - upstream IPv4 packets forwarded, all threads
+    @param rx_bytes - their bytes, IP header included
+    @param tx_packets - downstream IPv4 packets encapsulated, all threads
+    @param tx_bytes - their bytes, IP header included
+    @param rx6_packets - upstream IPv6 packets forwarded, all threads
+    @param rx6_bytes - their bytes, IP header included
+    @param tx6_packets - downstream IPv6 packets encapsulated, all threads
+    @param tx6_bytes - their bytes, IP header included
+    @param mss4 - the IPv4 TCP MSS clamp as given, 0 for none
+    @param mss6 - the IPv6 one
+    @param up_policer - (1.5) the upstream policer as given, type NONE
+           for none
+    @param down_policer - the downstream one
+    @param up_counters - the upstream policer's packets and IP bytes
+           per color, every thread summed; zero without a policer
+    @param down_counters - the downstream policer's
+    @param owner_thread - the worker the session's policers and
+           scheduler live on, this plugin's choice (ADR 0060 point 3);
+           node-local, shown for operators and the lab, never identity
+    @param down_scheduler - (1.6) the downstream scheduler as given,
+           mode NONE for none
+    @param down_sched_counters - its four classes' counters, as the
+           owner wrote them; zero without a scheduler
+    @param n_framed_routes - (1.4) how many framed routes follow
+    @param framed_routes - the framed routes as given at the add
+*/
+define bng_ipoe_session_details
+{
+  u32 context;
+  u32 session_index;
+  vl_api_mac_address_t client_mac;
+  vl_api_mac_address_t local_mac;
+  vl_api_interface_index_t encap_sw_if_index;
+  u16 outer_vlan;
+  u16 inner_vlan;
+  u16 outer_tpid;
+  vl_api_ip4_address_t client_ip4;
+  vl_api_ip6_address_t client_ip6;
+  vl_api_ip6_prefix_t delegated_prefix;
+  vl_api_ip6_address_t client_ll;
+  u32 vrf_id;
+  u64 rx_packets;
+  u64 rx_bytes;
+  u64 tx_packets;
+  u64 tx_bytes;
+  u64 rx6_packets;
+  u64 rx6_bytes;
+  u64 tx6_packets;
+  u64 tx6_bytes;
+  u16 mss4;
+  u16 mss6;
+  vl_api_bng_qos_policer_t up_policer;
+  vl_api_bng_qos_policer_t down_policer;
+  vl_api_bng_qos_policer_counters_t up_counters;
+  vl_api_bng_qos_policer_counters_t down_counters;
+  u16 owner_thread;
+  vl_api_bng_qos_scheduler_t down_scheduler;
+  vl_api_bng_qos_scheduler_counters_t down_sched_counters;
+  u8 n_framed_routes;
+  vl_api_prefix_t framed_routes[n_framed_routes];
+};

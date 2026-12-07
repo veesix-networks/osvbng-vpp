@@ -1,0 +1,762 @@
+Problem: a kernel route whose next hop is a VRF device is the kernel's "look up in the device's table", resolved by a second lookup per packet, and FRR installs two kinds of route that way. The per-VRF label of a BGP/MPLS IP VPN (rfc4364 section 5): "80 dev cust proto bgp" for a VRF cust exporting to the VPN family, one label per address family in the same shape ("81 dev cust" for the IPv6 family), the kernel popping the label and reading the payload's family from its version nibble. And a route leaked between VRFs or between a VRF and the default table through the VPN RIB (rfc4364 section 4.3.6; FRR's "VRF Route Leaking"): "192.168.123.0/24 dev cust proto bgp" in the default table for a prefix of VRF cust, bgpd rewriting the next hop interface of a leaked network or redistributed route to the source VRF's device "to let the kernel decide with double lookup" (bgp_mplsvpn.c vpn_leak_to_vrf_update_onevrf). lcp_router_route_path_parse keeps a path only when the next hop's ifindex resolves to a paired interface or a sub-interface the plugin made, so both reach VPP with no path and are dropped ("no paths for route"): a labelled packet arriving from the core for the VRF is dropped by mpls-lookup, and a packet in the default table for a leaked VRF prefix is dropped by ip4-lookup. A PE whose VRF routes are mirrored by linux-cp forwards toward the core and never from it, and leaks nothing. The label route carries no payload family either: a VPP label carries one payload protocol, so a per-family lookup would forward one family and drop the other.
+Fix: VRF links are recorded by ifindex with their table id from the link messages linux-cp receives (rtnl_link_is_vrf, rtnl_link_vrf_get_tableid), a link it never heard of (a VRF device made before the first pair opened the netlink socket) asked of the kernel once when a route names it (rtnl_link_get_kernel on a socket in the plugin's namespace), a device found to be no VRF remembered as such so the next route via it costs no exchange. A label route via a VRF device becomes the end-of-stack entry alone, on an exclusive path carrying a DPO of the plugin's own (lcp_mpls_vrf.c): its node reads the version nibble of the popped packet and hands it to VPP's own ip4 or ip6 pipe-mode disposition over a lookup in the VRF's table of that family (lcp_router_table_k2f, the mapping the IP routes already use), a drop where the VRF has no table of a family, a drop with its own counter for a payload that is neither (rfc3032 section 2.2: a label may be shared by protocols the network layer header tells apart; an unidentifiable payload is discarded). An IP route via a VRF device becomes a FIB_ROUTE_PATH_DEAG path into the VRF's table of the route's own family, the second lookup the kernel does made VPP's "via ip4-lookup-in-table", added and removed with the route as any path is. Nothing of VPP core changes.
+Upstream: not submitted: found 2026-11-14 building osvbng's L3VPN suite against FRR 10.7.1, the IPv6 half added 2026-11-15, the leaked IP route 2026-11-16; to be proposed on gerrit against master, which carries the same code.
+Upstream-Status: local-only
+
+diff --git a/src/plugins/linux-cp/CMakeLists.txt b/src/plugins/linux-cp/CMakeLists.txt
+index c891689b4..756dcf55c 100644
+--- a/src/plugins/linux-cp/CMakeLists.txt
++++ b/src/plugins/linux-cp/CMakeLists.txt
+@@ -71,6 +71,7 @@ add_vpp_plugin(linux_cp_unittest
+ add_vpp_plugin(linux_nl
+   SOURCES
+   lcp_router.c
++  lcp_mpls_vrf.c
+   lcp_nl.c
+ 
+   LINK_LIBRARIES
+diff --git a/src/plugins/linux-cp/lcp_mpls_vrf.c b/src/plugins/linux-cp/lcp_mpls_vrf.c
+new file mode 100644
+index 000000000..231d8aa21
+--- /dev/null
++++ b/src/plugins/linux-cp/lcp_mpls_vrf.c
+@@ -0,0 +1,380 @@
++/*
++ * SPDX-License-Identifier: Apache-2.0
++ * Copyright (c) 2026 Veesix Networks Ltd.
++ */
++
++/*
++ * A kernel MPLS route whose next hop is a VRF device ("<label> dev
++ * <vrf>", how FRR installs a BGP/MPLS IP VPN label, rfc4364 section 5)
++ * is the kernel's "pop and look up in the device's table". The route
++ * carries no payload type: the routing daemon allocates one label per
++ * address family and installs both in this shape, and the kernel reads
++ * the family from the IP version nibble when it pops (net/mpls/
++ * af_mpls.c, mpls_egress). VPP's MPLS disposition is per family, so
++ * this DPO stands in front of two of them: its node reads the nibble of
++ * the popped packet and hands it to VPP's own ip4 or ip6 disposition
++ * over a lookup in the VRF's table of that family. rfc3032 section 2.2
++ * allows a label shared by protocols the network layer header tells
++ * apart, and a payload that is neither is discarded as it requires.
++ *
++ * Main thread: creation and release, as every DPO. Workers: the node,
++ * which reads an object by index and never writes it.
++ */
++
++#include <vnet/dpo/dpo.h>
++#include <vnet/dpo/drop_dpo.h>
++#include <vnet/dpo/lookup_dpo.h>
++#include <vnet/dpo/mpls_disposition.h>
++#include <vnet/fib/fib_table.h>
++#include <linux-cp/lcp_mpls_vrf.h>
++
++typedef struct lcp_mpls_vrf_dpo_t_
++{
++  /* the ip4 and ip6 children, read per packet */
++  dpo_id_t lmv_child[2];
++  u32 lmv_table_id;
++  u16 lmv_locks;
++} lcp_mpls_vrf_dpo_t;
++
++#define LCP_MPLS_VRF_IP4 0
++#define LCP_MPLS_VRF_IP6 1
++
++static lcp_mpls_vrf_dpo_t *lcp_mpls_vrf_dpo_pool;
++static dpo_type_t lcp_mpls_vrf_dpo_type;
++
++static inline lcp_mpls_vrf_dpo_t *
++lcp_mpls_vrf_dpo_get (index_t index)
++{
++  return (pool_elt_at_index (lcp_mpls_vrf_dpo_pool, index));
++}
++
++#ifndef CLIB_MARCH_VARIANT
++
++/*
++ * One child per family: VPP's pipe-mode disposition, what the FIB stacks
++ * on the lookup path of a plain label route (fib_entry_src.c), over a
++ * lookup in the family's table of the VRF; a drop where the VRF has no
++ * table of that family. Returns 1 when the table exists.
++ */
++static int
++lcp_mpls_vrf_child_create (lcp_mpls_vrf_dpo_t *lmv, int which,
++			   dpo_proto_t proto)
++{
++  dpo_id_t disp = DPO_INVALID;
++  u32 fib_index;
++
++  fib_index = fib_table_find (dpo_proto_to_fib (proto), lmv->lmv_table_id);
++  if (~0 == fib_index)
++    dpo_copy (&disp, drop_dpo_get (proto));
++  else
++    {
++      dpo_id_t lookup = DPO_INVALID;
++
++      lookup_dpo_add_or_lock_w_fib_index (fib_index, proto, LOOKUP_UNICAST,
++					  LOOKUP_INPUT_DST_ADDR,
++					  LOOKUP_TABLE_FROM_CONFIG, &lookup);
++      mpls_disp_dpo_create (proto, 0, FIB_MPLS_LSP_MODE_PIPE, &lookup, &disp);
++      dpo_reset (&lookup);
++    }
++
++  dpo_stack (lcp_mpls_vrf_dpo_type, DPO_PROTO_MPLS, &lmv->lmv_child[which],
++	     &disp);
++  dpo_reset (&disp);
++
++  return (~0 == fib_index ? 0 : 1);
++}
++
++int
++lcp_mpls_vrf_dpo_create (u32 table_id, dpo_id_t *dpo)
++{
++  lcp_mpls_vrf_dpo_t *lmv;
++  int tables;
++
++  pool_get_aligned (lcp_mpls_vrf_dpo_pool, lmv, CLIB_CACHE_LINE_BYTES);
++  clib_memset (lmv, 0, sizeof (*lmv));
++  dpo_reset (&lmv->lmv_child[LCP_MPLS_VRF_IP4]);
++  dpo_reset (&lmv->lmv_child[LCP_MPLS_VRF_IP6]);
++  lmv->lmv_table_id = table_id;
++
++  tables = lcp_mpls_vrf_child_create (lmv, LCP_MPLS_VRF_IP4, DPO_PROTO_IP4);
++  tables += lcp_mpls_vrf_child_create (lmv, LCP_MPLS_VRF_IP6, DPO_PROTO_IP6);
++  if (0 == tables)
++    {
++      dpo_reset (&lmv->lmv_child[LCP_MPLS_VRF_IP4]);
++      dpo_reset (&lmv->lmv_child[LCP_MPLS_VRF_IP6]);
++      pool_put (lcp_mpls_vrf_dpo_pool, lmv);
++      return -1;
++    }
++
++  dpo_set (dpo, lcp_mpls_vrf_dpo_type, DPO_PROTO_MPLS,
++	   lmv - lcp_mpls_vrf_dpo_pool);
++  return 0;
++}
++
++static u8 *
++format_lcp_mpls_vrf_dpo (u8 *s, va_list *args)
++{
++  index_t index = va_arg (*args, index_t);
++  u32 indent = va_arg (*args, u32);
++  lcp_mpls_vrf_dpo_t *lmv = lcp_mpls_vrf_dpo_get (index);
++
++  s = format (s, "mpls-vrf-demux:[%d]:[table %u, family by version]", index,
++	      lmv->lmv_table_id);
++  s = format (s, "\n%Uip4: %U", format_white_space, indent, format_dpo_id,
++	      &lmv->lmv_child[LCP_MPLS_VRF_IP4], indent + 2);
++  s = format (s, "\n%Uip6: %U", format_white_space, indent, format_dpo_id,
++	      &lmv->lmv_child[LCP_MPLS_VRF_IP6], indent + 2);
++  return (s);
++}
++
++static void
++lcp_mpls_vrf_dpo_lock (dpo_id_t *dpo)
++{
++  lcp_mpls_vrf_dpo_get (dpo->dpoi_index)->lmv_locks++;
++}
++
++static void
++lcp_mpls_vrf_dpo_unlock (dpo_id_t *dpo)
++{
++  lcp_mpls_vrf_dpo_t *lmv = lcp_mpls_vrf_dpo_get (dpo->dpoi_index);
++
++  lmv->lmv_locks--;
++  if (0 == lmv->lmv_locks)
++    {
++      dpo_reset (&lmv->lmv_child[LCP_MPLS_VRF_IP4]);
++      dpo_reset (&lmv->lmv_child[LCP_MPLS_VRF_IP6]);
++      pool_put (lcp_mpls_vrf_dpo_pool, lmv);
++    }
++}
++
++static void
++lcp_mpls_vrf_dpo_mem_show (void)
++{
++  fib_show_memory_usage ("linux-cp mpls-vrf-demux",
++			 pool_elts (lcp_mpls_vrf_dpo_pool),
++			 pool_len (lcp_mpls_vrf_dpo_pool),
++			 sizeof (lcp_mpls_vrf_dpo_t));
++}
++
++#endif /* CLIB_MARCH_VARIANT */
++
++#define foreach_lcp_mpls_vrf_error                                            \
++  _ (IP4, ip4, INFO, "ipv4 payloads")                                         \
++  _ (IP6, ip6, INFO, "ipv6 payloads")                                         \
++  _ (VERSION, version, ERROR, "payload version neither 4 nor 6")
++
++typedef enum
++{
++#define _(f, n, s, d) LCP_MPLS_VRF_ERROR_##f,
++  foreach_lcp_mpls_vrf_error
++#undef _
++    LCP_MPLS_VRF_N_ERROR,
++} lcp_mpls_vrf_error_t;
++
++static vlib_error_desc_t lcp_mpls_vrf_error_counters[] = {
++#define _(f, n, s, d) { #n, d, VL_COUNTER_SEVERITY_##s },
++  foreach_lcp_mpls_vrf_error
++#undef _
++};
++
++typedef enum
++{
++  LCP_MPLS_VRF_NEXT_DROP,
++  LCP_MPLS_VRF_N_NEXT,
++} lcp_mpls_vrf_next_t;
++
++typedef struct
++{
++  dpo_id_t child;
++  u8 version;
++} lcp_mpls_vrf_trace_t;
++
++static u8 *
++format_lcp_mpls_vrf_trace (u8 *s, va_list *args)
++{
++  CLIB_UNUSED (vlib_main_t * vm) = va_arg (*args, vlib_main_t *);
++  CLIB_UNUSED (vlib_node_t * node) = va_arg (*args, vlib_node_t *);
++  lcp_mpls_vrf_trace_t *t = va_arg (*args, lcp_mpls_vrf_trace_t *);
++
++  s = format (s, "payload version %u: %U", t->version, format_dpo_id,
++	      &t->child, 0);
++  return (s);
++}
++
++static void
++lcp_mpls_vrf_trace (vlib_main_t *vm, vlib_node_runtime_t *node,
++		    vlib_buffer_t *b, u8 version, const dpo_id_t *child)
++{
++  lcp_mpls_vrf_trace_t *t = vlib_add_trace (vm, node, b, sizeof (*t));
++
++  t->version = version;
++  if (child)
++    t->child = *child;
++  else
++    t->child = (dpo_id_t) DPO_INVALID;
++}
++
++/*
++ * The hot path: the label is already popped (mpls-lookup advanced the
++ * buffer past it and saved its TTL and EXP), so the version nibble is
++ * the first byte at current. The children are read, never written,
++ * and the choice is an index, not a branch; only the unidentifiable
++ * payload branches, and it is rare.
++ */
++static_always_inline u32
++lcp_mpls_vrf_dispatch (vlib_main_t *vm, vlib_node_runtime_t *node,
++		       vlib_buffer_t *b, u32 *n4, u32 *n6)
++{
++  lcp_mpls_vrf_dpo_t *lmv;
++  const dpo_id_t *child;
++  u8 version;
++
++  lmv = lcp_mpls_vrf_dpo_get (vnet_buffer (b)->ip.adj_index[VLIB_TX]);
++  version = ((u8 *) vlib_buffer_get_current (b))[0] >> 4;
++
++  if (PREDICT_FALSE (4 != version && 6 != version))
++    {
++      b->error = node->errors[LCP_MPLS_VRF_ERROR_VERSION];
++      if (PREDICT_FALSE (b->flags & VLIB_BUFFER_IS_TRACED))
++	lcp_mpls_vrf_trace (vm, node, b, version, NULL);
++      return (LCP_MPLS_VRF_NEXT_DROP);
++    }
++
++  child = &lmv->lmv_child[6 == version];
++  *n4 += (4 == version);
++  *n6 += (6 == version);
++
++  vnet_buffer (b)->ip.adj_index[VLIB_TX] = child->dpoi_index;
++  if (PREDICT_FALSE (b->flags & VLIB_BUFFER_IS_TRACED))
++    lcp_mpls_vrf_trace (vm, node, b, version, child);
++
++  return (child->dpoi_next_node);
++}
++
++VLIB_NODE_FN (lcp_mpls_vrf_node)
++(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
++{
++  u32 n_left_from, *from, *to_next, next_index;
++  u32 n4 = 0, n6 = 0;
++
++  from = vlib_frame_vector_args (frame);
++  n_left_from = frame->n_vectors;
++  next_index = node->cached_next_index;
++
++  while (n_left_from > 0)
++    {
++      u32 n_left_to_next;
++
++      vlib_get_next_frame (vm, node, next_index, to_next, n_left_to_next);
++
++      while (n_left_from >= 4 && n_left_to_next >= 2)
++	{
++	  vlib_buffer_t *b0, *b1;
++	  u32 bi0, bi1, next0, next1;
++
++	  {
++	    vlib_buffer_t *p2, *p3;
++
++	    p2 = vlib_get_buffer (vm, from[2]);
++	    p3 = vlib_get_buffer (vm, from[3]);
++
++	    vlib_prefetch_buffer_header (p2, LOAD);
++	    vlib_prefetch_buffer_header (p3, LOAD);
++	  }
++
++	  bi0 = to_next[0] = from[0];
++	  bi1 = to_next[1] = from[1];
++	  from += 2;
++	  to_next += 2;
++	  n_left_from -= 2;
++	  n_left_to_next -= 2;
++
++	  b0 = vlib_get_buffer (vm, bi0);
++	  b1 = vlib_get_buffer (vm, bi1);
++
++	  next0 = lcp_mpls_vrf_dispatch (vm, node, b0, &n4, &n6);
++	  next1 = lcp_mpls_vrf_dispatch (vm, node, b1, &n4, &n6);
++
++	  vlib_validate_buffer_enqueue_x2 (vm, node, next_index, to_next,
++					   n_left_to_next, bi0, bi1, next0,
++					   next1);
++	}
++
++      while (n_left_from > 0 && n_left_to_next > 0)
++	{
++	  vlib_buffer_t *b0;
++	  u32 bi0, next0;
++
++	  bi0 = to_next[0] = from[0];
++	  from += 1;
++	  to_next += 1;
++	  n_left_from -= 1;
++	  n_left_to_next -= 1;
++
++	  b0 = vlib_get_buffer (vm, bi0);
++
++	  next0 = lcp_mpls_vrf_dispatch (vm, node, b0, &n4, &n6);
++
++	  vlib_validate_buffer_enqueue_x1 (vm, node, next_index, to_next,
++					   n_left_to_next, bi0, next0);
++	}
++
++      vlib_put_next_frame (vm, node, next_index, n_left_to_next);
++    }
++
++  vlib_node_increment_counter (vm, node->node_index, LCP_MPLS_VRF_ERROR_IP4,
++			       n4);
++  vlib_node_increment_counter (vm, node->node_index, LCP_MPLS_VRF_ERROR_IP6,
++			       n6);
++
++  return frame->n_vectors;
++}
++
++VLIB_REGISTER_NODE (lcp_mpls_vrf_node) = {
++  .name = "linux-cp-mpls-vrf-demux",
++  .vector_size = sizeof (u32),
++  .format_trace = format_lcp_mpls_vrf_trace,
++  .n_errors = LCP_MPLS_VRF_N_ERROR,
++  .error_counters = lcp_mpls_vrf_error_counters,
++  .n_next_nodes = LCP_MPLS_VRF_N_NEXT,
++  .next_nodes = {
++    [LCP_MPLS_VRF_NEXT_DROP] = "error-drop",
++  },
++};
++
++#ifndef CLIB_MARCH_VARIANT
++
++static const char *const lcp_mpls_vrf_nodes[] = {
++  "linux-cp-mpls-vrf-demux",
++  NULL,
++};
++
++/*
++ * The object is reached from an MPLS load balance (the EOS entry of the
++ * label); its own protocol is MPLS, the payload being undecided until
++ * the node has read it.
++ */
++static const char *const *const lcp_mpls_vrf_nodes_by_proto[DPO_PROTO_NUM] = {
++  [DPO_PROTO_IP4] = lcp_mpls_vrf_nodes,
++  [DPO_PROTO_IP6] = lcp_mpls_vrf_nodes,
++  [DPO_PROTO_MPLS] = lcp_mpls_vrf_nodes,
++};
++
++static const dpo_vft_t lcp_mpls_vrf_vft = {
++  .dv_lock = lcp_mpls_vrf_dpo_lock,
++  .dv_unlock = lcp_mpls_vrf_dpo_unlock,
++  .dv_format = format_lcp_mpls_vrf_dpo,
++  .dv_mem_show = lcp_mpls_vrf_dpo_mem_show,
++};
++
++static clib_error_t *
++lcp_mpls_vrf_init (vlib_main_t *vm)
++{
++  lcp_mpls_vrf_dpo_type =
++    dpo_register_new_type (&lcp_mpls_vrf_vft, lcp_mpls_vrf_nodes_by_proto);
++  return (NULL);
++}
++
++VLIB_INIT_FUNCTION (lcp_mpls_vrf_init);
++
++#endif /* CLIB_MARCH_VARIANT */
+diff --git a/src/plugins/linux-cp/lcp_mpls_vrf.h b/src/plugins/linux-cp/lcp_mpls_vrf.h
+new file mode 100644
+index 000000000..11375b6cf
+--- /dev/null
++++ b/src/plugins/linux-cp/lcp_mpls_vrf.h
+@@ -0,0 +1,21 @@
++/*
++ * SPDX-License-Identifier: Apache-2.0
++ * Copyright (c) 2026 Veesix Networks Ltd.
++ */
++
++#ifndef __LCP_MPLS_VRF_H__
++#define __LCP_MPLS_VRF_H__
++
++#include <vnet/dpo/dpo.h>
++
++/*
++ * The DPO a kernel MPLS route via a VRF device becomes: pop the label
++ * and look the payload up in the VRF's table of the payload's own
++ * family, read per packet from the IP version nibble as the kernel
++ * reads it for the same route. table_id is the VPP table id the VRF
++ * device's kernel table maps to. Returns -1, and sets nothing, when the
++ * VRF has neither an IPv4 nor an IPv6 table in VPP.
++ */
++extern int lcp_mpls_vrf_dpo_create (u32 table_id, dpo_id_t *dpo);
++
++#endif
+diff --git a/src/plugins/linux-cp/lcp_router.c b/src/plugins/linux-cp/lcp_router.c
+index a2bd4c977..b78623ffe 100644
+--- a/src/plugins/linux-cp/lcp_router.c
++++ b/src/plugins/linux-cp/lcp_router.c
+@@ -4,12 +4,15 @@
+  */
+ 
+ #include <sys/socket.h>
++#include <unistd.h>
+ #include <linux/if.h>
+ #include <linux/mpls.h>
+ 
+ #include <vlib/unix/plugin.h>
++#include <vppinfra/linux/netns.h>
+ #include <linux-cp/lcp_nl.h>
+ #include <linux-cp/lcp_interface.h>
++#include <linux-cp/lcp_mpls_vrf.h>
+ 
+ #include <netlink/msg.h>
+ #include <netlink/netlink.h>
+@@ -20,6 +23,7 @@
+ #include <netlink/route/nexthop.h>
+ #include <netlink/route/addr.h>
+ #include <netlink/route/link/vlan.h>
++#include <netlink/route/link/vrf.h>
+ 
+ #include <vnet/fib/fib_entry_src.h>
+ #include <vnet/fib/fib_path_list.h>
+@@ -88,6 +92,16 @@ static const mfib_prefix_t ip6_specials[] = {
+ /* VIF to PHY DB of managed interfaces */
+ static uword *lcp_routing_itf_db;
+ 
++/*
++ * Kernel VRF devices by ifindex, with the table each one owns. A label
++ * route whose next hop is a VRF device is the kernel's "pop and look up
++ * in the device's table", which is how a BGP/MPLS VPN label is
++ * installed (rfc4364 section 5; FRR: "<label> dev <vrf>"). Such a next
++ * hop resolves to no VPP interface, so it is mirrored as a lookup in
++ * the VPP tables the kernel table maps to (lcp_mpls_vrf.c).
++ */
++static uword *lcp_router_vrf_table_db;
++
+ static u32
+ lcp_router_intf_h2p (u32 host)
+ {
+@@ -143,6 +157,12 @@ lcp_router_link_del (struct rtnl_link *rl, void *ctx)
+ {
+   index_t lipi;
+ 
++  /* a VRF's table, or the record of a device asked about and found
++   * to be no VRF; either dies with the link */
++  hash_unset (lcp_router_vrf_table_db, rtnl_link_get_ifindex (rl));
++  if (rtnl_link_is_vrf (rl))
++    return;
++
+   if (!lcp_auto_subint ())
+     return;
+ 
+@@ -475,6 +495,22 @@ lcp_router_link_add (struct rtnl_link *rl, void *ctx)
+ 			   rtnl_link_get_type (rl), rtnl_link_get_name (rl));
+ 	}
+     }
++  else if (rtnl_link_is_vrf (rl))
++    {
++      uint32_t table_id;
++
++      if (0 == rtnl_link_vrf_get_tableid (rl, &table_id))
++	{
++	  hash_set (lcp_router_vrf_table_db, rtnl_link_get_ifindex (rl),
++		    table_id);
++	  LCP_ROUTER_INFO ("vrf link: %s (%d) table %u",
++			   rtnl_link_get_name (rl),
++			   rtnl_link_get_ifindex (rl), table_id);
++	}
++      else
++	LCP_ROUTER_INFO ("vrf link: %s (%d) without a table id",
++			 rtnl_link_get_name (rl), rtnl_link_get_ifindex (rl));
++    }
+   else
+     LCP_ROUTER_INFO ("ignore link add: %s - %s", rtnl_link_get_type (rl),
+ 		     rtnl_link_get_name (rl));
+@@ -1094,6 +1130,73 @@ lcp_router_mpls_nladdr_to_path (fib_route_path_t *path, struct nl_addr *addr)
+   return label_count;
+ }
+ 
++/*
++ * A VRF device the kernel announced before this plugin listened (one made
++ * before the first pair, the common order for a VRF whose interfaces are
++ * paired after it) is not in the db; the kernel is asked for the link
++ * once and the answer kept. The socket is connected in the plugin's
++ * default namespace as the dump sockets are; the exchange is one
++ * request and one reply on the main thread.
++ */
++static int
++lcp_router_vrf_table_lookup (u32 ifindex, u32 *table_id)
++{
++  struct nl_sock *sk;
++  struct rtnl_link *rl = NULL;
++  int dest_ns_fd, curr_ns_fd = -1, err;
++
++  sk = nl_socket_alloc ();
++  if (!sk)
++    return -1;
++
++  dest_ns_fd = lcp_get_default_ns_fd ();
++  if (dest_ns_fd > 0)
++    {
++      curr_ns_fd = clib_netns_open (NULL /* self */);
++      if (clib_setns (dest_ns_fd) == -1)
++	LCP_ROUTER_ERROR ("vrf lookup: cannot set destination ns");
++    }
++  err = nl_connect (sk, NETLINK_ROUTE);
++  if (curr_ns_fd != -1)
++    {
++      if (clib_setns (curr_ns_fd) == -1)
++	LCP_ROUTER_ERROR ("vrf lookup: cannot set previous ns");
++      close (curr_ns_fd);
++    }
++  if (err < 0)
++    goto done;
++
++  err = rtnl_link_get_kernel (sk, ifindex, NULL, &rl);
++  if (err < 0 || !rl)
++    {
++      err = -1;
++      goto done;
++    }
++  if (!rtnl_link_is_vrf (rl) || rtnl_link_vrf_get_tableid (rl, table_id) < 0)
++    {
++      /*
++       * Kept as "no VRF" so the next route via this device (every
++       * route via an unpaired link, the loopback's among them) costs
++       * no further exchange; the record goes with the link.
++       */
++      hash_set (lcp_router_vrf_table_db, ifindex, ~0);
++      LCP_ROUTER_DBG (" next hop link %s (%u) is not a vrf device",
++		      rtnl_link_get_name (rl), ifindex);
++      err = -1;
++      goto done;
++    }
++  hash_set (lcp_router_vrf_table_db, ifindex, *table_id);
++  LCP_ROUTER_INFO ("vrf link: %s (%u) table %u, asked",
++		   rtnl_link_get_name (rl), ifindex, *table_id);
++  err = 0;
++
++done:
++  if (rl)
++    rtnl_link_put (rl);
++  nl_socket_free (sk);
++  return err;
++}
++
+ typedef struct lcp_router_route_path_parse_t_
+ {
+   fib_route_path_t *paths;
+@@ -1101,6 +1204,12 @@ typedef struct lcp_router_route_path_parse_t_
+   bool is_mcast;
+   fib_route_path_flags_t type_flags;
+   u8 preference;
++  /*
++   * a label route via a VRF device: no path of its own, the entry is
++   * the demux into the device's tables (lcp_router_route_vrf_label_add)
++   */
++  bool vrf_lookup;
++  u32 vrf_table_id;
+ } lcp_router_route_path_parse_t;
+ 
+ static void
+@@ -1113,6 +1222,74 @@ lcp_router_route_path_parse (struct rtnl_nexthop *rnh, void *arg)
+ 
+   sw_if_index = lcp_router_intf_h2p (rtnl_route_nh_get_ifindex (rnh));
+ 
++  if (~0 == sw_if_index)
++    {
++      /*
++       * A next hop on no paired interface is a VRF device or nothing.
++       * The kernel resolves a route whose output device is a VRF
++       * device by a second lookup in the device's table: for a label
++       * route it pops the label first and reads the payload's family
++       * from its version nibble; for an IP route it is how FRR
++       * installs a route leaked between VRFs or between a VRF and the
++       * default table (bgpd rewrites the next hop interface of a
++       * leaked network or redistributed route to the source VRF's
++       * device, "let the kernel decide with double lookup"). Any other
++       * unpaired device adds no path, as before.
++       */
++      u32 ifindex = rtnl_route_nh_get_ifindex (rnh);
++      uword *p = hash_get (lcp_router_vrf_table_db, ifindex);
++      u32 table_id, fib_index;
++
++      if (p)
++	table_id = p[0];
++      else if (lcp_router_vrf_table_lookup (ifindex, &table_id) < 0)
++	table_id = ~0;
++      if (~0 == table_id)
++	return;
++
++      if (FIB_PROTOCOL_MPLS == ctx->route_proto)
++	{
++	  /*
++	   * The route's entry is the demux of lcp_mpls_vrf.c into the
++	   * device's tables of both families; nothing is added here.
++	   */
++	  ctx->vrf_lookup = true;
++	  ctx->vrf_table_id = table_id;
++	  LCP_ROUTER_DBG (" is vrf lookup in kernel table %u", table_id);
++	  return;
++	}
++
++      /*
++       * The IP route's path is the second lookup itself, in the VRF's
++       * VPP table of the route's own family (the table the kernel
++       * table maps to, as for the IP routes of that VRF): what the
++       * lookup finds is whatever that table holds for the prefix, a
++       * session's host route among it.
++       */
++      fib_index = fib_table_find (ctx->route_proto,
++				  lcp_router_table_k2f (table_id));
++      if (~0 == fib_index)
++	{
++	  LCP_ROUTER_DBG (" no %U table %u for the vrf next hop",
++			  format_fib_protocol, ctx->route_proto, table_id);
++	  return;
++	}
++
++      vec_add2 (ctx->paths, path, 1);
++
++      path->frp_flags = FIB_ROUTE_PATH_DEAG | ctx->type_flags;
++      path->frp_sw_if_index = ~0;
++      path->frp_fib_index = fib_index;
++      path->frp_proto = fib_proto_to_dpo (ctx->route_proto);
++      path->frp_preference = ctx->preference;
++      path->frp_weight = clib_max (1, rtnl_route_nh_get_weight (rnh));
++
++      LCP_ROUTER_DBG (" is vrf lookup in %U table %u", format_fib_protocol,
++		      ctx->route_proto, table_id);
++      LCP_ROUTER_DBG (" path:[%U]", format_fib_route_path, path);
++      return;
++    }
++
+   if (~0 != sw_if_index)
+     {
+       fib_protocol_t fproto;
+@@ -1285,7 +1462,15 @@ lcp_router_route_del (struct rtnl_route *rr)
+   rtnl_route_foreach_nexthop (rr, lcp_router_route_path_parse, &np);
+   lcp_router_route_path_add_special (rr, &np);
+ 
+-  if (0 != vec_len (np.paths))
++  if (np.vrf_lookup)
++    {
++      /* the demux entry is the kernel route's own; see the add */
++      pfx.fp_eos = MPLS_EOS;
++      pfx.fp_payload_proto = DPO_PROTO_IP4;
++      fib_table_entry_delete (nlt->nlt_fib_index, &pfx,
++			      lcp_router_proto_fib_source (rproto));
++    }
++  else if (0 != vec_len (np.paths))
+     {
+       fib_source_t fib_src;
+ 
+@@ -1332,6 +1517,58 @@ lcp_router_fib_route_path_dup (fib_route_path_t *old)
+   return new;
+ }
+ 
++/*
++ * A label route via a VRF device: the kernel pops and looks the payload
++ * up in the device's table by its version nibble, and VPP does the same
++ * through the demux DPO, installed as the end-of-stack entry alone on
++ * an exclusive path so the FIB stacks no per-family disposition of its
++ * own. The entry is the kernel route's: replaced with it, deleted with
++ * it (fib_table_entry_delete in the del), never matched path by path,
++ * since an exclusive path compares by its DPO and the del would build
++ * a new one. The kernel table id maps to VPP's as the IP routes' do.
++ */
++static void
++lcp_router_route_vrf_label_add (lcp_router_table_t *nlt, fib_prefix_t *pfx,
++				fib_source_t fib_src,
++				fib_entry_flag_t entry_flags,
++				lcp_router_route_path_parse_t *np,
++				int is_replace)
++{
++  fib_route_path_t *paths = NULL;
++  fib_route_path_t rpath = {
++    .frp_flags = FIB_ROUTE_PATH_EXCLUSIVE,
++    .frp_proto = DPO_PROTO_IP4,
++    .frp_sw_if_index = ~0,
++    .frp_fib_index = ~0,
++    .frp_weight = 1,
++    .frp_preference = np->preference,
++    .dpo = DPO_INVALID,
++  };
++  u32 table_id = lcp_router_table_k2f (np->vrf_table_id);
++
++  if (lcp_mpls_vrf_dpo_create (table_id, &rpath.dpo) < 0)
++    {
++      LCP_ROUTER_DBG (" no ip4 or ip6 table %u for the vrf next hop",
++		      table_id);
++      return;
++    }
++
++  pfx->fp_eos = MPLS_EOS;
++  pfx->fp_payload_proto = DPO_PROTO_IP4;
++  vec_add1 (paths, rpath);
++
++  if (is_replace)
++    fib_table_entry_update (nlt->nlt_fib_index, pfx, fib_src, entry_flags,
++			    paths);
++  else
++    fib_table_entry_path_add2 (nlt->nlt_fib_index, pfx, fib_src,
++			       entry_flags, paths);
++
++  LCP_ROUTER_DBG (" is vrf demux: %U", format_dpo_id, &rpath.dpo, 2);
++  dpo_reset (&rpath.dpo);
++  vec_free (paths);
++}
++
+ static void
+ lcp_router_route_add (struct rtnl_route *rr, int is_replace)
+ {
+@@ -1378,7 +1615,11 @@ lcp_router_route_add (struct rtnl_route *rr, int is_replace)
+   rtnl_route_foreach_nexthop (rr, lcp_router_route_path_parse, &np);
+   lcp_router_route_path_add_special (rr, &np);
+ 
+-  if (0 != vec_len (np.paths))
++  if (np.vrf_lookup)
++    lcp_router_route_vrf_label_add (nlt, &pfx,
++				    lcp_router_proto_fib_source (rproto),
++				    entry_flags, &np, is_replace);
++  else if (0 != vec_len (np.paths))
+     {
+       if (rtype == RTN_MULTICAST)
+ 	{

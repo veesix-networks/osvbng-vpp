@@ -1,0 +1,187 @@
+Problem: on an Intel VF whose driver sets program_vlans, the dpdk plugin refuses every sub-interface but one exact-match tag ("unsupported VLAN setup"), so a QinQ, inner-any or dot1ad sub-interface cannot be created on the VF, which is how a BNG's access circuits are built (osvbng ADR 0052 point 10). On the 82599 VF (net_ixgbe_vf) the refusal is not needed: the filter matches a frame's outer 802.1Q tag alone, so 100.200 and 100.201 both pass once VID 100 is programmed, and an 802.1ad outer tag passes as untagged with nothing programmed (probed on an X520 VF, the PF on Linux ixgbe; the PF never grants a VF unicast or VLAN promiscuous on the 82599, ixgbe_sriov.c ixgbe_update_vf_xcast_mode, so accept-all is not an option there). Second, VPP never calls the device's sub-interface hook on delete, so a VF's filter entry outlives its sub-interface and the PF's shared VLAN table (64 entries on the 82599) fills over reconfigurations.
+Fix: a vlan_filter_outer_tag driver flag, set for net_ixgbe_vf only, under which any tagged sub-interface programs its outer 802.1Q VID and a dot1ad one programs none, an any-outer or default sub-interface still refused; VIDs counted per device so sub-interfaces sharing one release it with the last; vnet_delete_sw_interface, and the create's set-flags failure, call the hook with is_add 0. net_iavf and net_i40e_vf keep the one exact tag until their hardware is proven.
+Upstream: not submitted: the delete hook call is an upstream defect worth proposing on its own; the per-driver flag needs each VF family proven first.
+Upstream-Status: local-only
+
+--- a/src/plugins/dpdk/device/device.c
++++ b/src/plugins/dpdk/device/device.c
+@@ -557,6 +557,7 @@
+   vnet_sw_interface_t *t = (vnet_sw_interface_t *) st;
+   int r, vlan_offload;
+   u32 prev_subifs = xd->num_subifs;
++  u16 vlan_id = t->sub.eth.outer_vlan_id;
+   clib_error_t *err = 0;
+ 
+   if (is_add)
+@@ -571,32 +572,77 @@
+   if (t->sub.eth.flags.no_tags == 1)
+     goto done;
+ 
+-  if ((t->sub.eth.flags.one_tag != 1) || (t->sub.eth.flags.exact_match != 1))
++  if (xd->driver->vlan_filter_outer_tag)
+     {
++      /* The filter passes an 802.1ad outer tag as untagged: nothing to
++       * program. A sub-interface matching any outer VID is one the
++       * filter cannot express. */
++      if (t->sub.eth.flags.dot1ad)
++	goto done;
++      if (t->sub.eth.flags.outer_vlan_id_any || t->sub.eth.flags.default_sub)
++	{
++	  if (!is_add)
++	    goto done;
++	  xd->num_subifs = prev_subifs;
++	  err = clib_error_return (0, "unsupported VLAN setup");
++	  goto done;
++	}
++    }
++  else if ((t->sub.eth.flags.one_tag != 1) ||
++	   (t->sub.eth.flags.exact_match != 1))
++    {
++      /* Refused at the add, so nothing was programmed to release. */
++      if (!is_add)
++	goto done;
+       xd->num_subifs = prev_subifs;
+       err = clib_error_return (0, "unsupported VLAN setup");
+       goto done;
+     }
+ 
+-  vlan_offload = rte_eth_dev_get_vlan_offload (xd->port_id);
+-  vlan_offload |= RTE_ETH_VLAN_FILTER_OFFLOAD;
+-
+-  if ((r = rte_eth_dev_set_vlan_offload (xd->port_id, vlan_offload)))
++  /* Sub-interfaces share an outer VID (100.200 and 100.201): the
++   * filter takes the VID with the first and releases it with the
++   * last. */
++  if (is_add)
+     {
+-      xd->num_subifs = prev_subifs;
+-      err = clib_error_return (0, "rte_eth_dev_set_vlan_offload[%d]: %U", xd->port_id,
+-			       format_dpdk_rte_err, r);
+-      goto done;
++      vec_validate (xd->vlan_filter_refs, vlan_id);
++      if (xd->vlan_filter_refs[vlan_id]++)
++	goto done;
+     }
++  else
++    {
++      if (vlan_id >= vec_len (xd->vlan_filter_refs) ||
++	  xd->vlan_filter_refs[vlan_id] == 0)
++	goto done;
++      if (--xd->vlan_filter_refs[vlan_id])
++	goto done;
++    }
++
++  if (is_add)
++    {
++      vlan_offload = rte_eth_dev_get_vlan_offload (xd->port_id);
++      vlan_offload |= RTE_ETH_VLAN_FILTER_OFFLOAD;
+ 
++      if ((r = rte_eth_dev_set_vlan_offload (xd->port_id, vlan_offload)))
++	{
++	  xd->num_subifs = prev_subifs;
++	  xd->vlan_filter_refs[vlan_id]--;
++	  err = clib_error_return (0, "rte_eth_dev_set_vlan_offload[%d]: %U",
++				   xd->port_id, format_dpdk_rte_err, r);
++	  goto done;
++	}
++    }
+ 
+-  if ((r =
+-       rte_eth_dev_vlan_filter (xd->port_id,
+-				t->sub.eth.outer_vlan_id, is_add)))
++  if ((r = rte_eth_dev_vlan_filter (xd->port_id, vlan_id, is_add)))
+     {
+-      xd->num_subifs = prev_subifs;
+-      err = clib_error_return (0, "rte_eth_dev_vlan_filter[%d]: %U", xd->port_id,
+-			       format_dpdk_rte_err, r);
++      /* A failed release leaves the entry in the device; the
++       * sub-interface goes either way. */
++      if (is_add)
++	{
++	  xd->num_subifs = prev_subifs;
++	  xd->vlan_filter_refs[vlan_id]--;
++	}
++      err = clib_error_return (0, "rte_eth_dev_vlan_filter[%d]: %U",
++			       xd->port_id, format_dpdk_rte_err, r);
+       goto done;
+     }
+ 
+--- a/src/plugins/dpdk/device/dpdk.h
++++ b/src/plugins/dpdk/device/dpdk.h
+@@ -121,6 +121,11 @@
+   u32 enable_rxq_int : 1;
+   u32 disable_rx_scatter : 1;
+   u32 program_vlans : 1;
++  /* The VLAN filter matches a frame's outer 802.1Q tag alone and sees
++   * an 802.1ad outer tag as no tag, proven on the device, so a two
++   * tag, inner-any or dot1ad sub-interface needs only its outer VID
++   * programmed (or none). Without it only one exact tag is taken. */
++  u32 vlan_filter_outer_tag : 1;
+   u32 mq_mode_none : 1;
+   u32 interface_number_from_port_id : 1;
+   u32 use_intel_phdr_cksum : 1;
+@@ -191,6 +196,11 @@
+   /* number of sub-interfaces */
+   u16 num_subifs;
+ 
++  /* sub-interfaces per programmed VLAN filter VID (vector indexed by
++   * VID): sub-interfaces share an outer VID, and the entry leaves the
++   * filter with the last of them */
++  u16 *vlan_filter_refs;
++
+   /* flow related */
+   u32 supported_flow_actions;
+   dpdk_flow_entry_t *flow_entries;	/* pool */
+--- a/src/plugins/dpdk/device/driver.c
++++ b/src/plugins/dpdk/device/driver.c
+@@ -65,6 +65,7 @@
+     .interface_name_prefix = "VirtualFunctionEthernet",
+     .use_intel_phdr_cksum = 1,
+     .program_vlans = 1,
++    .vlan_filter_outer_tag = 1,
+   },
+   {
+     .drivers = DPDK_DRIVERS ({ "net_dpaa2", "NXP DPAA2 Mac" }),
+--- a/src/vnet/interface.c
++++ b/src/vnet/interface.c
+@@ -614,6 +614,13 @@
+       log_err ("create_sw_interface: set flags failed\n  %U",
+ 	       format_clib_error, error);
+       call_sw_interface_add_del_callbacks (vnm, *sw_if_index, 0);
++      if (template->type == VNET_SW_INTERFACE_TYPE_SUB &&
++	  dev_class->subif_add_del_function)
++	{
++	  clib_error_t *undo = dev_class->subif_add_del_function (
++	    vnm, hi->hw_if_index, (struct vnet_sw_interface_t *) template, 0);
++	  clib_error_free (undo);
++	}
+       vnet_sw_interface_t *sw =
+ 	pool_elt_at_index (im->sw_interfaces, *sw_if_index);
+       pool_put (im->sw_interfaces, sw);
+@@ -648,6 +655,26 @@
+ 
+   call_sw_interface_add_del_callbacks (vnm, sw_if_index, /* is_create */ 0);
+ 
++  /* The device programmed what the sub-interface needs at its create
++   * (a VF's VLAN filter entry); release it, or the entry outlives the
++   * sub-interface and the shared table fills. */
++  if (sw->type == VNET_SW_INTERFACE_TYPE_SUB)
++    {
++      vnet_hw_interface_t *hi = vnet_get_sup_hw_interface (vnm, sw_if_index);
++      vnet_device_class_t *dev_class =
++	vnet_get_device_class (vnm, hi->dev_class_index);
++      if (dev_class->subif_add_del_function)
++	{
++	  clib_error_t *error = dev_class->subif_add_del_function (
++	    vnm, hi->hw_if_index, (struct vnet_sw_interface_t *) sw, 0);
++	  if (error)
++	    {
++	      log_err ("delete_sw_interface: %U", format_clib_error, error);
++	      clib_error_free (error);
++	    }
++	}
++    }
++
+   pool_put (im->sw_interfaces, sw);
+ }
+ 

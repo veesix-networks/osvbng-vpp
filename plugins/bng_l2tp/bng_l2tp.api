@@ -1,0 +1,764 @@
+/*
+ * Copyright 2026 The osvbng Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * bng_l2tp: L2TPv2 forwarding (rfc2661) for a LAC and an LNS, over an
+ * IPv4 or an IPv6 underlay. A control plane runs the control channel
+ * and programs what it negotiated: a tunnel (the two endpoints, both
+ * tunnel ids), then per call either a terminated session (an LNS's:
+ * the PPP link's addresses, MRU, echo and QoS) or a bridged one (a
+ * LAC's: the tunnel half of a session whose access half another
+ * plugin holds), and for an LNS the circuits at which a peer may open
+ * a tunnel. The plugin forwards data, redirects the control messages
+ * of what it holds to the control plane and builds the outer headers
+ * of what the control plane sends back. It never ends a tunnel or a
+ * session on its own.
+ *
+ * Every add is an upsert and every delete of what is absent succeeds.
+ * An index a reply returns is this VPP's own and never identity
+ * outside it.
+ */
+
+option version = "1.0.0";
+import "vnet/ip/ip_types.api";
+import "plugins/bng_qos/bng_qos_types.api";
+
+/** \brief What this plugin implements
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_l2tp_capabilities_get
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief Plugin capabilities
+    @param context - sender context, to match reply w/ request
+    @param retval - 0 on success
+    @param api_version - this API's major.minor as (major << 16 | minor)
+    @param lns - sessions are terminated here (bng_l2tp_session_add)
+    @param lac_bridge - sessions are bridged to an access plugin
+           (bng_l2tp_bridge_add); false when bng_pppoe, which holds the
+           other end of both bridge arcs, is not loaded, and then a
+           bridge add is refused with VNET_API_ERROR_FEATURE_DISABLED
+    @param underlay_ip4 - tunnels over IPv4
+    @param underlay_ip6 - tunnels over IPv6, the UDP checksum always
+           computed and a received zero checksum dropped (rfc8200 8.1)
+    @param data_sequencing - Ns is written on a terminated session's
+           data when its add asks (rfc2661 5.4, the LAC sent Sequencing
+           Required), and on a bridged session's while the LNS's own
+           data carries it; a received Ns is never acted on
+    @param control_rate_limit - a tunnel's control messages and a
+           circuit's tunnel id zero messages are each limited to the
+           rate their add gives, before the punt's own limit
+    @param dscp_marking - the outer header carries the DSCP a tunnel's
+           or a session's add gives (rfc3308)
+    @param lcp_echo_offload - a terminated session's echoes are
+           generated, answered and verified here, with a keepalive
+           event on failure
+    @param control_punt - control messages and unoffloaded PPP are
+           redirected; false when bng_punt is not loaded, and then
+           they are dropped and counted
+    @param qos_policer - a terminated session's add takes a policer
+           per direction; false without bng_qos
+    @param qos_scheduler - and a downstream scheduler; false without
+           bng_qos
+    @param max_tunnels - tunnels this instance is sized for
+    @param max_sessions - sessions, terminated and bridged together
+*/
+define bng_l2tp_capabilities_get_reply
+{
+  u32 context;
+  i32 retval;
+  u32 api_version;
+  bool lns;
+  bool lac_bridge;
+  bool underlay_ip4;
+  bool underlay_ip6;
+  bool data_sequencing;
+  bool control_rate_limit;
+  bool dscp_marking;
+  bool lcp_echo_offload;
+  bool control_punt;
+  bool qos_policer;
+  bool qos_scheduler;
+  u32 max_tunnels;
+  u32 max_sessions;
+};
+
+/** \brief Program one tunnel, or change one in place
+    A tunnel is identified by vrf_id, local_address and local_tunnel_id
+    (rfc2661 3.1: the id in a message is its recipient's). From this
+    call on its control messages are redirected to the control plane
+    with the index the reply returns, and nothing else addressed to
+    UDP 1701 is, so a control plane programs a tunnel before its first
+    message leaves. An add naming a programmed tunnel is its new shape:
+    the peer's id and port once learned, DF, the checksum, the DSCP and
+    the rate limit change in this one call with nothing absent in
+    between. The peer's address does not change (rfc2661 8.1: the
+    addresses "MUST remain static for the life of the tunnel"): an add
+    with another is refused with ENTRY_ALREADY_EXISTS.
+
+    Our UDP port is always 1701. Outer packets go to the peer over the
+    route to peer_address in vrf_id, followed as it changes; a peer
+    with no route sends nothing and counts it.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param vrf_id - the table the tunnel's addresses live in
+    @param local_address - ours, an address this VPP receives on; its
+           family is the tunnel's
+    @param peer_address - the peer's, of the same family
+    @param local_tunnel_id - the id we assigned, never zero
+    @param peer_tunnel_id - the id the peer assigned; zero until
+           learned, and written in every data message's header
+    @param peer_port - the peer's UDP port; zero until learned. Until
+           then messages go to port 1701 and a packet is accepted from
+           the peer's address on any port; from then on only from that
+           port
+    @param df - set the DF bit of the outer IPv4 header; an outer
+           packet over the path's MTU is then dropped and counted
+           instead of fragmented. No effect over IPv6
+    @param data_checksum - compute the UDP checksum of data messages
+           over IPv4 (rfc2661 8.1); control messages always carry one
+           and over IPv6 every message does, whatever this says
+    @param has_control_dscp - control_dscp is set
+    @param control_dscp - the DSCP of the outer header of this tunnel's
+           control messages, 0 to 63; without it they carry zero
+    @param control_rate - the limit of this tunnel's redirected control
+           messages in packets per second, with control_burst in
+           packets; both zero for no limit of the tunnel's own. One
+           without the other is refused with INVALID_VALUE
+    @param control_burst - see control_rate
+*/
+define bng_l2tp_tunnel_add
+{
+  u32 client_index;
+  u32 context;
+  u32 vrf_id;
+  vl_api_address_t local_address;
+  vl_api_address_t peer_address;
+  u16 local_tunnel_id;
+  u16 peer_tunnel_id;
+  u16 peer_port;
+  bool df;
+  bool data_checksum;
+  bool has_control_dscp;
+  u8 control_dscp;
+  u32 control_rate;
+  u32 control_burst;
+};
+
+/** \brief Reply for a tunnel add
+    @param context - sender context, to match reply w/ request
+    @param retval - 0 on success; INVALID_VALUE for a zero local id or
+           address, a DSCP above 63 or half a rate limit, NO_SUCH_FIB,
+           ENTRY_ALREADY_EXISTS for another peer address,
+           LIMIT_EXCEEDED
+    @param tunnel_index - the plugin's index: what a session add names
+           the tunnel by, what a redirected control message carries and
+           what an inject to the tunnel is addressed with
+*/
+define bng_l2tp_tunnel_add_reply
+{
+  u32 context;
+  i32 retval;
+  u32 tunnel_index;
+};
+
+/** \brief Delete one tunnel by its identity
+    Deleting a tunnel that is not programmed succeeds. One that still
+    holds sessions is refused with INSTANCE_IN_USE: its sessions are
+    deleted first, one call each.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param vrf_id - the tunnel's table
+    @param local_address - ours
+    @param local_tunnel_id - the id we assigned
+*/
+autoreply define bng_l2tp_tunnel_del
+{
+  u32 client_index;
+  u32 context;
+  u32 vrf_id;
+  vl_api_address_t local_address;
+  u16 local_tunnel_id;
+};
+
+/** \brief Dump tunnels, so a control plane that restarted adopts them
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_l2tp_tunnel_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief One tunnel as programmed, with its state and counters
+    @param context - sender context, to match reply w/ request
+    @param tunnel_index - the plugin's index
+    @param vrf_id - as given
+    @param local_address - as given
+    @param peer_address - as given
+    @param local_tunnel_id - as given
+    @param peer_tunnel_id - as given
+    @param peer_port - as given
+    @param df - as given
+    @param data_checksum - as given
+    @param has_control_dscp - as given
+    @param control_dscp - as given
+    @param control_rate - as given
+    @param control_burst - as given
+    @param sessions - sessions programmed on the tunnel
+    @param reachable - the peer has a route
+    @param path_mtu - the largest outer packet the path takes, 65535
+           when the path states none
+    @param checksum_offload - the output port computes the UDP
+           checksums; otherwise this plugin does
+    @param control_owner_thread - the worker that charges the control
+           rate limit; node-local, for operators
+    @param control_rx - control messages redirected, all threads
+    @param control_tx - control messages sent
+    @param control_limited - control messages dropped by the tunnel's
+           rate limit
+    @param peer_mismatch - packets dropped for another source address
+           or port than the peer's
+    @param unreachable - packets not sent for want of a route
+    @param fragmented - outer packets sent as fragments
+    @param df_drop - outer packets dropped over the path MTU with DF
+*/
+define bng_l2tp_tunnel_details
+{
+  u32 context;
+  u32 tunnel_index;
+  u32 vrf_id;
+  vl_api_address_t local_address;
+  vl_api_address_t peer_address;
+  u16 local_tunnel_id;
+  u16 peer_tunnel_id;
+  u16 peer_port;
+  bool df;
+  bool data_checksum;
+  bool has_control_dscp;
+  u8 control_dscp;
+  u32 control_rate;
+  u32 control_burst;
+  u32 sessions;
+  bool reachable;
+  u16 path_mtu;
+  bool checksum_offload;
+  u16 control_owner_thread;
+  u64 control_rx;
+  u64 control_tx;
+  u64 control_limited;
+  u64 peer_mismatch;
+  u64 unreachable;
+  u64 fragmented;
+  u64 df_drop;
+};
+
+/** \brief Program one terminated session, or change one in place
+    An LNS's session: PPP ends here. The session is identified by its
+    tunnel and local_session_id. Data from the peer is decapsulated
+    after the checks a PPPoE session's upstream gets (the source
+    address against the session's own and its framed routes, the MSS
+    clamp, the upstream policer) and looked up in vrf_id; the session's
+    addresses and prefixes are routed to it, and what is routed to it
+    is encapsulated toward the tunnel's peer after the MRU check, the
+    clamp, the downstream policer and the scheduler. PPP that is not
+    IPv4, IPv6 or an offloaded echo is redirected to the control plane
+    with the index the reply returns, from its protocol field; so is a
+    DHCPv6 datagram to UDP 547 inside the session.
+
+    Transmit always writes the PPP address and control octets and both
+    octets of the protocol; receive takes either form of each, per
+    packet (rfc1662 3.2, rfc1661 6.5). The Length field and an offset
+    are never sent and are accepted.
+
+    An add naming a programmed session is its new shape in this one
+    call on the same index, its counters and its Ns running on. A
+    session programmed by bng_l2tp_bridge_add is not changed into a
+    terminated one: such an add is refused with ENTRY_ALREADY_EXISTS.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param tunnel_index - the tunnel, by its add's reply
+    @param local_session_id - the id we assigned, never zero
+    @param peer_session_id - the id the peer assigned, never zero:
+           data cannot be sent without it
+    @param client_ip4 - the address the peer sends from and is routed
+           to; 0.0.0.0 for a session with no IPv4
+    @param slaac_prefix - the /64 the peer forms addresses in, routed
+           to the session and admitted as a source; unspecified for
+           none
+    @param delegated_prefix - a prefix routed to the peer's network at
+           its own length; length 0 for none
+    @param client_ip6 - the /128 the peer was assigned; :: for none
+    @param vrf_id - the table the subscriber is routed in, both
+           families; not the tunnel's
+    @param ppp_mtu - the peer's MRU: the largest IP packet sent to it
+    @param mss4 - the TCP MSS clamp for IPv4 SYNs, both directions; 0
+           clamps nothing
+    @param mss6 - the same for IPv6
+    @param send_sequence - write Ns on every data message to the peer
+           (rfc2661 5.4: the peer's ICCN carried Sequencing Required).
+           Ns starts at zero and is the session's own
+    @param has_session_dscp - session_dscp is set
+    @param session_dscp - the DSCP of the outer header of this
+           session's data, 0 to 63; without it the data carries zero
+    @param echo_enabled - run the echo offload for this session
+    @param echo_interval - seconds between Echo-Requests
+    @param echo_max_missed - intervals without a valid echo before the
+           event
+    @param tx_magic - our LCP Magic-Number, zero when none was
+           negotiated
+    @param rx_magic - the peer's, zero to verify nothing
+    @param up_policer - the policer of the peer's IP packets after the
+           source check (type NONE for none), the session's own object
+           as in bng_pppoe: kept across re-adds, rewritten in place
+           when it changes, freed when a re-add names NONE. Refused
+           with FEATURE_DISABLED without bng_qos
+    @param down_policer - the same for the packets routed to the peer,
+           metered before encapsulation
+    @param down_scheduler - the scheduler of the packets routed to the
+           peer (mode NONE for none), charged with the whole outer
+           packet. A session inside a tunnel has no port, so it joins
+           no port tree and its scheduler shapes the subscriber alone.
+           An outer packet that must be fragmented is not queued
+    @param group - the session's group, the key of the echo offload's
+           backup gate (bng_l2tp_group_set_backup); empty for none
+    @param n_framed_routes - how many framed routes follow, at most 16
+    @param framed_routes - prefixes of either family routed to this
+           session in vrf_id beside its own, and admitted as its
+           upstream sources; the whole set, replaced by a re-add. A
+           prefix another session of the table holds refuses the add
+           with ENTRY_ALREADY_EXISTS
+*/
+define bng_l2tp_session_add
+{
+  u32 client_index;
+  u32 context;
+  u32 tunnel_index;
+  u16 local_session_id;
+  u16 peer_session_id;
+  vl_api_ip4_address_t client_ip4;
+  vl_api_ip6_prefix_t slaac_prefix;
+  vl_api_ip6_prefix_t delegated_prefix;
+  vl_api_ip6_address_t client_ip6;
+  u32 vrf_id;
+  u16 ppp_mtu;
+  u16 mss4;
+  u16 mss6;
+  bool send_sequence;
+  bool has_session_dscp;
+  u8 session_dscp;
+  bool echo_enabled;
+  u32 echo_interval;
+  u32 echo_max_missed;
+  u32 tx_magic;
+  u32 rx_magic;
+  vl_api_bng_qos_policer_t up_policer;
+  vl_api_bng_qos_policer_t down_policer;
+  vl_api_bng_qos_scheduler_t down_scheduler;
+  string group[64];
+  u8 n_framed_routes;
+  vl_api_prefix_t framed_routes[n_framed_routes];
+};
+
+/** \brief Reply for a session add
+    @param context - sender context, to match reply w/ request
+    @param retval - 0 on success; NO_SUCH_ENTRY for a tunnel index
+           that names no tunnel
+    @param session_index - the plugin's index: what redirected PPP
+           carries, what an inject to the session is addressed with,
+           and what events and dumps name the session by
+*/
+define bng_l2tp_session_add_reply
+{
+  u32 context;
+  i32 retval;
+  u32 session_index;
+};
+
+/** \brief Program one bridged session, or change one in place
+    A LAC's session: the tunnel half of a session whose access half
+    another plugin holds (bng_pppoe's session, programmed with
+    l2tp_bridged and the index this call returns). Every PPP frame the
+    access half hands over is sent into the tunnel behind the data
+    header, unparsed, and every data message the peer sends for the
+    session is handed to the access half from its PPP protocol field.
+    Nothing of the session's PPP reaches the control plane from here
+    and nothing is originated into it.
+
+    Sequencing follows the LNS (rfc2661 5.4): Ns is written while the
+    LNS's last data message for the session carried it and not
+    otherwise, continuing from its last value when it resumes. There
+    is nothing to set.
+
+    The session's QoS and counters are its access half's. Refused with
+    FEATURE_DISABLED when the access plugin is not loaded. An add
+    naming a programmed bridged session changes the peer's id, the
+    DSCP and the access index in place; one naming a terminated session
+    is refused with ENTRY_ALREADY_EXISTS.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param tunnel_index - the tunnel, by its add's reply
+    @param local_session_id - the id we assigned, never zero
+    @param peer_session_id - the id the peer assigned, never zero
+    @param access_session_index - the access plugin's index of the
+           session's other half (bng_pppoe_session_add's reply)
+    @param has_session_dscp - session_dscp is set
+    @param session_dscp - the DSCP of the outer header of this
+           session's data, 0 to 63
+*/
+define bng_l2tp_bridge_add
+{
+  u32 client_index;
+  u32 context;
+  u32 tunnel_index;
+  u16 local_session_id;
+  u16 peer_session_id;
+  u32 access_session_index;
+  bool has_session_dscp;
+  u8 session_dscp;
+};
+
+/** \brief Reply for a bridge add
+    @param context - sender context, to match reply w/ request
+    @param retval - 0 on success
+    @param session_index - the plugin's index, what the access half is
+           programmed with
+*/
+define bng_l2tp_bridge_add_reply
+{
+  u32 context;
+  i32 retval;
+  u32 session_index;
+};
+
+/** \brief Delete one session, terminated or bridged, by its identity;
+    deleting a session that is not programmed, or naming a tunnel that
+    is not, succeeds
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param tunnel_index - the tunnel
+    @param local_session_id - the id we assigned
+*/
+autoreply define bng_l2tp_session_del
+{
+  u32 client_index;
+  u32 context;
+  u32 tunnel_index;
+  u16 local_session_id;
+};
+
+/** \brief Dump sessions, terminated and bridged
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_l2tp_session_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief One session as programmed, with its state and counters
+    The fields of a terminated session are zero for a bridged one.
+    @param context - sender context, to match reply w/ request
+    @param session_index - the plugin's index
+    @param tunnel_index - its tunnel
+    @param local_session_id - as given
+    @param peer_session_id - as given
+    @param bridged - a bridged session
+    @param access_session_index - a bridged session's access half
+    @param peer_sequences - a bridged session: the LNS's last data
+           message carried Ns, so ours do
+    @param next_ns - the Ns the next sequenced data message will carry
+    @param has_session_dscp - as given
+    @param session_dscp - as given
+    @param client_ip4 - as given
+    @param slaac_prefix - as given
+    @param delegated_prefix - as given
+    @param client_ip6 - as given
+    @param vrf_id - as given, 0 for a session with no address
+    @param ppp_mtu - as given
+    @param mss4 - as given
+    @param mss6 - as given
+    @param send_sequence - as given
+    @param echo_enabled - the offload runs
+    @param echo_interval - seconds
+    @param echo_max_missed - intervals
+    @param tx_magic - ours
+    @param rx_magic - the peer's
+    @param echo_missed - intervals missed so far
+    @param echo_timed_out - a timeout was reported and generation
+           stopped
+    @param echo_sent - Echo-Requests generated for the session
+    @param echo_timeouts_reported - keepalive events reported
+    @param rx_packets - IPv4 packets decapsulated, all threads
+    @param rx_bytes - their bytes
+    @param tx_packets - IPv4 packets encapsulated
+    @param tx_bytes - their bytes
+    @param rx6_packets - IPv6 packets decapsulated
+    @param rx6_bytes - their bytes
+    @param tx6_packets - IPv6 packets encapsulated
+    @param tx6_bytes - their bytes
+    @param up_policer - as given, type NONE for none
+    @param down_policer - as given
+    @param up_counters - the upstream policer's packets and bytes per
+           color
+    @param down_counters - the downstream policer's
+    @param owner_thread - the worker the session's policers, scheduler
+           and Ns live on; node-local, for operators
+    @param down_scheduler - as given, mode NONE for none
+    @param down_sched_counters - its classes' counters
+    @param group - as given
+    @param n_framed_routes - how many follow
+    @param framed_routes - as given
+*/
+define bng_l2tp_session_details
+{
+  u32 context;
+  u32 session_index;
+  u32 tunnel_index;
+  u16 local_session_id;
+  u16 peer_session_id;
+  bool bridged;
+  u32 access_session_index;
+  bool peer_sequences;
+  u16 next_ns;
+  bool has_session_dscp;
+  u8 session_dscp;
+  vl_api_ip4_address_t client_ip4;
+  vl_api_ip6_prefix_t slaac_prefix;
+  vl_api_ip6_prefix_t delegated_prefix;
+  vl_api_ip6_address_t client_ip6;
+  u32 vrf_id;
+  u16 ppp_mtu;
+  u16 mss4;
+  u16 mss6;
+  bool send_sequence;
+  bool echo_enabled;
+  u32 echo_interval;
+  u32 echo_max_missed;
+  u32 tx_magic;
+  u32 rx_magic;
+  u32 echo_missed;
+  bool echo_timed_out;
+  u64 echo_sent;
+  u64 echo_timeouts_reported;
+  u64 rx_packets;
+  u64 rx_bytes;
+  u64 tx_packets;
+  u64 tx_bytes;
+  u64 rx6_packets;
+  u64 rx6_bytes;
+  u64 tx6_packets;
+  u64 tx6_bytes;
+  vl_api_bng_qos_policer_t up_policer;
+  vl_api_bng_qos_policer_t down_policer;
+  vl_api_bng_qos_policer_counters_t up_counters;
+  vl_api_bng_qos_policer_counters_t down_counters;
+  u16 owner_thread;
+  vl_api_bng_qos_scheduler_t down_scheduler;
+  vl_api_bng_qos_scheduler_counters_t down_sched_counters;
+  string group[64];
+  u8 n_framed_routes;
+  vl_api_prefix_t framed_routes[n_framed_routes];
+};
+
+/** \brief Program one circuit, or change one in place
+    Where a peer may open a tunnel: a control message whose header
+    carries tunnel id zero (rfc2661 5.3: the sender has not been given
+    our id yet, which is an SCCRQ, and a StopCCN from a peer that gives
+    up before our reply) is redirected to the control plane when its
+    destination is local_address in vrf_id and its source lies within
+    one of the peers, with the index the reply returns and the sender's
+    address and port. Any other tunnel id zero message is dropped and
+    counted, never answered. A circuit is identified by vrf_id and
+    local_address; an add naming a programmed one replaces its peers
+    and its rate limit in this one call.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param vrf_id - the table the address lives in
+    @param local_address - ours, an address this VPP receives on
+    @param setup_rate - the limit of this circuit's redirected tunnel
+           id zero messages in packets per second, with setup_burst in
+           packets; both zero for none of its own. One without the
+           other is refused with INVALID_VALUE
+    @param setup_burst - see setup_rate
+    @param n_peers - how many prefixes follow, at most 64
+    @param peers - the prefixes a first message may come from, of the
+           local address's family; none admits nobody
+*/
+define bng_l2tp_circuit_add
+{
+  u32 client_index;
+  u32 context;
+  u32 vrf_id;
+  vl_api_address_t local_address;
+  u32 setup_rate;
+  u32 setup_burst;
+  u8 n_peers;
+  vl_api_prefix_t peers[n_peers];
+};
+
+/** \brief Reply for a circuit add
+    @param context - sender context, to match reply w/ request
+    @param retval - 0 on success; INVALID_VALUE for a zero address, a
+           peer of another family or beyond its length, more than 64
+           peers or half a rate limit; NO_SUCH_FIB
+    @param circuit_index - the plugin's index, what a redirected
+           tunnel id zero message carries
+*/
+define bng_l2tp_circuit_add_reply
+{
+  u32 context;
+  i32 retval;
+  u32 circuit_index;
+};
+
+/** \brief Delete one circuit by its identity; deleting one that is not
+    programmed succeeds. Tunnels opened through it are not touched
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param vrf_id - the circuit's table
+    @param local_address - ours
+*/
+autoreply define bng_l2tp_circuit_del
+{
+  u32 client_index;
+  u32 context;
+  u32 vrf_id;
+  vl_api_address_t local_address;
+};
+
+/** \brief Dump circuits
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_l2tp_circuit_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief One circuit as programmed, with its counters
+    @param context - sender context, to match reply w/ request
+    @param circuit_index - the plugin's index
+    @param vrf_id - as given
+    @param local_address - as given
+    @param setup_rate - as given
+    @param setup_burst - as given
+    @param control_owner_thread - the worker that charges the rate
+           limit; node-local, for operators
+    @param setup_rx - tunnel id zero messages redirected, all threads
+    @param setup_limited - dropped by the circuit's rate limit
+    @param peer_refused - dropped for a source outside the peers
+    @param n_peers - how many follow
+    @param peers - as given
+*/
+define bng_l2tp_circuit_details
+{
+  u32 context;
+  u32 circuit_index;
+  u32 vrf_id;
+  vl_api_address_t local_address;
+  u32 setup_rate;
+  u32 setup_burst;
+  u16 control_owner_thread;
+  u64 setup_rx;
+  u64 setup_limited;
+  u64 peer_refused;
+  u8 n_peers;
+  vl_api_prefix_t peers[n_peers];
+};
+
+/** \brief Mark a group backup or active (TR-459 R-108)
+    Terminated sessions of a marked group generate no Echo-Request and
+    drop a received one; their miss count is held at zero. Clearing
+    the mark starts every session's count from zero. Forwarding is
+    never gated: a backup forwards what reaches it. A group not yet
+    named is created active; an empty name is refused with
+    INVALID_VALUE. Which groups are backup is policy above this API.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param group - the group, as sessions name it
+    @param backup - true to mark, false to clear
+*/
+autoreply define bng_l2tp_group_set_backup
+{
+  u32 client_index;
+  u32 context;
+  string group[64];
+  bool backup;
+};
+
+/** \brief Dump every group named so far
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_l2tp_group_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief One group
+    @param context - sender context, to match reply w/ request
+    @param group - the group
+    @param backup - the gate: true while marked
+    @param sessions - sessions naming the group
+*/
+define bng_l2tp_group_details
+{
+  u32 context;
+  string group[64];
+  bool backup;
+  u32 sessions;
+};
+
+/** \brief Register for keepalive events
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param enable_disable - true to register, false to cancel
+    @param pid - sender's pid, echoed in every event
+*/
+autoreply define want_bng_l2tp_keepalive_events
+{
+  u32 client_index;
+  u32 context;
+  bool enable_disable;
+  u32 pid;
+};
+
+/** \brief A terminated session's keepalive timed out
+    Sent when echo_max_missed intervals passed without a valid echo
+    from the peer, and again once per interval while the session stays
+    programmed and silent: the plugin stops generating, keeps
+    forwarding and keeps the session until the control plane deletes
+    it (TR-459 4.5.39, 4.5.40). A valid echo from the peer clears the
+    state and resumes generation.
+    @param client_index - the registered client
+    @param pid - the registered pid
+    @param session_index - the plugin's index
+    @param tunnel_index - the session's tunnel
+    @param local_session_id - the id we assigned
+    @param missed - intervals missed when this event was sent
+*/
+define bng_l2tp_keepalive_event
+{
+  u32 client_index;
+  u32 pid;
+  u32 session_index;
+  u32 tunnel_index;
+  u16 local_session_id;
+  u32 missed;
+};
+
+service {
+  rpc want_bng_l2tp_keepalive_events returns want_bng_l2tp_keepalive_events_reply
+    events bng_l2tp_keepalive_event;
+};

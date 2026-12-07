@@ -1,0 +1,137 @@
+Problem: when a PMD raises RTE_ETH_EVENT_INTR_RESET the application must restart the port, and the dpdk plugin registers no handler, so the port stays broken until VPP restarts. On an Intel VF this follows every reset of its PF: a Linux ixgbe PF resets on a carrier loss with transmit pending and on its own MTU change, the VF loses its mailbox clear-to-send, and DPDK's ixgbevf reports the link down from then on, so one flap of the far end could leave a BNG access port dead (found on an X520, vbng #344).
+Fix: register the event on every port; the callback, on DPDK's interrupt thread, marks the device; dpdk-process, on the main thread, stops and starts each marked port that is admin up, with the workers held as an admin down and up holds them. Between the two the interface's link is set down: the stop forgets the device's link, the poll reports changes only, and a port whose carrier was gone when it started again otherwise read up for good. The start resets the VF with its PF and restores its MAC filters and VLAN filter table; all-multicast is then asked for again, off and on, because the stop's request can fail against the reset device and leave ethdev's flag set, so the start's request never reached the PF that cleared it. A start that fails, as it does while the PF is still resetting with no link, is tried again every second, its error dropped, since the failed start leaves the VF's mailbox interrupt off and no second event comes. Restarts are logged and counted per device.
+Upstream: not submitted: worth proposing on gerrit against master, which has the same gap.
+Upstream-Status: local-only
+
+--- a/src/plugins/dpdk/device/dpdk.h
++++ b/src/plugins/dpdk/device/dpdk.h
+@@ -201,6 +201,13 @@
+    * filter with the last of them */
+   u16 *vlan_filter_refs;
+ 
++  /* set by the PMD's RTE_ETH_EVENT_INTR_RESET (an interrupt thread),
++   * taken by dpdk-process, which restarts the port */
++  u8 reset_pending;
++  u32 n_resets;
++  /* a restart that failed is tried again from this time, 0 for none */
++  f64 reset_retry_at;
++
+   /* flow related */
+   u32 supported_flow_actions;
+   dpdk_flow_entry_t *flow_entries;	/* pool */
+--- a/src/plugins/dpdk/device/init.c
++++ b/src/plugins/dpdk/device/init.c
+@@ -282,6 +282,93 @@
+   vec_free (xstats_names);
+ }
+ 
++/*
++ * A PMD raises RTE_ETH_EVENT_INTR_RESET when its device must be
++ * restarted to work again: an Intel VF after its PF reset (an ixgbe PF
++ * resets on a carrier loss with transmit pending, or on its own MTU
++ * change), after which the VF reports its link down until restarted.
++ * The event arrives on DPDK's interrupt thread; dpdk-process restarts
++ * the port on the main thread (dpdk_restart_pending).
++ */
++static int
++dpdk_reset_event_cb (u16 port_id, enum rte_eth_event_type type, void *arg,
++		     void *ret_param)
++{
++  dpdk_main_t *dm = &dpdk_main;
++  uword index = pointer_to_uword (arg);
++
++  if (index < vec_len (dm->devices))
++    __atomic_store_n (&dm->devices[index].reset_pending, 1, __ATOMIC_RELEASE);
++  return 0;
++}
++
++/*
++ * Restart the ports whose PMD asked for it: stop and start, as an admin
++ * down and up does, with the workers held because they poll the
++ * queues. The start resets a VF with its PF and restores its MAC
++ * filters, multicast mode and VLAN filter. An admin down port is left
++ * alone; its next start is the restart.
++ *
++ * A start can fail while the PF is still resetting (a carrier loss
++ * resets an ixgbe PF with no link): the VF's reset handshake times out,
++ * and the failed start leaves the VF's mailbox interrupt off, so no
++ * second event comes. A failed restart is therefore tried again every
++ * second until one succeeds, its error dropped each time so a port
++ * that never recovers does not grow its error list.
++ */
++static void
++dpdk_restart_pending (vlib_main_t *vm, dpdk_main_t *dm)
++{
++  vnet_main_t *vnm = vnet_get_main ();
++  dpdk_device_t *xd;
++  f64 now = vlib_time_now (vm);
++
++  vec_foreach (xd, dm->devices)
++    {
++      int due = __atomic_exchange_n (&xd->reset_pending, 0, __ATOMIC_ACQUIRE);
++      if (xd->reset_retry_at != 0 && now >= xd->reset_retry_at)
++	due = 1;
++      if (!due)
++	continue;
++      xd->reset_retry_at = 0;
++      if (!(xd->flags & DPDK_DEVICE_FLAG_ADMIN_UP))
++	continue;
++      u32 n_errors = vec_len (xd->errors);
++      vlib_worker_thread_barrier_sync (vm);
++      dpdk_device_stop (xd);
++      /* The stop forgets the device's link without telling the
++       * interface, and the link poll reports a change only. Say the
++       * link is down, which a stopped port's is: left up, a port whose
++       * carrier was gone when it started again kept reading up, since
++       * down was no change from the forgotten state. */
++      vnet_hw_interface_set_flags (vnm, xd->hw_if_index, 0);
++      dpdk_device_start (xd);
++      if (vec_len (xd->errors) > n_errors)
++	{
++	  vlib_worker_thread_barrier_release (vm);
++	  for (u32 i = n_errors; i < vec_len (xd->errors); i++)
++	    vec_free (xd->errors[i].what);
++	  vec_set_len (xd->errors, n_errors);
++	  xd->reset_retry_at = now + 1.0;
++	  dpdk_log_warn ("[%u] the restart the PMD asked for failed; "
++			 "trying again in 1s",
++			 xd->port_id);
++	  continue;
++	}
++      /* The stop's all-multicast off can fail against a device that
++       * lost its PF, leaving ethdev's flag on, so the start's request
++       * never reaches the PF, whose reset cleared it: an Intel VF then
++       * drops every multicast its PF did not join (IPv6 ND, DHCPv6).
++       * Ask again, off then on, now the device answers. */
++      rte_eth_allmulticast_disable (xd->port_id);
++      rte_eth_allmulticast_enable (xd->port_id);
++      vlib_worker_thread_barrier_release (vm);
++      xd->n_resets++;
++      dpdk_log_notice ("[%u] the PMD asked for a reset; port restarted (%u)",
++		       xd->port_id, xd->n_resets);
++    }
++}
++
+ static clib_error_t *
+ dpdk_lib_init (dpdk_main_t * dm)
+ {
+@@ -362,6 +449,10 @@
+       xd->port_id = port_id;
+       xd->device_index = xd - dm->devices;
+       xd->per_interface_next_index = ~0;
++      /* by index: the device vector moves while it grows */
++      rte_eth_dev_callback_register (port_id, RTE_ETH_EVENT_INTR_RESET,
++				     dpdk_reset_event_cb,
++				     uword_to_pointer (xd->device_index, void *));
+ 
+       clib_memcpy (&xd->conf, &dm->default_port_conf,
+ 		   sizeof (dpdk_port_conf_t));
+@@ -1696,6 +1787,8 @@
+ 	/* skip the poll if an admin up down is in progress (on any interface) */
+ 	continue;
+ 
++      dpdk_restart_pending (vm, dm);
++
+       vec_foreach (xd, dm->devices)
+       {
+ 	f64 now = vlib_time_now (vm);

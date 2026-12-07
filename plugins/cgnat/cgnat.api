@@ -1,0 +1,580 @@
+/*
+ * Copyright 2026 The osvbng Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * cgnat: NAT44 for a BNG in TR-459.2's CP-centric model (osvbng ADR 0062;
+ * context/design/cgnat.md). A control plane programs pools (the outside
+ * prefixes in an outside table, the inside tables, the port range and
+ * block size, the behaviours and timeouts in the RFCs' vocabulary, a
+ * session capacity and the port choice key) and one mapping per inside
+ * address (its blocks of outside ports, allocated by the control
+ * plane). The plugin translates on those blocks, keeps the per-flow
+ * state itself and allocates no block. Every add is an upsert and every
+ * delete of what is absent succeeds (osvbng rule 12).
+ *
+ * Table ids and interface indices here are this node's own: the
+ * control plane's driver resolves its names to them at its edge and
+ * nothing of them crosses the SCi (osvbng rule 5).
+ */
+
+option version = "1.3.0";
+import "vnet/interface_types.api";
+import "vnet/ip/ip_types.api";
+
+/** \brief What this plugin implements. Asked before a control plane
+    relies on a behavior.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define cgnat_capabilities_get
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief Plugin capabilities
+    @param context - sender context, to match reply w/ request
+    @param retval - 0 on success
+    @param api_version - this API's major.minor as (major << 16 | minor)
+    @param cp_centric - the control plane allocates every block and the
+           plugin translates on explicit mappings (TR-459.2 3.3.1);
+           false when bng_qos (the owner rule) is not loaded, and then
+           every upsert is refused with FEATURE_DISABLED
+    @param max_pools - pools this instance is sized for
+    @param max_mappings - mappings this instance is sized for, over
+           every worker
+    @param filtering_eif - endpoint-independent filtering (rfc4787 5)
+    @param filtering_adf - address-dependent filtering
+    @param replace - an upsert naming a programmed pool or mapping is
+           its new shape in that one call; an identical upsert and a
+           delete of an absent object succeed
+    @param exhausted_event - the ports-exhausted event (want_cgnat_events);
+           (1.3) the event carries its reason and the refused flow's
+           protocol, and the session limit raises it too
+    @param icmp_errors - (1.1) ICMP errors translated by their inner
+           packet in both directions on the owner (rfc5508 4), queries
+           by their identifier (rfc5508 3), the other ICMP types
+           dropped and counted (rfc5508 7 REQ-10)
+    @param hairpinning - (1.1) a packet to another subscriber's outside
+           endpoint is translated twice and delivered with the
+           sender's outside endpoint (rfc4787 REQ-9, rfc5382 REQ-8,
+           rfc5508 5)
+    @param fragments - (1.1) fragments are keyed by their first
+           fragment's ports through VPP's shallow virtual reassembly
+           (rfc4787 REQ-14)
+    @param portless_refusal - (1.1) a protocol without ports from a
+           mapped source is dropped, counted per pool and per mapping,
+           and answered with ICMP Protocol Unreachable at the
+           mapping's one-per-second bound
+    @param block_ranges - (1.2) a mapping's block may span several
+           whole block sizes on the pool's block grid (a deterministic
+           pool's range, rfc7422 2 step 2); the keyed port choice runs
+           over the whole range
+    @param destination_bypass - (1.2) the pool's no-translate
+           destinations are matched by cgnat-in2out and a packet to one
+           continues untranslated (rfc6888 REQ-6)
+*/
+define cgnat_capabilities_get_reply
+{
+  u32 context;
+  i32 retval;
+  u32 api_version;
+  bool cp_centric;
+  u32 max_pools;
+  u32 max_mappings;
+  bool filtering_eif;
+  bool filtering_adf;
+  bool replace;
+  bool exhausted_event;
+  bool icmp_errors;
+  bool hairpinning;
+  bool fragments;
+  bool portless_refusal;
+  bool block_ranges;
+  bool destination_bypass;
+};
+
+/** \brief One block of outside ports on one outside address
+    @param outside_address - the address, inside one of the pool's
+           outside prefixes
+    @param port_start - the first port of the block
+    @param port_end - the last port of the block, inclusive
+*/
+typedef cgnat_block
+{
+  vl_api_ip4_address_t outside_address;
+  u16 port_start;
+  u16 port_end;
+};
+
+/** \brief One destination the pool does not translate (rfc6888 REQ-6)
+    @param prefix - the destination prefix in the inside table
+    @param port_start - the first destination port, 0 with port_end 0
+           for any port and any protocol
+    @param port_end - the last destination port, inclusive
+*/
+typedef cgnat_destination
+{
+  vl_api_prefix_t prefix;
+  u16 port_start;
+  u16 port_end;
+};
+
+/** \brief Filtering behaviour (rfc4787 5, rfc7857 6)
+    ENDPOINT_INDEPENDENT admits an inbound packet to an open mapping
+    from any remote endpoint; ADDRESS_DEPENDENT only from a remote
+    address the mapping has a session to.
+*/
+enum cgnat_filtering : u8
+{
+  CGNAT_FILTERING_ENDPOINT_INDEPENDENT = 1,
+  CGNAT_FILTERING_ADDRESS_DEPENDENT = 2,
+};
+
+/** \brief Program a pool, or change a programmed one in place
+    An upsert naming a pool_id already programmed is that pool's new
+    shape. A changed max_sessions re-sizes the per-worker session
+    pools under one barrier, clearing the pool's translation sessions
+    (every flow resumes on its next packet with the same port); it is
+    refused when a worker's live sessions exceed its new share. A
+    changed outside table, port range or block size ends the pool's
+    sessions the same way; a changed timeout, filtering or limit
+    applies in place.
+    @param pool_id - the control plane's numeric pool id (the IPFIX
+           natInstanceID), the key of the pool here
+    @param filtering - the filtering behaviour
+    @param outside_vrf_id - the table the outside prefixes are routed
+           in (the out2in DPO is installed there)
+    @param n_inside_vrfs - how many of inside_vrf_ids are set
+    @param inside_vrf_ids - the tables whose sources this pool
+           translates (a mapping names one of them)
+    @param n_outside_prefixes - how many of outside_prefixes are set
+    @param outside_prefixes - the outside addresses as prefixes,
+           contiguous or not (rfc6888 REQ-3); the blocks the control
+           plane allocates lie inside them
+    @param port_range_start - the first usable outside port
+    @param port_range_end - the last usable outside port, inclusive
+    @param block_size - ports per block; divides the range
+    @param max_blocks_per_subscriber - blocks one mapping may carry
+    @param max_sessions_per_subscriber - translation sessions one
+           mapping may hold at once (rfc6888 REQ-4); the next is a
+           counted drop, never an eviction
+    @param session_rate_limit - new sessions per second one mapping
+           may create (rfc6888 REQ-4 c); 0 for no limit
+    @param max_sessions - translation sessions this pool may hold on
+           this instance, divided across the workers at upsert
+    @param port_reuse_timeout - seconds a released UDP or ICMP port
+           rests before it is handed out again (rfc6888 REQ-8), and
+           every port of the pool's blocks after a state loss (a
+           resize or reshape here, a mapping re-asserted with
+           rest_ports) except the one a flow's keyed first choice
+           names (REQ-8 b)
+    @param udp_timeout - idle seconds of a UDP session (rfc4787 REQ-5)
+    @param tcp_established_timeout - idle seconds of an established TCP
+           session (rfc5382 REQ-5)
+    @param tcp_transitory_timeout - idle seconds of a TCP session in
+           any other state (rfc5382 REQ-5, rfc7857 2.1)
+    @param icmp_timeout - idle seconds of an ICMP query session
+           (rfc5508 REQ-2)
+    @param port_key - the 64-bit secret of the keyed port choice: the
+           slot a flow's (protocol, inside port) takes within its
+           block is a keyed hash of them, so two instances programmed
+           with the same pool pick the same port (ADR 0062 point 7)
+*/
+autoreply define cgnat_pool_upsert
+{
+  u32 client_index;
+  u32 context;
+  u32 pool_id;
+  vl_api_cgnat_filtering_t filtering;
+  u32 outside_vrf_id;
+  u8 n_inside_vrfs;
+  u32 inside_vrf_ids[16];
+  u8 n_outside_prefixes;
+  vl_api_prefix_t outside_prefixes[16];
+  u16 port_range_start;
+  u16 port_range_end;
+  u16 block_size;
+  u8 max_blocks_per_subscriber;
+  u32 max_sessions_per_subscriber;
+  u32 session_rate_limit;
+  u32 max_sessions;
+  u32 port_reuse_timeout;
+  u32 udp_timeout;
+  u32 tcp_established_timeout;
+  u32 tcp_transitory_timeout;
+  u32 icmp_timeout;
+  u64 port_key;
+};
+
+/** \brief Delete a pool and every mapping on it
+    @param pool_id - the pool; one not programmed succeeds
+*/
+autoreply define cgnat_pool_del
+{
+  u32 client_index;
+  u32 context;
+  u32 pool_id;
+};
+
+/** \brief Dump every pool with its configuration and summed counters
+*/
+define cgnat_pool_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief One pool as programmed, with its counters over every worker
+    @param sessions - translation sessions live now
+    @param mappings - mappings on this pool
+    @param in2out_packets - packets translated inside to outside
+    @param out2in_packets - packets translated outside to inside
+    @param sessions_created - translation sessions created
+    @param sessions_expired - translation sessions ended by their timer
+    @param port_exhaustion_drops - inside packets dropped because the
+           mapping's blocks had no free port (rfc6888 REQ-11)
+    @param session_limit_drops - inside packets dropped at
+           max_sessions_per_subscriber
+    @param rate_limit_drops - inside packets dropped at
+           session_rate_limit
+    @param capacity_drops - inside packets dropped because the worker's
+           session pool was full
+    @param no_mapping_drops - outside packets to a block with no
+           mapping or to a port no inside flow holds, and inside
+           packets of an address with no mapping in a translated table
+    @param filtered_drops - outside packets refused by the filtering
+    @param portless_drops - packets of a protocol with no port, inside
+           (answered with ICMP protocol unreachable at the bound) and
+           outside
+    @param handoffs - packets handed to their owner worker
+    @param handoff_congestion_drops - packets dropped at a full queue
+    @param icmp_errors_sent - ICMP destination unreachable sent to a
+           subscriber: code 1 for an exhausted mapping, code 2 for a
+           protocol without ports
+    @param events_sent - ports-exhausted events raised
+    @param barriers - worker barriers this plugin has taken since
+           start, over every pool: a pool upsert, resize or delete and
+           nothing else (the lab reads it across the mapping churn)
+    @param icmp_unsupported_drops - (1.1) ICMP packets of a type that
+           is neither a query nor an error, and errors whose checksum
+           or inner packet failed the checks of rfc5508 REQ-3
+    @param icmp_error_no_mapping_drops - (1.1) ICMP errors about a
+           packet no mapping holds (rfc5508 REQ-4, REQ-5)
+    @param icmp_errors_translated - (1.1) ICMP errors translated, both
+           directions
+    @param hairpinned - (1.1) packets from one subscriber to another's
+           outside endpoint, translated twice
+    @param fragments - (1.1) fragments translated after the shallow
+           reassembly, both directions
+    @param bypassed - (1.2) inside packets to one of the pool's
+           no-translate destinations, passed untranslated
+    @param n_destinations - (1.2) how many of destinations are set
+    @param destinations - (1.2) the no-translate destination set as
+           programmed
+*/
+define cgnat_pool_details
+{
+  u32 context;
+  u32 pool_id;
+  vl_api_cgnat_filtering_t filtering;
+  u32 outside_vrf_id;
+  u8 n_inside_vrfs;
+  u32 inside_vrf_ids[16];
+  u8 n_outside_prefixes;
+  vl_api_prefix_t outside_prefixes[16];
+  u16 port_range_start;
+  u16 port_range_end;
+  u16 block_size;
+  u8 max_blocks_per_subscriber;
+  u32 max_sessions_per_subscriber;
+  u32 session_rate_limit;
+  u32 max_sessions;
+  u32 port_reuse_timeout;
+  u32 udp_timeout;
+  u32 tcp_established_timeout;
+  u32 tcp_transitory_timeout;
+  u32 icmp_timeout;
+  u64 port_key;
+  u64 sessions;
+  u64 mappings;
+  u64 in2out_packets;
+  u64 out2in_packets;
+  u64 sessions_created;
+  u64 sessions_expired;
+  u64 port_exhaustion_drops;
+  u64 session_limit_drops;
+  u64 rate_limit_drops;
+  u64 capacity_drops;
+  u64 no_mapping_drops;
+  u64 filtered_drops;
+  u64 portless_drops;
+  u64 handoffs;
+  u64 handoff_congestion_drops;
+  u64 icmp_errors_sent;
+  u64 events_sent;
+  u64 barriers;
+  u64 icmp_unsupported_drops;
+  u64 icmp_error_no_mapping_drops;
+  u64 icmp_errors_translated;
+  u64 hairpinned;
+  u64 fragments;
+  u64 bypassed;
+  u8 n_destinations;
+  vl_api_cgnat_destination_t destinations[32];
+};
+
+/** \brief Program a mapping, or change a programmed one in place
+    The mapping is keyed by (vrf_id, inside_address). A new mapping is
+    given an owner worker by bng_qos's rule from the access port's
+    NUMA node and delivered to it by interrupt; the owner installs it
+    and no barrier is taken. An upsert naming a programmed mapping is
+    its new set of blocks on the same owner: a block that stays keeps
+    its sessions, one that leaves has its sessions ended, one that
+    joins is installed, with no moment where the mapping is absent. An
+    identical upsert changes nothing. The reply arrives when the
+    command is queued to the owner; the dump shows the mapping once the
+    owner installed it.
+    @param pool_id - the pool the blocks come from; must be programmed
+    @param vrf_id - the inside table, one of the pool's
+    @param inside_address - the subscriber's address in that table
+    @param sw_if_index - the access port (or circuit) the subscriber is
+           behind, for the owner's NUMA set; ~0 for no preference
+    @param n_blocks - how many of blocks are set, 1 to 16
+    @param blocks - the blocks, each inside an outside prefix of the
+           pool, aligned to the pool's block size and (1.2) one or
+           more whole block sizes long: a deterministic pool's range
+           is one block of several (rfc7422 2 step 2), owned as a
+           whole, its ports chosen by the keyed slot over the range
+    @param rest_ports - every port of a block this call installs
+           rests for the pool's port_reuse_timeout, except to the flow
+           whose keyed first choice it is: set by a control plane that
+           re-asserts a mapping this instance held before a state loss
+           (a dataplane restart), so a port an old flow used is not
+           handed to a new one while the old peer may still send
+           (rfc6888 REQ-8, with its exception b for the flow itself).
+           False for a block that is new to this instance: its ports
+           are free at once (the control plane kept the block idle
+           after its last holder released it)
+*/
+autoreply define cgnat_mapping_upsert
+{
+  u32 client_index;
+  u32 context;
+  u32 pool_id;
+  u32 vrf_id;
+  vl_api_ip4_address_t inside_address;
+  vl_api_interface_index_t sw_if_index;
+  u8 n_blocks;
+  vl_api_cgnat_block_t blocks[16];
+  bool rest_ports;
+};
+
+/** \brief Delete a mapping and end its sessions on the owner
+    @param vrf_id - the inside table
+    @param inside_address - the address; a mapping not programmed
+           succeeds
+*/
+autoreply define cgnat_mapping_del
+{
+  u32 client_index;
+  u32 context;
+  u32 vrf_id;
+  vl_api_ip4_address_t inside_address;
+};
+
+/** \brief Dump mappings, every one or the one named
+    @param all - every mapping; else vrf_id and inside_address name one
+*/
+define cgnat_mapping_dump
+{
+  u32 client_index;
+  u32 context;
+  bool all;
+  u32 vrf_id;
+  vl_api_ip4_address_t inside_address;
+};
+
+/** \brief One mapping as the owner holds it, with its counters
+    @param owner_thread - the worker that holds it (this node's own
+           display, never identity)
+    @param installed - the owner has installed it (false between the
+           upsert and the owner's interrupt)
+    @param active_sessions - translation sessions live now
+    @param ports_in_use - outside ports held by a session or resting
+    @param portless_drops - (1.1) the subscriber's packets of a protocol
+           with no port, dropped and answered at the bound
+*/
+define cgnat_mapping_details
+{
+  u32 context;
+  u32 pool_id;
+  u32 vrf_id;
+  vl_api_ip4_address_t inside_address;
+  u16 owner_thread;
+  bool installed;
+  u8 n_blocks;
+  vl_api_cgnat_block_t blocks[16];
+  u32 active_sessions;
+  u32 ports_in_use;
+  u64 in2out_packets;
+  u64 in2out_bytes;
+  u64 out2in_packets;
+  u64 out2in_bytes;
+  u64 port_exhaustion_drops;
+  u64 session_limit_drops;
+  u64 rate_limit_drops;
+  u64 portless_drops;
+};
+
+/** \brief One mapping's counters, for the statistics reports
+    @param vrf_id - the inside table
+    @param inside_address - the address
+*/
+define cgnat_mapping_counters
+{
+  u32 client_index;
+  u32 context;
+  u32 vrf_id;
+  vl_api_ip4_address_t inside_address;
+};
+
+/** \brief The counters; retval NO_SUCH_ENTRY for an unknown mapping
+*/
+define cgnat_mapping_counters_reply
+{
+  u32 context;
+  i32 retval;
+  u32 active_sessions;
+  u32 ports_in_use;
+  u64 in2out_packets;
+  u64 in2out_bytes;
+  u64 out2in_packets;
+  u64 out2in_bytes;
+  u64 port_exhaustion_drops;
+  u64 session_limit_drops;
+  u64 rate_limit_drops;
+  u64 portless_drops;
+};
+
+/** \brief Ask for, or stop, the ports-exhausted events
+    @param enable_disable - true to receive them
+    @param pid - the client's pid
+*/
+autoreply define want_cgnat_events
+{
+  u32 client_index;
+  u32 context;
+  bool enable_disable;
+  u32 pid;
+};
+
+/** \brief Why a mapping refused a new session (1.3)
+    PORTS_EXHAUSTED: the mapping's blocks had no free port (rfc6888
+    REQ-11; the control plane allocates the next block when the pool
+    allows). SESSION_LIMIT: the mapping holds max_sessions_per_subscriber
+    sessions (rfc6888 REQ-4 a; rfc8158 4.6.7.3's per-user quota event
+    on the control plane). A 1.2 plugin sent no reason; 0 reads as
+    PORTS_EXHAUSTED.
+*/
+enum cgnat_event_reason : u8
+{
+  CGNAT_EVENT_REASON_API_PORTS_EXHAUSTED = 0,
+  CGNAT_EVENT_REASON_API_SESSION_LIMIT = 1,
+};
+
+/** \brief A mapping refused a new session: no free port, or the
+    session limit
+    Raised at most once per second per mapping while a condition
+    holds, whichever the reason (rfc6888 REQ-11's notification;
+    TR-459.2 5.3.3). The control plane allocates the next block when
+    the pool allows and re-asserts the mapping, or records the quota
+    event.
+    @param pool_id - the pool
+    @param vrf_id - the inside table
+    @param inside_address - the mapping
+    @param reason - (1.3) why
+    @param protocol - (1.3) the IP protocol of the refused flow
+*/
+define cgnat_ports_exhausted_event
+{
+  u32 client_index;
+  u32 pid;
+  u32 pool_id;
+  u32 vrf_id;
+  vl_api_ip4_address_t inside_address;
+  vl_api_cgnat_event_reason_t reason;
+  u8 protocol;
+};
+
+service {
+  rpc want_cgnat_events returns want_cgnat_events_reply
+    events cgnat_ports_exhausted_event;
+};
+
+/** \brief Run cgnat-in2out on an interface, or stop
+    The inside-to-outside translation is a feature on the ip4-unicast
+    arc of the access interfaces the control plane names; the node
+    itself decides per packet from the pools' inside tables whether a
+    packet is translated, so an interface whose sessions are in no
+    pool's table pays one bitmap test. Idempotent: an enable of an
+    enabled interface and a disable of a disabled one succeed and
+    change nothing.
+    @param sw_if_index - the interface (an attachment circuit's
+           sub-interface, or its parent)
+    @param enable - true to run the feature, false to stop
+    @param drop_unmapped - (1.3) drop a packet whose source has no
+    mapping in its table instead of passing it: the routed inside
+    interface of a translator without session plugins, where an
+    untranslated private source must not reach the core. An access
+    circuit leaves it false: a subscriber of an N:1 circuit with no
+    pool is forwarded as the NAT-less row says
+*/
+autoreply define cgnat_interface_enable_disable
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  bool enable;
+  bool drop_unmapped;
+};
+
+/** \brief Dump the interfaces cgnat-in2out runs on
+*/
+define cgnat_interface_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief One interface with the feature enabled
+*/
+define cgnat_interface_details
+{
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+};
+
+/** \brief Set a pool's no-translate destination set (rfc6888 REQ-6)
+    Replaces the set; an empty set clears it; an identical set changes
+    nothing. (1.2) cgnat-in2out matches it on the owner for a flow its
+    session table misses, and for ICMP errors, ICMP types it does not
+    translate and protocols without ports: a packet to a destination
+    in the set continues untranslated in the inside table, counted as
+    bypassed, and makes no session. An entry without a port range
+    matches any packet to its prefix; one with a range matches a TCP
+    or UDP datagram whose destination port lies in it. The set is
+    written under the worker barrier (a configuration change).
+    @param pool_id - the pool
+    @param n_destinations - how many of destinations are set
+*/
+autoreply define cgnat_destinations_set
+{
+  u32 client_index;
+  u32 context;
+  u32 pool_id;
+  u8 n_destinations;
+  vl_api_cgnat_destination_t destinations[32];
+};

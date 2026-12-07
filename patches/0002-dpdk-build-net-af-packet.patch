@@ -1,0 +1,26 @@
+Problem: VPP builds DPDK without the net_af_packet PMD, so a dataplane cannot run its dpdk plugin over a kernel interface, and a lab without DPDK-capable hardware cannot exercise the dpdk device path at all (osvbng ADR 0052 point 11: the vdev suite). The plugin's driver table also knows the PMD only by its pre-20.11 name, so with the PMD built the port has no driver entry, is named Ethernet<n>, and a sub-interface on it dereferences the missing entry (device.c dpdk_subif_add_del_function). The PMD only probes when a vdev names it, so a deployment that names none is unchanged.
+Upstream: not submitted: upstream disables the PMD on purpose in favour of VPP's own af_packet plugin, which is right for forwarding and is what osvbng uses for kernel-bound ports; the PMD is wanted here only as a test device. The driver table's stale name is an upstream defect worth proposing on its own.
+Upstream-Status: local-only
+
+--- a/build/external/packages/dpdk.mk
++++ b/build/external/packages/dpdk.mk
+@@ -76,7 +76,6 @@
+ 	event/\*,							\
+ 	mempool/dpaa,						\
+ 	mempool/cnxk,						\
+-	net/af_packet,						\
+ 	net/bnx2x,							\
+ 	net/bonding,						\
+ 	net/cnxk,							\
+--- a/src/plugins/dpdk/device/driver.c
++++ b/src/plugins/dpdk/device/driver.c
+@@ -105,7 +105,8 @@
+     .enable_lsc_int = 1,
+   },
+   {
+-    .drivers = DPDK_DRIVERS ({ "AF_PACKET PMD", "af_packet" }),
++    .drivers = DPDK_DRIVERS ({ "net_af_packet", "AF_PACKET PMD" },
++			     { "AF_PACKET PMD", "af_packet" }),
+     .interface_name_prefix = "af_packet",
+   },
+   {

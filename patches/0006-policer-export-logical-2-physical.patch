@@ -1,0 +1,16 @@
+Problem: policer.h exposes the policer plugin to other plugins (policer_get_main and policer_get_counters, resolved with vlib_get_plugin_symbol), and police_inlines.h lets them meter on policer_t objects of their own, but the one function that turns a configuration (kbps and bytes) into a policer_t, pol_logical_2_physical, is built with the plugin's hidden visibility and cannot be resolved. A plugin that owns its own policer objects, as a per-subscriber dataplane must when a subscriber is not an interface, has to carry a copy of the conversion or go without.
+Fix: export pol_logical_2_physical, the same way as the two accessors.
+Upstream: not submitted: worth proposing on gerrit against master, which carries the same code.
+Upstream-Status: local-only
+
+--- a/src/plugins/policer/xlate.c
++++ b/src/plugins/policer/xlate.c
+@@ -981,7 +981,7 @@
+  * Output: physical structure is returned in 'phys',
+  * Return: Status, success or failure code.
+  */
+-int
++__clib_export int
+ pol_logical_2_physical (const qos_pol_cfg_params_st *cfg, policer_t *phys)
+ {
+   int rc;

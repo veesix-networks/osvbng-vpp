@@ -1,0 +1,168 @@
+/*
+ * Copyright 2026 The osvbng Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * bng_l2gw: layer 2 wholesale lines between an access tuple and a
+ * handoff, with the VLAN rewrite, per-line counters, the dampened
+ * first-frame punt of an armed S-VLAN, a backup gate per group and a
+ * RARP announce on a group's activation. Which lines, tags and groups
+ * exist is policy above this API (bng_l2gw.h).
+ */
+
+option version = "1.0.0";
+import "vnet/interface_types.api";
+import "vnet/ethernet/ethernet_types.api";
+
+/** \brief What this plugin implements.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_l2gw_capabilities_get
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief Plugin capabilities
+    @param context - sender context, to match reply w/ request
+    @param retval - 0 on success
+    @param api_version - (major << 16 | minor)
+    @param punt - the trigger punt reaches the control plane: false
+           when bng_punt is not loaded, and then an armed tuple's
+           frames drop
+*/
+define bng_l2gw_capabilities_get_reply
+{
+  u32 context;
+  i32 retval;
+  u32 api_version;
+  bool punt;
+};
+
+/** \brief Add or replace a line. The access tuple is its key: an add
+    naming the key of a line that exists is that line's new shape, in
+    this one call.
+    @param sw_if_index - the access interface
+    @param outer_first - the access S-VLAN, or the first of a
+           transparent line's range
+    @param outer_last - a transparent line's last S-VLAN; equal to
+           outer_first otherwise
+    @param inner - the access C-VLAN; 0 for a one-tag line, ignored on
+           a transparent one
+    @param outer_tpid - the access outer tag's TPID, 0x88a8 or 0x8100
+    @param transparent - every C-VLAN of the S-VLANs, the inner tag
+           passing through as received
+    @param handoff_sw_if_index - the handoff interface
+    @param handoff_n_tags - tags toward the handoff: 1 or 2; 0 on a
+           transparent line keeps each outer as received
+    @param handoff_outer - the handoff S-VLAN
+    @param handoff_inner - the handoff C-VLAN when handoff_n_tags is 2
+    @param handoff_outer_tpid - 0x88a8 or 0x8100
+    @param group - the group whose state gates the line; empty for none
+    @param has_client_mac - announce the line from client_mac when its
+           group becomes active here
+    @param client_mac - the subscriber's MAC
+*/
+define bng_l2gw_line_add
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  u16 outer_first;
+  u16 outer_last;
+  u16 inner;
+  u16 outer_tpid;
+  bool transparent;
+  vl_api_interface_index_t handoff_sw_if_index;
+  u8 handoff_n_tags;
+  u16 handoff_outer;
+  u16 handoff_inner;
+  u16 handoff_outer_tpid;
+  string group[64];
+  bool has_client_mac;
+  vl_api_mac_address_t client_mac;
+};
+
+define bng_l2gw_line_add_reply
+{
+  u32 context;
+  i32 retval;
+  u32 line_index;
+};
+
+/** \brief Delete a line by its access key; absent succeeds.
+    @param sw_if_index - the access interface
+    @param outer - its S-VLAN, the first of a transparent line's range
+    @param inner - its C-VLAN, 0 for a one-tag or transparent line
+    @param transparent - the line is a transparent one
+*/
+autoreply define bng_l2gw_line_del
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  u16 outer;
+  u16 inner;
+  bool transparent;
+};
+
+/** \brief Arm or disarm an interface's S-VLANs: a frame of a tuple with
+    no line is punted once per hold (mode 1 a DHCPv4 or DHCPv6 message
+    only, mode 2 any frame) and nothing else of it crosses. An add of
+    what is armed is its new mode; a delete of what is not succeeds.
+    @param is_add - arm, or disarm
+    @param sw_if_index - the access interface
+    @param outer_first - the first S-VLAN
+    @param outer_last - the last S-VLAN
+    @param two_tags - a line is an S and C pair; else one S-VLAN
+    @param mode - 1 DHCP, 2 packet
+*/
+autoreply define bng_l2gw_arm_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  vl_api_interface_index_t sw_if_index;
+  u16 outer_first;
+  u16 outer_last;
+  bool two_tags;
+  u8 mode;
+};
+
+/** \brief A group's state here. Backup, its lines forward nothing;
+    becoming active, its lines with a client MAC are announced. A group
+    is made by its first set.
+*/
+autoreply define bng_l2gw_group_set
+{
+  u32 client_index;
+  u32 context;
+  string name[64];
+  bool is_active;
+};
+
+/** \brief Every line's counters. */
+define bng_l2gw_line_counters_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief One line's counters, keyed as its add was.
+    @param up_packets, up_bytes - frames from the access side
+    @param down_packets, down_bytes - frames from the handoff side
+*/
+define bng_l2gw_line_counters_details
+{
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  u16 outer;
+  u16 inner;
+  bool transparent;
+  u64 up_packets;
+  u64 up_bytes;
+  u64 down_packets;
+  u64 down_bytes;
+};

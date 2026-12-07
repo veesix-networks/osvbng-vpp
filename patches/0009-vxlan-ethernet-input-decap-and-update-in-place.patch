@@ -1,0 +1,907 @@
+Problem: a subscriber circuit inside a VXLAN tunnel (IPoE, PPPoE or an L2TP LAC on a VLAN carried by a VNI, osvbng ADR 0091) needs the decapsulated frame in ethernet-input, where a sub-interface of the tunnel classifies it by its tags as on a port and every subscriber protocol path starts, and the vxlan plugin decapsulates into l2-input or a drop only. The decap key holds the local and remote addresses, the local UDP port, the encap table and the VNI, so any of them changing (a static edit, a remote EVPN learns from IMET routes, RFC 8365 section 9, or a key changed while the control plane that owns the tunnel was away and synced on its return) is a delete and an add of the tunnel, which takes its interface away with every sub-interface and session on it. A remote that is learned also has times with none to use: before the first route, after the last one is withdrawn, and while two are announced and neither may be guessed; the add and the update both refuse a tunnel without one, so the circuits riding it would have nowhere to exist. The plugin also departs from RFC 7348: it drops a packet with any R flag bit set and keys its lookup on the reserved octet after the VNI, both of which section 5 says MUST be ignored on receipt; it puts the whole 16-bit flow hash in the UDP source port, where section 5 RECOMMENDS 49152 to 65535; and it sends the outer IPv4 header without DF, so an encapsulated packet too big for the underlay is fragmented, which section 4.3 forbids ("VTEPs MUST NOT fragment VXLAN packets"), with the constant zero ID of the rewrite template on every fragment (RFC 6864 section 4.3). Four defects found on the way: the decap leaves the L4 checksum flags of the outer UDP header on the inner frame, so ip4-local and ip6-local take the inner TCP or UDP checksum as verified and a corrupted datagram to this box (a DHCP request from a circuit inside the tunnel) is accepted; ip6-vxlan-bypass reads the VXLAN header 20 bytes after the UDP header's start as if the outer header were IPv4, so its lookup reads part of the destination address and an IPv6 tunnel's packets miss it and take the slow path; deleting an Ethernet (not is_l3) tunnel tests the device class, which both kinds share, so ethernet_delete_interface is never called and the ethernet interface and its sub-interfaces' VLAN tables leak with every delete; and vxlan-flow-input hands every offloaded frame to l2-input whatever the tunnel's decap next. A feature on the device-input arc (the layer 2 wholesale gateway of osvbng ADR 0091 point 5, which switches whole tagged frames before ethernet-input) never sees a tunnel's frames: the decap hands them to ethernet-input directly, where a port's driver starts the arc first.
+Fix: ETHERNET_INPUT joins the static decap nexts of vxlan4-input and vxlan6-input as index 2, so decap_next_index 2 is ethernet-input for either family, with the tunnel's sw_if_index as the RX interface. A new message, vxlan_tunnel_update (sw_if_index, src_address, dst_address, src_port, dst_port, encap_vrf_id, vni), changes a unicast Ethernet tunnel's addresses, ports, table and VNI in place under the barrier. Each part moves only when what it depends on changed, set up as the add sets it up and let go as the delete lets it go: the new decap key is added before anything changes and the old one removed, the local VTEP reference moves, the tunnel tracks the new destination's FIB entry and restacks on it, the rewrite is rebuilt, and the local UDP port is registered as the add registers it, the old port's registration left as the delete leaves it; the sw_if_index, the sub-interfaces and everything on them stay. The values the tunnel has are a success that changes nothing (0 ports default to 4789 as in the add); refused are an unknown sw_if_index, a multicast or L3 tunnel, a zero source, a multicast address, an address of the other family (that stays a delete and an add), equal addresses, a VNI above 24 bits, a table the tunnel's family does not have, a tunnel with a flow offload rule (the NIC rule matches the old key), and a key another tunnel holds. The decap keys are built by one function per family for add, delete and the update. A zero dst_address on the add and the update (vxlan.api 2.3.0) is a unicast Ethernet tunnel with no remote: its decap key carries a marker in the reserved octet after the VNI, which a received header's key never has, so the add still refuses a second such tunnel and the delete finds it by its key while no packet decapsulates into it; it tracks no FIB entry and its encap is stacked on a drop; the update gives it a remote or takes its remote away in place, the family taken from the source address, which the restack and both dumps now read the family from as well (a zero dst reads as IPv4). Offload is refused for such a tunnel. Receipt tests the I flag alone and keys on the VNI with the reserved octet masked (vnet_get_vni_key, one AND), in vxlan4_find_tunnel and vxlan6_find_tunnel, which the input and bypass nodes share; the flow offload rule already masks the reserved octet in the NIC and its exact flags match sends an R-bit packet to the software path, which now accepts it. The source port is 0xc000 | fourteen bits of the flow hash, built with constant network-order masks (an AND and an OR, no swap) in the two-packet and one-packet loops of both families. The IPv4 rewrite template carries DF, which the template's checksum covers; the encap's incremental updates touch only the length and the TOS, checked against a full recompute. Every decap (vxlan4-input and vxlan6-input, which the bypass nodes feed, and vxlan-flow-input after its outer checks) clears VNET_BUFFER_F_L4_CHECKSUM_COMPUTED and _CORRECT, an AND and a store with no branch, so the inner checksum is verified where the frame is terminated locally. The bypass's VXLAN header offset uses the IPv6 header size for IPv6; the delete tests the hardware class; offload is refused for a tunnel that does not decapsulate into l2-input. vxlan.api 2.3.0 (2.2.0 without the zero remote, vbng #633). A tunnel that decapsulates into ethernet-input and has a device-input feature enabled sends its frames to vxlan-device-input, a sibling of device-input whose only work is vnet_feature_start_device_input on the tunnel, so the arc runs as it does for a port and ends in ethernet-input; one bitmap test per frame (the one dpdk-input makes), and a tunnel with no feature goes straight to ethernet-input as before. The new next is the decap's own and refused as a tunnel's decap_next_index.
+Upstream: not submitted: written 2026-12-07 for vbng #632, to be proposed on gerrit against master after the osvbng suite proves it, each defect fix on its own. test/test_vxlan.py's encap_big_packet expects the oversize outer packet fragmented and changes with DF to expect it dropped.
+Upstream-Status: local-only
+
+diff --git a/src/plugins/vxlan/decap.c b/src/plugins/vxlan/decap.c
+index 89422fda5..41291c29f 100644
+--- a/src/plugins/vxlan/decap.c
++++ b/src/plugins/vxlan/decap.c
+@@ -7,6 +7,8 @@
+ #include <vlib/vlib.h>
+ #include <vxlan/vxlan.h>
+ #include <vnet/udp/udp_local.h>
++#include <vnet/feature/feature.h>
++#include <vnet/devices/devices.h>
+ 
+ #ifndef CLIB_MARCH_VARIANT
+ __clib_export vlib_node_registration_t vxlan4_input_node;
+@@ -49,12 +51,31 @@ static const vxlan_decap_info_t decap_bad_flags = {
+   .error = VXLAN_ERROR_BAD_FLAGS
+ };
+ 
++/*
++ * The L4 checksum flags a buffer carries into the decap describe the
++ * outer UDP header: ip4-local, ip6-local or the bypass set them
++ * validating it. Left on the inner frame they tell ip4-local and
++ * ip6-local that the inner TCP or UDP checksum was verified when it was
++ * not, so a corrupted datagram addressed to this box (a DHCP request
++ * from a circuit inside the tunnel) would be accepted. Every decap
++ * clears them, unconditionally: an AND and a store on a cache line the
++ * pop has already written, no branch, and a dropped buffer does not
++ * care.
++ */
++#define VXLAN_DECAP_OUTER_FLAGS                                               \
++  (VNET_BUFFER_F_L4_CHECKSUM_COMPUTED | VNET_BUFFER_F_L4_CHECKSUM_CORRECT)
++
+ always_inline vxlan_decap_info_t
+ vxlan4_find_tunnel (vxlan_main_t * vxm, last_tunnel_cache4 * cache,
+ 		    u32 fib_index, ip4_header_t * ip4_0,
+ 		    vxlan_header_t * vxlan0, u32 * stats_sw_if_index)
+ {
+-  if (PREDICT_FALSE (vxlan0->flags != VXLAN_FLAGS_I))
++  /*
++   * RFC 7348 section 5: the I flag MUST be set for a valid VNI and the
++   * seven R flag bits MUST be ignored on receipt, so the I bit alone is
++   * tested, at the cost of the whole-octet compare it replaces.
++   */
++  if (PREDICT_FALSE (!(vxlan0->flags & VXLAN_FLAGS_I)))
+     return decap_bad_flags;
+ 
+   /* Make sure VXLAN tunnel exist according to packet S/D IP, UDP port, VRF,
+@@ -65,7 +86,7 @@ vxlan4_find_tunnel (vxlan_main_t * vxm, last_tunnel_cache4 * cache,
+   vxlan4_tunnel_key_t key4 = {
+     .key[0] = ((u64) dst << 32) | src,
+     .key[1] = ((u64) udp->dst_port << 48) | ((u64) fib_index << 32) |
+-	      vxlan0->vni_reserved,
++	      vnet_get_vni_key (vxlan0),
+   };
+ 
+   if (PREDICT_TRUE
+@@ -116,7 +137,8 @@ vxlan6_find_tunnel (vxlan_main_t * vxm, last_tunnel_cache6 * cache,
+ 		    u32 fib_index, ip6_header_t * ip6_0,
+ 		    vxlan_header_t * vxlan0, u32 * stats_sw_if_index)
+ {
+-  if (PREDICT_FALSE (vxlan0->flags != VXLAN_FLAGS_I))
++  /* RFC 7348 section 5: the I bit alone, as vxlan4_find_tunnel */
++  if (PREDICT_FALSE (!(vxlan0->flags & VXLAN_FLAGS_I)))
+     return decap_bad_flags;
+ 
+   /* Make sure VXLAN tunnel exist according to packet SIP, UDP port, VRF, and
+@@ -126,7 +148,7 @@ vxlan6_find_tunnel (vxlan_main_t * vxm, last_tunnel_cache6 * cache,
+     .key[0] = ip6_0->src_address.as_u64[0],
+     .key[1] = ip6_0->src_address.as_u64[1],
+     .key[2] = ((u64) udp->dst_port << 48) | ((u64) fib_index << 32) |
+-	      vxlan0->vni_reserved,
++	      vnet_get_vni_key (vxlan0),
+   };
+ 
+   if (PREDICT_FALSE
+@@ -169,6 +191,25 @@ vxlan6_find_tunnel (vxlan_main_t * vxm, last_tunnel_cache6 * cache,
+   return di;
+ }
+ 
++/*
++ * A tunnel that decapsulates into ethernet-input passes its frames
++ * through the device-input feature arc first when a feature is enabled
++ * on it, as a port's driver does, so a feature sees a tunnel's frames
++ * as it sees a port's. vxlan-device-input starts the arc: it is a
++ * sibling of device-input, whose next indices the arc's configuration
++ * holds. One bitmap test per frame, the one dpdk-input makes; a tunnel
++ * with no feature goes straight to ethernet-input as before.
++ */
++always_inline u16
++vxlan_decap_next (vxlan_decap_info_t di)
++{
++  if (di.next_index == VXLAN_INPUT_NEXT_ETHERNET_INPUT &&
++      PREDICT_FALSE (vnet_have_features (
++	feature_main.device_input_feature_arc_index, di.sw_if_index)))
++    return VXLAN_INPUT_NEXT_DEVICE_INPUT;
++  return di.next_index;
++}
++
+ always_inline uword
+ vxlan_input (vlib_main_t * vm,
+ 	     vlib_node_runtime_t * node,
+@@ -226,6 +267,8 @@ vxlan_input (vlib_main_t * vm,
+       /* pop vxlan */
+       vlib_buffer_advance (b[0], sizeof *vxlan0);
+       vlib_buffer_advance (b[1], sizeof *vxlan1);
++      b[0]->flags &= ~VXLAN_DECAP_OUTER_FLAGS;
++      b[1]->flags &= ~VXLAN_DECAP_OUTER_FLAGS;
+ 
+       u32 fi0 = vlib_buffer_get_ip_fib_index (b[0], is_ip4);
+       u32 fi1 = vlib_buffer_get_ip_fib_index (b[1], is_ip4);
+@@ -244,8 +287,8 @@ vxlan_input (vlib_main_t * vm,
+       u32 len0 = vlib_buffer_length_in_chain (vm, b[0]);
+       u32 len1 = vlib_buffer_length_in_chain (vm, b[1]);
+ 
+-      next[0] = di0.next_index;
+-      next[1] = di1.next_index;
++      next[0] = vxlan_decap_next (di0);
++      next[1] = vxlan_decap_next (di1);
+ 
+       u8 any_error = di0.error | di1.error;
+       if (PREDICT_TRUE (any_error == 0))
+@@ -329,6 +372,7 @@ vxlan_input (vlib_main_t * vm,
+ 
+       /* pop (ip, udp, vxlan) */
+       vlib_buffer_advance (b[0], sizeof (*vxlan0));
++      b[0]->flags &= ~VXLAN_DECAP_OUTER_FLAGS;
+ 
+       u32 fi0 = vlib_buffer_get_ip_fib_index (b[0], is_ip4);
+ 
+@@ -338,7 +382,7 @@ vxlan_input (vlib_main_t * vm,
+ 
+       uword len0 = vlib_buffer_length_in_chain (vm, b[0]);
+ 
+-      next[0] = di0.next_index;
++      next[0] = vxlan_decap_next (di0);
+ 
+       /* Validate VXLAN tunnel encap-fib index against packet */
+       if (di0.error == 0)
+@@ -395,6 +439,38 @@ VLIB_NODE_FN (vxlan6_input_node) (vlib_main_t * vm,
+   return vxlan_input (vm, node, from_frame, /* is_ip4 */ 0);
+ }
+ 
++/* Starts the device-input arc on the tunnel a frame was decapsulated
++ * from (vxlan_decap_next): the arc's first feature, or ethernet-input. */
++VLIB_NODE_FN (vxlan_device_input_node)
++(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
++{
++  u32 *from = vlib_frame_vector_args (frame);
++  u32 n_left = frame->n_vectors;
++  vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
++  u16 nexts[VLIB_FRAME_SIZE], *next = nexts;
++
++  vlib_get_buffers (vm, from, bufs, n_left);
++  while (n_left > 0)
++    {
++      u32 next0 = VNET_DEVICE_INPUT_NEXT_ETHERNET_INPUT;
++      vnet_feature_start_device_input (
++	vnet_buffer (b[0])->sw_if_index[VLIB_RX], &next0, b[0]);
++      next[0] = next0;
++      b++;
++      next++;
++      n_left--;
++    }
++  vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
++  return frame->n_vectors;
++}
++
++VLIB_REGISTER_NODE (vxlan_device_input_node) = {
++  .name = "vxlan-device-input",
++  .vector_size = sizeof (u32),
++  .type = VLIB_NODE_TYPE_INTERNAL,
++  .sibling_of = "device-input",
++};
++
+ static char *vxlan_error_strings[] = {
+ #define vxlan_error(n,s) s,
+ #include <vxlan/vxlan_error.def>
+@@ -552,7 +628,7 @@ ip_vxlan_bypass_inline (vlib_main_t * vm,
+ 
+ 	  u32 fi0 = vlib_buffer_get_ip_fib_index (b0, is_ip4);
+ 	  vxlan0 = vlib_buffer_get_current (b0) + sizeof (udp_header_t) +
+-		   sizeof (ip4_header_t);
++		   (is_ip4 ? sizeof (ip4_header_t) : sizeof (ip6_header_t));
+ 
+ 	  vxlan_decap_info_t di0 =
+ 	    is_ip4 ?
+@@ -640,7 +716,7 @@ ip_vxlan_bypass_inline (vlib_main_t * vm,
+ 
+ 	  u32 fi1 = vlib_buffer_get_ip_fib_index (b1, is_ip4);
+ 	  vxlan1 = vlib_buffer_get_current (b1) + sizeof (udp_header_t) +
+-		   sizeof (ip4_header_t);
++		   (is_ip4 ? sizeof (ip4_header_t) : sizeof (ip6_header_t));
+ 
+ 	  vxlan_decap_info_t di1 =
+ 	    is_ip4 ?
+@@ -767,7 +843,7 @@ ip_vxlan_bypass_inline (vlib_main_t * vm,
+ 
+ 	  u32 fi0 = vlib_buffer_get_ip_fib_index (b0, is_ip4);
+ 	  vxlan0 = vlib_buffer_get_current (b0) + sizeof (udp_header_t) +
+-		   sizeof (ip4_header_t);
++		   (is_ip4 ? sizeof (ip4_header_t) : sizeof (ip6_header_t));
+ 
+ 	  vxlan_decap_info_t di0 =
+ 	    is_ip4 ?
+@@ -1129,6 +1205,12 @@ VLIB_NODE_FN (vxlan4_flow_input_node) (vlib_main_t * vm,
+ 		}
+ 	    }
+ 
++	  /* after the outer checksum checks, which read the flags */
++	  b0->flags &= ~VXLAN_DECAP_OUTER_FLAGS;
++	  b1->flags &= ~VXLAN_DECAP_OUTER_FLAGS;
++	  b2->flags &= ~VXLAN_DECAP_OUTER_FLAGS;
++	  b3->flags &= ~VXLAN_DECAP_OUTER_FLAGS;
++
+ 	  vnet_update_l2_len (b0);
+ 	  vnet_update_l2_len (b1);
+ 	  vnet_update_l2_len (b2);
+@@ -1249,6 +1331,7 @@ VLIB_NODE_FN (vxlan4_flow_input_node) (vlib_main_t * vm,
+ 	      b0->error = node->errors[error0];
+ 	    }
+ 
++	  b0->flags &= ~VXLAN_DECAP_OUTER_FLAGS;
+ 	  vnet_update_l2_len (b0);
+ 
+ 	  ASSERT (b0->flow_id != 0);
+diff --git a/src/plugins/vxlan/encap.c b/src/plugins/vxlan/encap.c
+index 9d304b76d..3b5815aee 100644
+--- a/src/plugins/vxlan/encap.c
++++ b/src/plugins/vxlan/encap.c
+@@ -231,11 +231,11 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
+ 	      udp1 = &hdr1->udp;
+ 	    }
+ 
+-	  /* Fix UDP length  and set source port */
++	  /* Fix UDP length and set source port, RFC 7348 section 5 */
+ 	  udp0->length = payload_l0;
+-	  udp0->src_port = flow_hash0;
++	  udp0->src_port = vxlan_encap_src_port (flow_hash0);
+ 	  udp1->length = payload_l1;
+-	  udp1->src_port = flow_hash1;
++	  udp1->src_port = vxlan_encap_src_port (flow_hash1);
+ 
+ 	  if (b0->flags & VNET_BUFFER_F_OFFLOAD)
+ 	    {
+@@ -410,9 +410,9 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
+ 	      udp0 = &hdr->udp;
+ 	    }
+ 
+-	  /* Fix UDP length  and set source port */
++	  /* Fix UDP length and set source port, RFC 7348 section 5 */
+ 	  udp0->length = payload_l0;
+-	  udp0->src_port = flow_hash0;
++	  udp0->src_port = vxlan_encap_src_port (flow_hash0);
+ 
+ 	  if (b0->flags & VNET_BUFFER_F_OFFLOAD)
+ 	    {
+diff --git a/src/plugins/vxlan/vxlan.api b/src/plugins/vxlan/vxlan.api
+index 9c617ff22..6562fc775 100644
+--- a/src/plugins/vxlan/vxlan.api
++++ b/src/plugins/vxlan/vxlan.api
+@@ -13,7 +13,7 @@
+  * limitations under the License.
+  */
+ 
+-option version = "2.1.0";
++option version = "2.3.0";
+ 
+ import "vnet/interface_types.api";
+ import "vnet/ip/ip_types.api";
+@@ -89,9 +89,15 @@ define vxlan_add_del_tunnel_v2
+     @param dst_port - Destination UDP port
+     @param mcast_sw_if_index - Interface for multicast destination
+     @param encap_vrf_id - Encap route table FIB index
+-    @param decap_next_index - index of decap next graph node
++    @param decap_next_index - index of decap next graph node: 0 drop,
++           1 or ~0 l2-input, 2 ethernet-input (the tunnel's
++           sub-interfaces classify its frames by their tags)
+     @param vni - The VXLAN Network Identifier, uint24
+     @param is_l3 - if true, create the interface in L3 mode, w/o MAC
++
++    A zero dst_address (2.3.0) is a unicast tunnel with no remote yet:
++    it decapsulates nothing and drops what it would send until
++    vxlan_tunnel_update gives it one; the delete names it the same way.
+ */
+ define vxlan_add_del_tunnel_v3
+ {
+@@ -133,6 +139,41 @@ define vxlan_add_del_tunnel_v3_reply
+   vl_api_interface_index_t sw_if_index;
+ };
+ 
++/** \brief Change a unicast VXLAN tunnel's addresses, ports, table and VNI in place
++    @param client_index - opaque cookie to identify the sender
++    @param context - sender context, to match reply w/ request
++    @param sw_if_index - the tunnel's interface
++    @param src_address - local VTEP address, of the tunnel's family
++    @param dst_address - remote VTEP address: unicast, of the tunnel's
++           family, not src_address; or zero (2.3.0), no remote, which
++           decapsulates nothing and drops what the tunnel sends
++    @param src_port - local UDP port, the one decapsulated; 0 for 4789
++    @param dst_port - remote UDP port; 0 for 4789
++    @param encap_vrf_id - encap route table id
++    @param vni - The VXLAN Network Identifier, uint24
++
++    The tunnel keeps its interface, its sub-interfaces and everything
++    configured on them; its decap key, local VTEP, FIB tracking and
++    encap rewrite follow the new values. Setting what the tunnel has
++    succeeds and changes nothing. Refused for an unknown tunnel, a
++    multicast or L3 tunnel, the other address family (a delete and an
++    add), an unknown table, a VNI above 24 bits, a tunnel with a flow
++    offload rule, and values that would give the tunnel another
++    tunnel's decap key.
++*/
++autoreply define vxlan_tunnel_update
++{
++  u32 client_index;
++  u32 context;
++  vl_api_interface_index_t sw_if_index;
++  vl_api_address_t src_address;
++  vl_api_address_t dst_address;
++  u16 src_port;
++  u16 dst_port;
++  u32 encap_vrf_id;
++  u32 vni;
++};
++
+ define vxlan_tunnel_dump
+ {
+   option deprecated;
+diff --git a/src/plugins/vxlan/vxlan.c b/src/plugins/vxlan/vxlan.c
+index 46c014912..492670798 100644
+--- a/src/plugins/vxlan/vxlan.c
++++ b/src/plugins/vxlan/vxlan.c
+@@ -58,6 +58,8 @@ format_decap_next (u8 * s, va_list * args)
+ 
+   if (next_index == VXLAN_INPUT_NEXT_DROP)
+     return format (s, "drop");
++  else if (next_index == VXLAN_INPUT_NEXT_ETHERNET_INPUT)
++    return format (s, "ethernet-input");
+   else
+     return format (s, "index %d", next_index);
+   return s;
+@@ -143,12 +145,20 @@ VNET_HW_INTERFACE_CLASS (vxlan_hw_class) = {
+ static void
+ vxlan_tunnel_restack_dpo (vxlan_tunnel_t * t)
+ {
+-  u8 is_ip4 = ip46_address_is_ip4 (&t->dst);
++  /*
++   * The family is the source's: a tunnel with no remote has a zero dst,
++   * which reads as IPv4 whatever the tunnel's family.
++   */
++  u8 is_ip4 = ip46_address_is_ip4 (&t->src);
+   dpo_id_t dpo = DPO_INVALID;
+   fib_forward_chain_type_t forw_type = is_ip4 ?
+     FIB_FORW_CHAIN_TYPE_UNICAST_IP4 : FIB_FORW_CHAIN_TYPE_UNICAST_IP6;
+ 
+-  fib_entry_contribute_forwarding (t->fib_entry_index, forw_type, &dpo);
++  /* no remote, nothing tracked: what the tunnel transmits is dropped */
++  if (t->fib_entry_index == FIB_NODE_INDEX_INVALID)
++    dpo_copy (&dpo, drop_dpo_get (is_ip4 ? DPO_PROTO_IP4 : DPO_PROTO_IP6));
++  else
++    fib_entry_contribute_forwarding (t->fib_entry_index, forw_type, &dpo);
+ 
+   /* vxlan uses the payload hash as the udp source port
+    * hence the packet's hash is unknown
+@@ -264,6 +274,18 @@ vxlan_rewrite (vxlan_tunnel_t * t, bool is_ip6)
+       ip->ip_version_and_header_length = 0x45;
+       ip->ttl = 254;
+       ip->protocol = IP_PROTOCOL_UDP;
++      /*
++       * RFC 7348 section 4.3: VTEPs MUST NOT fragment VXLAN packets. With
++       * DF set, ip4-rewrite drops an encapsulated packet too big for the
++       * underlay (with an ICMP error to the VTEP's own address) instead
++       * of fragmenting it, and on-path routers do not fragment it either.
++       * It also makes every packet an atomic datagram, for which RFC 6864
++       * section 4.1 allows the constant zero ID this template carries.
++       * The checksum below covers the flag, and the encap's incremental
++       * updates touch only the length and the TOS, so they stay correct.
++       */
++      ip->flags_and_fragment_offset =
++	clib_host_to_net_u16 (IP4_HEADER_FLAG_DONT_FRAGMENT);
+ 
+       ip->src_address = t->src.ip4;
+       ip->dst_address = t->dst.ip4;
+@@ -302,7 +324,10 @@ vxlan_decap_next_is_valid (vxlan_main_t * vxm, u32 is_ip6,
+     vxlan4_input_node.index : vxlan6_input_node.index;
+   vlib_node_runtime_t *r = vlib_node_get_runtime (vm, input_idx);
+ 
+-  return decap_next_index < r->n_next_nodes;
++  /* DEVICE_INPUT is the decap's own detour for an ethernet-input
++   * tunnel with a device-input feature, never a tunnel's next. */
++  return decap_next_index < r->n_next_nodes &&
++	 decap_next_index != VXLAN_INPUT_NEXT_DEVICE_INPUT;
+ }
+ 
+ typedef CLIB_PACKED(union
+@@ -347,6 +372,59 @@ mcast_shared_remove (ip46_address_t * dst)
+   hash_unset_mem_free (&vxlan_main.mcast_shared, dst);
+ }
+ 
++/*
++ * A unicast Ethernet tunnel may have no remote: a zero dst, for a control
++ * plane that learns the remote (EVPN's IMET routes, RFC 8365 section 9)
++ * and has learned none yet, has had its last one withdrawn, or has
++ * learned more than one and will not guess. Such a tunnel keeps its
++ * interface and everything on it, tracks no FIB entry and stacks its
++ * encap on a drop, and vxlan_tunnel_update gives it a remote, or takes
++ * its remote away, in place. Its decap key is the key of any tunnel with
++ * VXLAN_KEY_NO_REMOTE in the reserved octet after the VNI: the add still
++ * refuses a second such tunnel and the delete still finds it by its key,
++ * but a received header's key always has that octet clear
++ * (vnet_get_vni_key), so no packet decapsulates into it whatever its outer
++ * source, the receive path unchanged.
++ */
++#define VXLAN_KEY_NO_REMOTE 0x01
++
++static_always_inline u32
++vxlan_key_vni (const ip46_address_t *dst, u32 vni)
++{
++  return clib_host_to_net_u32 (
++    (vni << 8) | (ip46_address_is_zero (dst) ? VXLAN_KEY_NO_REMOTE : 0));
++}
++
++/*
++ * The decap keys, built in one place for add, delete and a remote's
++ * change; decap.c builds the same layout from a received packet. The
++ * VNI goes in network order with its reserved octet zero (see
++ * vnet_get_vni_key), or VXLAN_KEY_NO_REMOTE for a tunnel with no remote.
++ */
++static void
++vxlan4_tunnel_key_init (vxlan4_tunnel_key_t *key4, const ip46_address_t *src,
++			const ip46_address_t *dst, u16 src_port,
++			u32 encap_fib_index, u32 vni)
++{
++  /* ip4 mcast is indexed by mcast addr only */
++  key4->key[0] = ip46_address_is_multicast (dst) ?
++		   dst->ip4.as_u32 :
++		   dst->ip4.as_u32 | (((u64) src->ip4.as_u32) << 32);
++  key4->key[1] = ((u64) clib_host_to_net_u16 (src_port) << 48) |
++		 (((u64) encap_fib_index) << 32) | vxlan_key_vni (dst, vni);
++}
++
++static void
++vxlan6_tunnel_key_init (vxlan6_tunnel_key_t *key6, const ip46_address_t *dst,
++			u16 src_port, u32 encap_fib_index, u32 vni)
++{
++  key6->key[0] = dst->ip6.as_u64[0];
++  key6->key[1] = dst->ip6.as_u64[1];
++  key6->key[2] = (((u64) clib_host_to_net_u16 (src_port) << 48) |
++		  ((u64) encap_fib_index) << 32) |
++		 vxlan_key_vni (dst, vni);
++}
++
+ int vnet_vxlan_add_del_tunnel
+   (vnet_vxlan_add_del_tunnel_args_t * a, u32 * sw_if_indexp)
+ {
+@@ -370,24 +448,16 @@ int vnet_vxlan_add_del_tunnel
+   int not_found;
+   if (!is_ip6)
+     {
+-      /* ip4 mcast is indexed by mcast addr only */
+-      key4.key[0] = ip46_address_is_multicast (&a->dst) ?
+-		      a->dst.ip4.as_u32 :
+-		      a->dst.ip4.as_u32 | (((u64) a->src.ip4.as_u32) << 32);
+-      key4.key[1] = ((u64) clib_host_to_net_u16 (a->src_port) << 48) |
+-		    (((u64) a->encap_fib_index) << 32) |
+-		    clib_host_to_net_u32 (a->vni << 8);
++      vxlan4_tunnel_key_init (&key4, &a->src, &a->dst, a->src_port,
++			      a->encap_fib_index, a->vni);
+       not_found =
+ 	clib_bihash_search_inline_16_8 (&vxm->vxlan4_tunnel_by_key, &key4);
+       p = (void *) &key4.value;
+     }
+   else
+     {
+-      key6.key[0] = a->dst.ip6.as_u64[0];
+-      key6.key[1] = a->dst.ip6.as_u64[1];
+-      key6.key[2] = (((u64) clib_host_to_net_u16 (a->src_port) << 48) |
+-		     ((u64) a->encap_fib_index) << 32) |
+-		    clib_host_to_net_u32 (a->vni << 8);
++      vxlan6_tunnel_key_init (&key6, &a->dst, a->src_port, a->encap_fib_index,
++			      a->vni);
+       not_found =
+ 	clib_bihash_search_inline_24_8 (&vxm->vxlan6_tunnel_by_key, &key6);
+       p = (void *) &key6.value;
+@@ -533,11 +603,13 @@ int vnet_vxlan_add_del_tunnel
+ 	   * re-stack accordingly
+ 	   */
+ 	  vtep_addr_ref (&vxm->vtep_table, t->encap_fib_index, &t->src);
+-	  t->fib_entry_index = fib_entry_track (t->encap_fib_index,
+-						&tun_dst_pfx,
+-						FIB_NODE_TYPE_VXLAN_TUNNEL,
+-						dev_instance,
+-						&t->sibling_index);
++	  /* with no remote there is no entry to follow (VXLAN_KEY_NO_REMOTE) */
++	  if (ip46_address_is_zero (&t->dst))
++	    t->fib_entry_index = FIB_NODE_INDEX_INVALID;
++	  else
++	    t->fib_entry_index = fib_entry_track (
++	      t->encap_fib_index, &tun_dst_pfx, FIB_NODE_TYPE_VXLAN_TUNNEL,
++	      dev_instance, &t->sibling_index);
+ 	  vxlan_tunnel_restack_dpo (t);
+ 	}
+       else
+@@ -639,7 +711,8 @@ int vnet_vxlan_add_del_tunnel
+ 	    vnet_flow_del (vnm, t->flow_index);
+ 
+ 	  vtep_addr_unref (&vxm->vtep_table, t->encap_fib_index, &t->src);
+-	  fib_entry_untrack (t->fib_entry_index, t->sibling_index);
++	  if (t->fib_entry_index != FIB_NODE_INDEX_INVALID)
++	    fib_entry_untrack (t->fib_entry_index, t->sibling_index);
+ 	}
+       else if (vtep_addr_unref (&vxm->vtep_table,
+ 				t->encap_fib_index, &t->dst) == 0)
+@@ -647,8 +720,15 @@ int vnet_vxlan_add_del_tunnel
+ 	  mcast_shared_remove (&t->dst);
+ 	}
+ 
++      /*
++       * Both kinds of tunnel use the VXLAN device class; the hardware
++       * class tells them apart. An Ethernet tunnel goes through
++       * ethernet_delete_interface, as the add's failure path does, or its
++       * ethernet interface and the VLAN tables of its sub-interfaces leak
++       * with every delete.
++       */
+       vnet_hw_interface_t *hw = vnet_get_hw_interface (vnm, t->hw_if_index);
+-      if (hw->dev_class_index == vxlan_device_class.index)
++      if (hw->hw_class_index == vxlan_hw_class.index)
+ 	vnet_delete_hw_interface (vnm, t->hw_if_index);
+       else
+ 	ethernet_delete_interface (vnm, t->hw_if_index);
+@@ -675,6 +755,194 @@ int vnet_vxlan_add_del_tunnel
+   return 0;
+ }
+ 
++/*
++ * Change a unicast tunnel's addresses, UDP ports, encap table and VNI
++ * in place. Most of them are the decap key, so the only other way is a
++ * delete and an add, which takes the tunnel's interface away with its
++ * sub-interfaces and everything configured on them, and drops what
++ * arrives in between. A remote that a control plane learns (EVPN's IMET
++ * routes, RFC 8365 section 9), or a key changed while the control plane
++ * that owns the tunnel was away, then moves while the circuits inside
++ * the tunnel stay. The address family does not change here: the other
++ * family has another encap node and another key table, so that stays a
++ * delete and an add.
++ *
++ * Main thread, under the barrier (the API message is not mp-safe). Each
++ * part moves only when what it depends on changed, set up as the add
++ * sets it up and let go as the delete lets it go: the decap entry (the
++ * new key is added before anything else changes, so a refusal leaves the
++ * tunnel as it was), the local VTEP address, and the FIB entry of the
++ * destination with the encap restacked on it; the rewrite is rebuilt and
++ * the local UDP port registered as the add registers it, the old port's
++ * registration left as the delete leaves it. The tunnel's sw_if_index
++ * and everything hanging off it are untouched. Setting what the tunnel
++ * has succeeds and changes nothing. A zero dst takes the remote away,
++ * and a remote given to a tunnel with none is followed from then on
++ * (VXLAN_KEY_NO_REMOTE).
++ */
++int
++vnet_vxlan_tunnel_update (u32 sw_if_index, const ip46_address_t *src,
++			  const ip46_address_t *dst, u16 src_port,
++			  u16 dst_port, u32 encap_vrf_id, u32 vni)
++{
++  vxlan_main_t *vxm = &vxlan_main;
++  vnet_main_t *vnm = vxm->vnet_main;
++  u32 dev_instance = vnet_vxlan_get_tunnel_index (sw_if_index);
++  vxlan_tunnel_t *t;
++
++  if (dev_instance == ~0)
++    return VNET_API_ERROR_INVALID_SW_IF_INDEX;
++  t = pool_elt_at_index (vxm->tunnels, dev_instance);
++
++  /*
++   * A multicast tunnel's destination is its group, shared with other
++   * tunnels through mcast_shared and the VTEP table, not a remote. An
++   * L3 (is_l3) tunnel carries no inner Ethernet header, outside RFC
++   * 7348's frame format; only the Ethernet tunnel is updated here.
++   */
++  if (ip46_address_is_multicast (&t->dst) ||
++      vnet_get_hw_interface (vnm, t->hw_if_index)->hw_class_index ==
++	vxlan_hw_class.index)
++    return VNET_API_ERROR_UNSUPPORTED;
++
++  if (ip46_address_is_zero (src) || ip46_address_is_multicast (src))
++    return VNET_API_ERROR_INVALID_SRC_ADDRESS;
++  /* a zero dst is no remote (VXLAN_KEY_NO_REMOTE), of either family */
++  if (ip46_address_is_multicast (dst))
++    return VNET_API_ERROR_INVALID_DST_ADDRESS;
++  u8 is_ip6 = !ip46_address_is_ip4 (&t->src);
++  if (ip46_address_is_ip4 (src) == is_ip6 ||
++      (!ip46_address_is_zero (dst) && ip46_address_is_ip4 (dst) == is_ip6))
++    return VNET_API_ERROR_INVALID_ADDRESS_FAMILY;
++  if (ip46_address_cmp (src, dst) == 0)
++    return VNET_API_ERROR_SAME_SRC_DST;
++  /* RFC 7348 section 5: the VNI is 24 bits */
++  if (vni >> 24)
++    return VNET_API_ERROR_INVALID_VALUE;
++  /* the table resolved in the tunnel's family and refused as the add does */
++  u32 encap_fib_index = fib_table_find (fib_ip_proto (is_ip6), encap_vrf_id);
++  if (encap_fib_index == ~0)
++    return VNET_API_ERROR_NO_SUCH_FIB;
++
++  /* the defaults the add applies */
++  if (src_port == 0)
++    src_port = is_ip6 ? UDP_DST_PORT_vxlan6 : UDP_DST_PORT_vxlan;
++  if (dst_port == 0)
++    dst_port = is_ip6 ? UDP_DST_PORT_vxlan6 : UDP_DST_PORT_vxlan;
++
++  u8 src_changed = ip46_address_cmp (src, &t->src) != 0;
++  u8 dst_changed = ip46_address_cmp (dst, &t->dst) != 0;
++  u8 fib_changed = encap_fib_index != t->encap_fib_index;
++  if (!src_changed && !dst_changed && !fib_changed &&
++      src_port == t->src_port && dst_port == t->dst_port && vni == t->vni)
++    return 0;
++
++  /*
++   * A NIC flow rule offloading the tunnel's decap matches the old key
++   * and cannot be edited; such a tunnel is deleted and added instead.
++   */
++  if (t->flow_index != ~0)
++    return VNET_API_ERROR_UNSUPPORTED;
++
++  /* a change of the remote UDP port alone leaves the key as it is */
++  vxlan4_tunnel_key_t old4, new4;
++  vxlan6_tunnel_key_t old6, new6;
++  if (!is_ip6)
++    {
++      vxlan4_tunnel_key_init (&old4, &t->src, &t->dst, t->src_port,
++			      t->encap_fib_index, t->vni);
++      vxlan4_tunnel_key_init (&new4, src, dst, src_port, encap_fib_index,
++			      vni);
++      if (!clib_bihash_key_compare_16_8 (old4.key, new4.key))
++	{
++	  vxlan4_tunnel_key_t probe = new4;
++	  if (!clib_bihash_search_inline_16_8 (&vxm->vxlan4_tunnel_by_key,
++					       &probe))
++	    return VNET_API_ERROR_TUNNEL_EXIST;
++	  vxlan_decap_info_t di = {
++	    .sw_if_index = t->sw_if_index,
++	    .next_index = t->decap_next_index,
++	  };
++	  new4.value = di.as_u64;
++	  if (clib_bihash_add_del_16_8 (&vxm->vxlan4_tunnel_by_key, &new4,
++					1 /* add */))
++	    return VNET_API_ERROR_INVALID_REGISTRATION;
++	  clib_bihash_add_del_16_8 (&vxm->vxlan4_tunnel_by_key, &old4,
++				    0 /* del */);
++	}
++    }
++  else
++    {
++      vxlan6_tunnel_key_init (&old6, &t->dst, t->src_port, t->encap_fib_index,
++			      t->vni);
++      vxlan6_tunnel_key_init (&new6, dst, src_port, encap_fib_index, vni);
++      if (!clib_bihash_key_compare_24_8 (old6.key, new6.key))
++	{
++	  vxlan6_tunnel_key_t probe = new6;
++	  if (!clib_bihash_search_inline_24_8 (&vxm->vxlan6_tunnel_by_key,
++					       &probe))
++	    return VNET_API_ERROR_TUNNEL_EXIST;
++	  new6.value = (u64) dev_instance;
++	  if (clib_bihash_add_del_24_8 (&vxm->vxlan6_tunnel_by_key, &new6,
++					1 /* add */))
++	    return VNET_API_ERROR_INVALID_REGISTRATION;
++	  clib_bihash_add_del_24_8 (&vxm->vxlan6_tunnel_by_key, &old6,
++				    0 /* del */);
++	}
++    }
++
++  ip46_address_t old_src = t->src;
++  u32 old_fib_index = t->encap_fib_index;
++  t->src = *src;
++  t->dst = *dst;
++  t->src_port = src_port;
++  t->dst_port = dst_port;
++  t->encap_fib_index = encap_fib_index;
++  t->vni = vni;
++
++  /* the local VTEP address the bypass nodes check, per table */
++  if (src_changed || fib_changed)
++    {
++      vtep_addr_ref (&vxm->vtep_table, t->encap_fib_index, &t->src);
++      vtep_addr_unref (&vxm->vtep_table, old_fib_index, &old_src);
++    }
++
++  /*
++   * Follow the new destination's FIB entry as the add does, let go of
++   * the old one as the delete does, and restack the encap on the new
++   * forwarding: no entry, and a drop, when either side has no remote.
++   */
++  if (dst_changed || fib_changed)
++    {
++      fib_node_index_t fib_entry_index = FIB_NODE_INDEX_INVALID;
++      u32 sibling_index = ~0;
++      if (!ip46_address_is_zero (&t->dst))
++	{
++	  fib_prefix_t tun_dst_pfx;
++	  fib_prefix_from_ip46_addr (fib_ip_proto (is_ip6), &t->dst,
++				     &tun_dst_pfx);
++	  fib_entry_index = fib_entry_track (
++	    t->encap_fib_index, &tun_dst_pfx, FIB_NODE_TYPE_VXLAN_TUNNEL,
++	    dev_instance, &sibling_index);
++	}
++      if (t->fib_entry_index != FIB_NODE_INDEX_INVALID)
++	fib_entry_untrack (t->fib_entry_index, t->sibling_index);
++      t->fib_entry_index = fib_entry_index;
++      t->sibling_index = sibling_index;
++      vxlan_tunnel_restack_dpo (t);
++    }
++
++  vxlan_rewrite (t, is_ip6);
++
++  if (!udp_is_valid_dst_port (src_port, !is_ip6))
++    udp_register_dst_port (vxm->vlib_main, src_port,
++			   is_ip6 ? vxlan6_input_node.index :
++				    vxlan4_input_node.index,
++			   !is_ip6);
++
++  return 0;
++}
++
+ static uword
+ get_decap_next_for_node (u32 node_index, u32 ipv4_set)
+ {
+@@ -1167,6 +1435,15 @@ vnet_vxlan_add_del_rx_flow (u32 hw_if_index, u32 t_index, int is_add)
+   vnet_main_t *vnm = vnet_get_main ();
+   if (is_add)
+     {
++      /*
++       * vxlan-flow-input hands every frame to l2-input, so a tunnel that
++       * decapsulates anywhere else keeps the software path.
++       */
++      if (t->decap_next_index != VXLAN_INPUT_NEXT_L2_INPUT)
++	return VNET_API_ERROR_UNSUPPORTED;
++      /* a NIC rule matches a remote; a tunnel with none has no key to match */
++      if (ip46_address_is_zero (&t->dst))
++	return VNET_API_ERROR_UNSUPPORTED;
+       if (t->flow_index == ~0)
+ 	{
+ 	  vxlan_main_t *vxm = &vxlan_main;
+diff --git a/src/plugins/vxlan/vxlan.h b/src/plugins/vxlan/vxlan.h
+index b89e75ba2..31042e06b 100644
+--- a/src/plugins/vxlan/vxlan.h
++++ b/src/plugins/vxlan/vxlan.h
+@@ -126,9 +126,20 @@ typedef struct
+   VNET_DECLARE_REWRITE;
+ } vxlan_tunnel_t;
+ 
+-#define foreach_vxlan_input_next        \
+-_(DROP, "error-drop")                   \
+-_(L2_INPUT, "l2-input")
++/*
++ * The static decap next nodes, the same arcs on vxlan4-input and
++ * vxlan6-input, so a decap_next_index from this list means the same
++ * node for either family. ETHERNET_INPUT hands the inner frame to
++ * ethernet-input with the tunnel as its RX interface, so sub-interfaces
++ * created on an Ethernet (not is_l3) tunnel classify its frames by
++ * their tags as they would on a port. Nodes added with "decap-next node"
++ * take arcs after these.
++ */
++#define foreach_vxlan_input_next                                              \
++  _ (DROP, "error-drop")                                                      \
++  _ (L2_INPUT, "l2-input")                                                    \
++  _ (ETHERNET_INPUT, "ethernet-input")                                       \
++  _ (DEVICE_INPUT, "vxlan-device-input")
+ 
+ typedef enum
+ {
+@@ -215,6 +226,26 @@ typedef struct
+ int vnet_vxlan_add_del_tunnel
+   (vnet_vxlan_add_del_tunnel_args_t * a, u32 * sw_if_indexp);
+ 
++int vnet_vxlan_tunnel_update (u32 sw_if_index, const ip46_address_t *src,
++			      const ip46_address_t *dst, u16 src_port,
++			      u16 dst_port, u32 encap_vrf_id, u32 vni);
++
++/*
++ * The outer UDP source port for an inner frame's flow hash, in network
++ * order. RFC 7348 section 5 recommends a hash of fields of the inner
++ * packet as the source port, for ECMP entropy in the underlay, and then
++ * RECOMMENDS the dynamic/private range 49152-65535 (RFC 6335). The
++ * port's top two bits are set and fourteen bits of the hash fill the
++ * rest. Which fourteen does not matter, so both masks are constants in
++ * network order and the cost per packet is an AND and an OR, no swap.
++ */
++always_inline u16
++vxlan_encap_src_port (u32 flow_hash)
++{
++  return (flow_hash & clib_host_to_net_u16 (0x3fff)) |
++	 clib_host_to_net_u16 (0xc000);
++}
++
+ void vnet_int_vxlan_bypass_mode (u32 sw_if_index, u8 is_ip6, u8 is_enable);
+ 
+ int vnet_vxlan_add_del_rx_flow (u32 hw_if_index, u32 t_imdex, int is_add);
+diff --git a/src/plugins/vxlan/vxlan_api.c b/src/plugins/vxlan/vxlan_api.c
+index c1257175c..a2635fa4c 100644
+--- a/src/plugins/vxlan/vxlan_api.c
++++ b/src/plugins/vxlan/vxlan_api.c
+@@ -106,7 +106,16 @@ vxlan_add_del_tunnel_clean_input (vnet_vxlan_add_del_tunnel_args_t *a,
+       return VNET_API_ERROR_NO_SUCH_FIB;
+     }
+ 
+-  if (ip46_address_is_ip4 (&a->src) != ip46_address_is_ip4 (&a->dst))
++  /*
++   * A zero dst is an Ethernet tunnel with no remote yet, of the source's
++   * family (vxlan.c VXLAN_KEY_NO_REMOTE); it reads as IPv4 either way.
++   */
++  if (ip46_address_is_zero (&a->dst))
++    {
++      if (a->is_l3)
++	return VNET_API_ERROR_INVALID_VALUE;
++    }
++  else if (ip46_address_is_ip4 (&a->src) != ip46_address_is_ip4 (&a->dst))
+     {
+       return VNET_API_ERROR_INVALID_VALUE;
+     }
+@@ -214,6 +223,24 @@ out:
+ 		({ rmp->sw_if_index = ntohl (sw_if_index); }));
+ }
+ 
++static void
++vl_api_vxlan_tunnel_update_t_handler (vl_api_vxlan_tunnel_update_t *mp)
++{
++  vl_api_vxlan_tunnel_update_reply_t *rmp;
++  /* an unknown address family decodes nothing and is refused as zero */
++  ip46_address_t src = ip46_address_initializer;
++  ip46_address_t dst = ip46_address_initializer;
++  int rv;
++
++  ip_address_decode (&mp->src_address, &src);
++  ip_address_decode (&mp->dst_address, &dst);
++  rv = vnet_vxlan_tunnel_update (ntohl (mp->sw_if_index), &src, &dst,
++				 ntohs (mp->src_port), ntohs (mp->dst_port),
++				 ntohl (mp->encap_vrf_id), ntohl (mp->vni));
++
++  REPLY_MACRO (VL_API_VXLAN_TUNNEL_UPDATE_REPLY);
++}
++
+ static void send_vxlan_tunnel_details
+   (vxlan_tunnel_t * t, vl_api_registration_t * reg, u32 context)
+ {
+@@ -226,9 +253,15 @@ static void send_vxlan_tunnel_details
+   rmp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_VXLAN_TUNNEL_DETAILS);
+ 
+   ip_address_encode (&t->src, IP46_TYPE_ANY, &rmp->src_address);
+-  ip_address_encode (&t->dst, IP46_TYPE_ANY, &rmp->dst_address);
++  /*
++   * The family is the source's: a tunnel with no remote has a zero dst,
++   * which reads as IPv4, and its table index is of its own family.
++   */
++  u8 is_ip4 = ip46_address_is_ip4 (&t->src);
++  ip_address_encode (&t->dst, is_ip4 ? IP46_TYPE_IP4 : IP46_TYPE_IP6,
++		     &rmp->dst_address);
+ 
+-  if (ip46_address_is_ip4 (&t->dst))
++  if (is_ip4)
+     rmp->encap_vrf_id = htonl (im4->fibs[t->encap_fib_index].ft_table_id);
+   else
+     rmp->encap_vrf_id = htonl (im6->fibs[t->encap_fib_index].ft_table_id);
+@@ -287,11 +320,14 @@ send_vxlan_tunnel_v2_details (vxlan_tunnel_t *t, vl_api_registration_t *reg,
+   rmp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_VXLAN_TUNNEL_V2_DETAILS);
+ 
+   ip_address_encode (&t->src, IP46_TYPE_ANY, &rmp->src_address);
+-  ip_address_encode (&t->dst, IP46_TYPE_ANY, &rmp->dst_address);
++  /* the source's family, as vxlan_tunnel_details above */
++  u8 is_ip4 = ip46_address_is_ip4 (&t->src);
++  ip_address_encode (&t->dst, is_ip4 ? IP46_TYPE_IP4 : IP46_TYPE_IP6,
++		     &rmp->dst_address);
+   rmp->src_port = htons (t->src_port);
+   rmp->dst_port = htons (t->dst_port);
+ 
+-  if (ip46_address_is_ip4 (&t->dst))
++  if (is_ip4)
+     rmp->encap_vrf_id = htonl (im4->fibs[t->encap_fib_index].ft_table_id);
+   else
+     rmp->encap_vrf_id = htonl (im6->fibs[t->encap_fib_index].ft_table_id);
+diff --git a/src/plugins/vxlan/vxlan_packet.h b/src/plugins/vxlan/vxlan_packet.h
+index b93124d35..dcb5be157 100644
+--- a/src/plugins/vxlan/vxlan_packet.h
++++ b/src/plugins/vxlan/vxlan_packet.h
+@@ -52,6 +52,20 @@ vnet_get_vni (vxlan_header_t * h)
+   return vni_reserved_host_byte_order >> 8;
+ }
+ 
++/*
++ * The VNI as the decap keys hold it: vni_reserved in network order with
++ * the reserved octet after the VNI cleared, which RFC 7348 section 5
++ * says MUST be ignored on receipt. vnet_vxlan_add_del_tunnel keys a
++ * tunnel on clib_host_to_net_u32 (vni << 8), whose reserved octet is
++ * zero, so a received header keys the same tunnel whatever its sender
++ * put there. The mask is a constant: one AND per packet.
++ */
++static inline u32
++vnet_get_vni_key (vxlan_header_t *h)
++{
++  return h->vni_reserved & clib_host_to_net_u32 (0xffffff00);
++}
++
+ static inline void
+ vnet_set_vni_and_flags (vxlan_header_t * h, u32 vni)
+ {

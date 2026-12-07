@@ -1,0 +1,213 @@
+/*
+ * Copyright 2026 The osvbng Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * The policer a session plugin takes on its session add (bng_ipoe,
+ * bng_pppoe): the operator's vocabulary of a policer (type, rates,
+ * bursts, three actions), in the units VPP's policer converts from
+ * (kbps and bytes; the control plane converts from bits per second
+ * once, osvbng ADR 0060 point 6).
+ */
+
+option version = "1.2.0";
+
+/** \brief The policer algorithm (ADR 0060 point 1)
+    NONE is no policer in that direction. ONE_RATE_TWO_COLOR meters
+    against cir with the burst cb: conform, else violate (VPP's 1r2c).
+    TWO_RATE_THREE_COLOR is rfc2698's trTCM: red (violate) when the
+    peak bucket cannot cover the packet, yellow (exceed) when the
+    committed one cannot, green (conform) otherwise, color-blind.
+*/
+enum bng_qos_policer_type : u8
+{
+  BNG_QOS_POLICER_TYPE_NONE = 0,
+  BNG_QOS_POLICER_TYPE_ONE_RATE_TWO_COLOR = 1,
+  BNG_QOS_POLICER_TYPE_TWO_RATE_THREE_COLOR = 2,
+};
+
+/** \brief What happens to a packet of one color (rfc2698 section 5)
+    TRANSMIT forwards it as is, DROP discards and counts it, MARK_DSCP
+    rewrites its DSCP to the value beside the action and forwards.
+*/
+enum bng_qos_policer_action : u8
+{
+  BNG_QOS_POLICER_ACTION_TRANSMIT = 0,
+  BNG_QOS_POLICER_ACTION_DROP = 1,
+  BNG_QOS_POLICER_ACTION_MARK_DSCP = 2,
+};
+
+/** \brief One direction's policer of a session
+    @param type - the algorithm; NONE leaves the direction unpoliced
+           and every other field ignored
+    @param cir_kbps - the committed information rate in kilobits per
+           second, metered on the IP packet length (rfc2698 section
+           2: bytes of IP packets, link headers excluded)
+    @param pir_kbps - the peak rate, two-rate only, at or above cir
+    @param cb_bytes - the committed burst in bytes, above zero
+    @param eb_bytes - the peak (excess) burst in bytes, two-rate only,
+           above zero
+    @param conform_action - the action on a green packet
+    @param conform_dscp - its DSCP when the action is MARK_DSCP
+    @param exceed_action - the action on a yellow packet (two-rate)
+    @param exceed_dscp - its DSCP when the action is MARK_DSCP
+    @param violate_action - the action on a red packet
+    @param violate_dscp - its DSCP when the action is MARK_DSCP
+*/
+typedef bng_qos_policer
+{
+  vl_api_bng_qos_policer_type_t type;
+  u32 cir_kbps;
+  u32 pir_kbps;
+  u32 cb_bytes;
+  u32 eb_bytes;
+  vl_api_bng_qos_policer_action_t conform_action;
+  u8 conform_dscp;
+  vl_api_bng_qos_policer_action_t exceed_action;
+  u8 exceed_dscp;
+  vl_api_bng_qos_policer_action_t violate_action;
+  u8 violate_dscp;
+};
+
+/** \brief One direction's policer counters, every thread summed
+    @param conform_packets - green packets and their IP bytes
+    @param conform_bytes
+    @param exceed_packets - yellow
+    @param exceed_bytes
+    @param violate_packets - red
+    @param violate_bytes
+*/
+typedef bng_qos_policer_counters
+{
+  u64 conform_packets;
+  u64 conform_bytes;
+  u64 exceed_packets;
+  u64 exceed_bytes;
+  u64 violate_packets;
+  u64 violate_bytes;
+};
+
+/** \brief How a scheduler maps a packet's DSCP to its four queues
+    (osvbng ADR 0060 point 4; rfc4594 section 2.3, Figure 3), the queues
+    served in strict priority: voice, video, best effort, bulk.
+    NONE is no scheduler. BEST_EFFORT is one queue for every codepoint.
+    DIFFSERV3 is voice (EF, CS5, AF4x, CS4, AF3x, CS3), best effort and
+    bulk (CS1). DIFFSERV4 is voice (EF, CS5), video (AF4x, CS4, AF3x,
+    CS3), best effort (DF, CS6, CS2, AF2x, AF1x and every codepoint the
+    RFC does not name) and bulk (CS1).
+*/
+enum bng_qos_class_mode : u8
+{
+  BNG_QOS_CLASS_MODE_NONE = 0,
+  BNG_QOS_CLASS_MODE_BEST_EFFORT = 1,
+  BNG_QOS_CLASS_MODE_DIFFSERV3 = 2,
+  BNG_QOS_CLASS_MODE_DIFFSERV4 = 3,
+};
+
+/** \brief The downstream scheduler of a session (1.1): a token-bucket
+    shaper at the rate with class queues under CoDel (rfc8289)
+    @param mode - the class map; NONE leaves the session unshaped and
+           every other field ignored
+    @param atm - charge the shaper in whole 48 byte ATM cells of 53
+           bytes each (a DSL line's cell tax)
+    @param overhead_bytes - bytes added to (negative: removed from)
+           the L2 frame length the shaper is charged with, -64 to 256
+    @param mpu_bytes - the least length the shaper is charged per
+           packet, 0 for none, at most 256
+    @param rate_kbps - the shaper's rate in kilobits per second,
+           charged on the L2 frame length with the overhead, above zero
+    @param burst_bytes - the token bucket's depth, above zero: what one
+           visit of the dequeue node may release after a gap
+    @param queue_limit_bytes - the L2 bytes one class may hold, above
+           zero; a packet that would exceed it is dropped and counted
+    @param codel_target_us - rfc8289's TARGET in microseconds (5000
+           for the Internet, its section 4.3), above zero
+    @param codel_interval_us - rfc8289's INTERVAL in microseconds
+           (100000, its section 4.2), above the target
+*/
+typedef bng_qos_scheduler
+{
+  vl_api_bng_qos_class_mode_t mode;
+  bool atm;
+  i16 overhead_bytes;
+  u16 mpu_bytes;
+  u32 rate_kbps;
+  u32 burst_bytes;
+  u32 queue_limit_bytes;
+  u32 codel_target_us;
+  u32 codel_interval_us;
+};
+
+/** \brief One class's counters of a scheduler, packets and IP bytes
+    @param enqueued_packets - queued by the encap node
+    @param enqueued_bytes
+    @param dequeued_packets - sent to the port by the dequeue node
+    @param dequeued_bytes
+    @param overflow_packets - dropped at the class's queue limit
+    @param overflow_bytes
+    @param codel_packets - dropped by the class's CoDel (rfc8289 5.5)
+    @param codel_bytes
+*/
+typedef bng_qos_class_counters
+{
+  u64 enqueued_packets;
+  u64 enqueued_bytes;
+  u64 dequeued_packets;
+  u64 dequeued_bytes;
+  u64 overflow_packets;
+  u64 overflow_bytes;
+  u64 codel_packets;
+  u64 codel_bytes;
+};
+
+/** \brief A scheduler's counters, one block per queue in priority
+    order; a queue the mode does not use stays at zero
+    @param voice
+    @param video
+    @param best_effort
+    @param bulk
+*/
+typedef bng_qos_scheduler_counters
+{
+  vl_api_bng_qos_class_counters_t voice;
+  vl_api_bng_qos_class_counters_t video;
+  vl_api_bng_qos_class_counters_t best_effort;
+  vl_api_bng_qos_class_counters_t bulk;
+};
+
+/** \brief A range of 802.1Q VLAN ids, inclusive; low == high is one
+    (1.2)
+    @param low - 1 to 4094
+    @param high - low to 4094
+*/
+typedef bng_qos_vlan_range
+{
+  u16 low;
+  u16 high;
+};
+
+/** \brief One S-VLAN group of a port tree (1.2; TR-101 R-200; osvbng
+    ADR 0060 point 5): the middle tier, a set of outer tags with a
+    share of the port and a rate of its own
+    @param rate_kbps - the group's shaper in kilobits per second,
+           charged on the subscribers' overhead-compensated frame
+           lengths, at or below the port's; 0 is a group with no
+           shaper, bounded by the port alone
+    @param burst_bytes - the group's token bucket depth, above zero
+           with a rate and zero without
+    @param weight - the group's share of the port against its sibling
+           groups when the port is the constraint, above zero; a ratio
+           (6000, 3000, 3000 and 2, 1, 1 are the same tree)
+    @param n_ranges - the ranges in use, 1 to 16
+    @param ranges - the outer tags of the circuits under this group;
+           no tag in two groups of one port
+*/
+typedef bng_qos_svlan_group
+{
+  u32 rate_kbps;
+  u32 burst_bytes;
+  u32 weight;
+  u8 n_ranges;
+  vl_api_bng_qos_vlan_range_t ranges[16];
+};

@@ -1,0 +1,187 @@
+/*
+ * Copyright 2026 The osvbng Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * bng_qos: the per-subscriber QoS library of the session plugins (osvbng
+ * ADR 0060). It owns the policer objects bng_ipoe and bng_pppoe police
+ * with inside their own nodes and the rule that picks a subscriber's
+ * owner worker; it has no session of its own and no node on any arc.
+ * A control plane asks it what it implements and reads a session's
+ * policers and counters from the session plugins' dumps.
+ */
+
+option version = "1.4.0";
+import "vnet/interface_types.api";
+import "plugins/bng_qos/bng_qos_types.api";
+
+/** \brief What this plugin implements. Asked before a control plane
+    relies on a behavior.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_qos_capabilities_get
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief Plugin capabilities
+    @param context - sender context, to match reply w/ request
+    @param retval - 0 on success
+    @param api_version - this API's major.minor as (major << 16 | minor)
+    @param policer - the session plugins police a session per
+           direction on this plugin's objects: the two types of
+           bng_qos_types.api, color-blind, three actions, rewritten in
+           place by the session's own add, counted per color; false
+           when VPP's policer plugin (the conversion this plugin
+           resolves at init) is not loaded, and then every session add
+           carrying a policer is refused
+    @param max_policers - policer objects this instance is sized for
+           (two per policed session)
+    @param scheduler - (1.1) the session plugins shape a session's
+           downstream on this plugin's schedulers (bng_qos_types.api
+           bng_qos_scheduler): a token-bucket shaper at the session's
+           rate with four strict-priority class queues selected by
+           DSCP, CoDel per class, overhead compensation, queued by the
+           encap node on the session's owner worker and sent by this
+           plugin's bng-qos-dequeue node on that worker, rewritten in
+           place by the session's own add
+    @param max_schedulers - scheduler objects this instance is sized
+           for (one per shaped session)
+    @param hierarchy - (1.2) a port may carry a tree (bng_qos_port_set):
+           the port's shaper as the root, S-VLAN groups as weighted DRR
+           children with a shaper each, every scheduler on the port
+           attached under the group its circuit's outer tag names or
+           to the port tier, all of it walked by one owner worker per
+           port and rewritten in place by a re-set (TR-101 R-196 to
+           R-203; osvbng ADR 0060 point 5)
+    @param max_svlan_groups - groups one port's tree may hold
+    @param max_svlan_ranges - ranges one group may list
+    @param owner_by_address - (1.3) the owner rule the session plugins
+           and the cgnat plugin share seeds a subscriber with an IPv4
+           address by a hash of its table and address, so a NAT
+           subscriber's policer and its mapping land on one worker and
+           its upstream takes one hop; a session whose address lands
+           after its add moves to the address's owner with its
+           scheduler and queued packets (osvbng ADR 0062 point 5)
+    @param portless - (1.4) a session with no access port (one inside
+           a routed tunnel, bng_l2tp's) is policed and shaped as any
+           other: its owner is picked among every worker, its
+           scheduler joins no port tree, and what the scheduler
+           releases leaves as a routed packet (osvbng ADR 0079 point 6)
+*/
+define bng_qos_capabilities_get_reply
+{
+  u32 context;
+  i32 retval;
+  u32 api_version;
+  bool policer;
+  u32 max_policers;
+  bool scheduler;
+  u32 max_schedulers;
+  bool hierarchy;
+  u32 max_svlan_groups;
+  u32 max_svlan_ranges;
+  bool owner_by_address;
+  bool portless;
+};
+
+/** \brief Set a port's tree, or change one in place (1.2)
+    The port is the hardware interface the subscribers' frames leave
+    on (a sub-interface is refused). A port without a tree gets one,
+    and every scheduler of a session on that port moves to the tree's
+    owner worker with its queued packets and is attached by its
+    circuit's outer tag. A port with a tree and the same configuration
+    is unchanged; a different one takes the new rates in place, the
+    groups rebuilt and the port's schedulers re-attached, nothing
+    dropped. Sessions are never touched: their adds carry nothing of
+    the tree.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param sw_if_index - the port
+    @param rate_kbps - the root shaper in kilobits per second, above
+           zero
+    @param burst_bytes - its token bucket depth, above zero
+    @param n_groups - the groups that follow, at most max_svlan_groups
+    @param groups - the S-VLAN groups; the sum of their rates may
+           exceed the port's (oversubscription), none may be above it
+*/
+autoreply define bng_qos_port_set
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  u32 rate_kbps;
+  u32 burst_bytes;
+  u32 n_groups;
+  vl_api_bng_qos_svlan_group_t groups[n_groups];
+};
+
+/** \brief Remove a port's tree (1.2): every scheduler on the port
+    returns to its session's own owner worker with its queued packets.
+    Removing what is absent succeeds.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param sw_if_index - the port
+*/
+autoreply define bng_qos_port_del
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+};
+
+/** \brief Dump every port tree (1.2)
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_qos_port_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief One S-VLAN group of a port tree with its counters (1.2)
+    @param config - the group as set
+    @param attached - schedulers under this group, active or not
+    @param dequeued_packets - packets the owner sent from under this
+           group, and their IP bytes
+    @param dequeued_bytes
+*/
+typedef bng_qos_svlan_group_details
+{
+  vl_api_bng_qos_svlan_group_t config;
+  u32 attached;
+  u64 dequeued_packets;
+  u64 dequeued_bytes;
+};
+
+/** \brief One port tree (1.2)
+    @param context - sender context, to match reply w/ request
+    @param sw_if_index - the port
+    @param owner_thread - the worker that walks the tree (this node's
+           own, never an identity)
+    @param rate_kbps - the root shaper as set
+    @param burst_bytes
+    @param attached - schedulers on this port, in a group or not
+    @param dequeued_packets - packets the owner sent from the tree,
+           and their IP bytes
+    @param dequeued_bytes
+    @param n_groups - the groups that follow
+    @param groups - the groups in the order they were set
+*/
+define bng_qos_port_details
+{
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  u16 owner_thread;
+  u32 rate_kbps;
+  u32 burst_bytes;
+  u32 attached;
+  u64 dequeued_packets;
+  u64 dequeued_bytes;
+  u32 n_groups;
+  vl_api_bng_qos_svlan_group_details_t groups[n_groups];
+};
