@@ -1,5 +1,8 @@
 # osvbng-vpp
 
+> [!NOTE]
+> osvbng is being re-architected for its v1.0.0 release, which will replace `main` in a few days. The current plugins and build stay available on the [`v0` branch](https://github.com/veesix-networks/osvbng-vpp/tree/v0).
+
 VPP dataplane for [osvbng](https://github.com/veesix-networks/osvbng):
 all osvbng VPP plugins and the containerized build that produces VPP
 and the plugins as one versioned artifact set.
