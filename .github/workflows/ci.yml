@@ -1,10 +1,9 @@
 # Copyright 2026 The osvbng Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# Headers, naming, style and sign-off only, on a hosted runner with no
-# secrets, so a fork's pull request never reaches the project's hosts.
-# VPP and the plugins are built on the designated build host, never
-# here.
+# Headers, naming, style and sign-off only, on the project's own
+# runner. VPP and the plugins are built on the designated build host,
+# never here.
 
 name: ci
 on:
@@ -15,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, vbng-ci]
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
