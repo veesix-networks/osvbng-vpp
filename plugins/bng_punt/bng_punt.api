@@ -133,7 +133,8 @@ define bng_punt_stats_details
     @param client_index - opaque cookie to identify the sender
     @param context - sender context, to match reply w/ request
     @param protocol - protocol to configure
-    @param rate - packets per second, 0 for unlimited
+    @param rate - packets per second, 0 for unlimited, negative to
+                  restore the protocol's default rate and burst
     @param burst - burst size in packets, 0 to leave unchanged
 */
 autoreply define bng_punt_policer_configure

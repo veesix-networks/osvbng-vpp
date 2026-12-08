@@ -61,27 +61,35 @@ bng_punt_proto_has_no_interface (bng_punt_protocol_t protocol)
  * a single control plane was measured to carry on the lab rig; 1000
  * capped setup at 500 a second and policed a reconnect wave the CP
  * could have served.
+ *
+ * PPPoE is the same reasoning with more frames: a dual-stack session
+ * sets up with about 10 session-stage frames (LCP, CHAP, IPCP, IP6CP,
+ * DHCPv6) and about 3 discovery frames. At 1000 a second each, PPPoE was
+ * capped near 100 setups a second and a 400-a-second storm collapsed
+ * into retries and flaps; with them out of the way one control plane
+ * set up 20,000 PPPoE sessions at 1000 a second with none flapped
+ * (osvbng tests/55-scale-mlx5). 20000 and 5000 leave twice that. The
+ * PPP control of sessions terminated inside a tunnel is the same frames
+ * as a PPPoE session's, so the same figures.
  */
 static f64 bng_punt_default_rate[BNG_PUNT_N_PROTO] = {
   [BNG_PUNT_PROTO_DHCPV4] = 5000,
   [BNG_PUNT_PROTO_DHCPV6] = 5000,
-  [BNG_PUNT_PROTO_PPPOE_DISCOVERY] = 1000,
-  [BNG_PUNT_PROTO_PPPOE_SESSION] = 1000,
+  [BNG_PUNT_PROTO_PPPOE_DISCOVERY] = 5000,
+  [BNG_PUNT_PROTO_PPPOE_SESSION] = 20000,
   [BNG_PUNT_PROTO_L2TP] = 500,
   [BNG_PUNT_PROTO_L2GW_TRIGGER] = 500,
-  /* The PPP control of sessions terminated inside a tunnel: the same
-   * frames as a PPPoE session's, so the same figures. */
-  [BNG_PUNT_PROTO_PPP] = 1000,
+  [BNG_PUNT_PROTO_PPP] = 20000,
 };
 
 static u32 bng_punt_default_burst[BNG_PUNT_N_PROTO] = {
   [BNG_PUNT_PROTO_DHCPV4] = 1000,
   [BNG_PUNT_PROTO_DHCPV6] = 1000,
-  [BNG_PUNT_PROTO_PPPOE_DISCOVERY] = 100,
-  [BNG_PUNT_PROTO_PPPOE_SESSION] = 100,
+  [BNG_PUNT_PROTO_PPPOE_DISCOVERY] = 1000,
+  [BNG_PUNT_PROTO_PPPOE_SESSION] = 2000,
   [BNG_PUNT_PROTO_L2TP] = 50,
   [BNG_PUNT_PROTO_L2GW_TRIGGER] = 50,
-  [BNG_PUNT_PROTO_PPP] = 100,
+  [BNG_PUNT_PROTO_PPP] = 2000,
 };
 
 /*
@@ -128,9 +136,20 @@ bng_punt_policer_configure (bng_punt_protocol_t protocol, f64 rate, u32 burst)
   if (protocol >= BNG_PUNT_N_PROTO)
     return VNET_API_ERROR_INVALID_VALUE;
 
-  pm->policer_rate[protocol] = rate;
-  if (burst > 0)
-    pm->policer_burst[protocol] = burst;
+  /* A negative rate gives the protocol its default rate and burst back:
+   * how a driver undoes a setting it made without keeping its own copy
+   * of these figures. Idempotent, as every add and delete here is. */
+  if (rate < 0)
+    {
+      pm->policer_rate[protocol] = bng_punt_default_rate[protocol];
+      pm->policer_burst[protocol] = bng_punt_default_burst[protocol];
+    }
+  else
+    {
+      pm->policer_rate[protocol] = rate;
+      if (burst > 0)
+	pm->policer_burst[protocol] = burst;
+    }
 
   /*
    * Rewriting another thread's bucket needs the workers stopped. This
