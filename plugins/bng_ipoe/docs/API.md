@@ -13,7 +13,7 @@ and counts; the control plane reads the counters from the dump.
 | `bng_ipoe_session_del` | delete one session by circuit and whichever address identifies it (IPv4, else IPv6, else the delegated prefix) |
 | `bng_ipoe_interface_enable_disable` | run the input nodes of both families on an interface, or stop them; idempotent |
 | `bng_ipoe_interface_dump` | the interfaces the nodes run on, for adoption after a control plane restart |
-| `bng_ipoe_session_dump` | every session as programmed with both families' counters, its framed routes, its policers with their per-color counters and its owner thread (1.5), its scheduler with its class counters (1.6), for adoption; with `session_index` the one session the add returned that index for (1.9), which is how the statistics reports read a session without paying for every other one |
+| `bng_ipoe_session_dump` | every session as programmed with both families' counters, its framed routes, its policers with their per-color counters and its owner thread (1.5), its scheduler with its class counters (1.6), for adoption; with `by_index` the sessions whose adds returned the indexes in `session_indexes` (1.9), which is how the statistics reports read the sessions they are about in one call, without paying for every other one |
 
 The add and the delete are idempotent and a change is one call. An add
 whose (circuit, address) in either family names a programmed session

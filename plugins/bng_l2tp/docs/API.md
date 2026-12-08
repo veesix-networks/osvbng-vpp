@@ -16,7 +16,7 @@ events.
 | `bng_l2tp_session_add` | program one terminated session or change one in place: the tunnel index, both session ids, the addresses and prefixes, the table, the MRU, the MSS clamps, `send_sequence`, the session DSCP, the echo parameters, a policer per direction, a downstream scheduler, the group, the framed routes. Returns the session index |
 | `bng_l2tp_bridge_add` | program one bridged session or change one in place: the tunnel index, both session ids, the access plugin's index of the other half, the session DSCP. Returns the session index, which the access half is programmed with |
 | `bng_l2tp_session_del` | delete one session of either kind by tunnel index and local session id; an absent one succeeds |
-| `bng_l2tp_session_dump` | every session of either kind as programmed, with its echo state, its next Ns, whether a bridged one is sequencing, its counters and QoS objects; with `session_index` the one session the add returned that index for (1.1) |
+| `bng_l2tp_session_dump` | every session of either kind as programmed, with its echo state, its next Ns, whether a bridged one is sequencing, its counters and QoS objects; with `by_index` the sessions whose adds returned the indexes in `session_indexes` (1.1) |
 | `bng_l2tp_circuit_add` | program one circuit or change one in place: the table, the local address, the peer prefixes (at most 64), the setup rate and burst. Returns the circuit index |
 | `bng_l2tp_circuit_del` | delete one by table and local address; an absent one succeeds |
 | `bng_l2tp_circuit_dump` | every circuit as programmed with its control owner and counters |

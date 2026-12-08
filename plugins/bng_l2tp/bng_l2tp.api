@@ -454,21 +454,25 @@ autoreply define bng_l2tp_session_del
   u16 local_session_id;
 };
 
-/** \brief Dump sessions, terminated and bridged, or one session, so
-    its counters are read at the cost of one session
+/** \brief Dump sessions, terminated and bridged, or the sessions
+    named, so their counters are read at the cost of those sessions
+    and of one call
     @param client_index - opaque cookie to identify the sender
     @param context - sender context, to match reply w/ request
-    @param by_index - read the one session session_index names (1.1);
+    @param by_index - read the sessions session_indexes names (1.1);
            false, every session, which is what a request of zeroes asks
-    @param session_index - the index the add returned. One that names
-           no session is answered with no details.
+    @param n_session_indexes - how many are named
+    @param session_indexes - the indexes the adds returned, answered in
+           this order. One that names no session is answered with no
+           details.
 */
 define bng_l2tp_session_dump
 {
   u32 client_index;
   u32 context;
   bool by_index;
-  u32 session_index;
+  u32 n_session_indexes;
+  u32 session_indexes[n_session_indexes];
 };
 
 /** \brief One session as programmed, with its state and counters
