@@ -47,7 +47,29 @@ make pkg-deb
 
 mkdir -p /out
 rm -f /out/*.deb
-cp build-root/*.deb /out/
+
+# VPP versions its debs from the tag alone ("26.06-release"), whatever
+# patches and plugins went in, so dpkg could not tell one osvbng
+# dataplane from another. Each deb is repacked with the build's
+# revision appended to its version and to the exact-version
+# dependencies between the debs; VPP's own version string, which the
+# binary reports, is untouched.
+if [ -n "${OSVBNG_REVISION:-}" ]; then
+  repack=$(mktemp -d)
+  for deb in build-root/*.deb; do
+    name=$(dpkg-deb -f "$deb" Package)
+    old=$(dpkg-deb -f "$deb" Version)
+    new="${old}+osvbng${OSVBNG_REVISION}"
+    dpkg-deb -R "$deb" "$repack/$name"
+    sed -i -e "s/^Version: .*/Version: ${new}/" \
+      -e "/^Depends:/s/(= ${old})/(= ${new})/g" "$repack/$name/DEBIAN/control"
+    dpkg-deb --root-owner-group -b "$repack/$name" \
+      "/out/${name}_${new}_$(dpkg-deb -f "$deb" Architecture).deb" >/dev/null
+  done
+  rm -rf "$repack"
+else
+  cp build-root/*.deb /out/
+fi
 echo "== artifacts:"
 ls -la /out/
 ccache -s | head -6 || true

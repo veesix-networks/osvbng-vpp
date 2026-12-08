@@ -8,9 +8,22 @@
 # other than the release build's tree would be worthless as a check.
 
 TAG="${VPP_TAG:-v26.06}"
-IMG="osvbng-vpp-builder:${TAG}"
-WORK_VOL=osvbng-vpp-work
-CCACHE_VOL=osvbng-vpp-ccache
+# The base distribution is part of every name: a tree or a ccache made
+# on one base is never reused on another (Dockerfile.builder).
+BASE=debian13
+IMG="osvbng-vpp-builder:${TAG}-${BASE}"
+WORK_VOL=osvbng-vpp-work-${BASE}
+CCACHE_VOL=osvbng-vpp-ccache-${BASE}
+
+# The osvbng part of the debs' version: when the dataplane's inputs
+# last changed (the patch queue, the plugins, the build itself) and at
+# which commit, in UTC so it sorts. Two builds of the same inputs carry
+# the same version, and dpkg sees a changed dataplane as newer. Empty
+# outside a git checkout, where inner-build.sh leaves VPP's version as
+# it is.
+build_revision() {
+  TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M --format=%cd.%h -- patches plugins build 2>/dev/null || true
+}
 
 ensure_builder() {
   if ! docker image inspect "$IMG" >/dev/null 2>&1; then

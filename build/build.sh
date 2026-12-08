@@ -18,6 +18,7 @@ mkdir -p dist
 
 run_build \
   -e VPP_TAG="$TAG" \
+  -e OSVBNG_REVISION="$(build_revision)" \
   -v "$WORK_VOL":/work \
   -v "$CCACHE_VOL":/ccache \
   -v "$PWD/patches":/patches:ro \
