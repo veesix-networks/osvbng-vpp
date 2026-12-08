@@ -32,6 +32,18 @@
  *   circuit's FIB to this plugin's 5.22; osvbng ADR 0038 point 4): the
  *   DPO for a session on this      IPv6 filter's shape, taken only on
  *   circuit with this source MAC   the bihash miss, counted apart
+ *   no session, a DHCPv4 client    passed and counted apart: a
+ *   message (UDP 68 to 67)         RENEWING or REBINDING DHCPREQUEST
+ *                                  and a DHCPRELEASE come from the
+ *                                  client's address (rfc2131 4.4.5,
+ *                                  4.4.6), and only the control plane
+ *                                  can judge them. Its ACK can precede
+ *                                  the session's install here, and a
+ *                                  client that released in that window
+ *                                  was held until its lease ran out
+ *                                  (osvbng tests/55-scale-mlx5: 78 of
+ *                                  50,000 released in a storm). The
+ *                                  punt's DHCPv4 policer bounds them.
  *   anything else                  dropped and counted: no session for
  *                                  the source, or the session's MAC is
  *                                  another
@@ -58,6 +70,7 @@
 #include <vnet/feature/feature.h>
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/ip/ip4_packet.h>
+#include <vnet/udp/udp_packet.h>
 #include <vnet/fib/ip4_fib.h>
 #include <vnet/dpo/load_balance.h>
 
@@ -76,6 +89,7 @@ typedef enum
 {
   ACTION_FORWARD,
   ACTION_UNADDRESSED,
+  ACTION_DHCP_NO_SESSION,
   ACTION_PPPOE,
   ACTION_NO_SESSION,
   ACTION_WRONG_MAC,
@@ -85,6 +99,7 @@ typedef enum
 } bng_ipoe_input_action_t;
 
 static const char *action_names[] = { "forwarded", "passed, no source address",
+				      "passed, dhcpv4 without a session",
 				      "passed, pppoe session frame",
 				      "dropped, no session",
 				      "dropped, source MAC is not the session's",
@@ -108,6 +123,8 @@ format_bng_ipoe_input_trace (u8 *s, va_list *args)
   _ (FORWARDED, forwarded, INFO, "IPv4 of a session forwarded")               \
   _ (UNADDRESSED, unaddressed, INFO, "IPv4 from 0.0.0.0 passed (DHCP)")       \
   _ (PPPOE, pppoe, INFO, "IPv4 of a PPPoE session frame passed")              \
+  _ (DHCP_NO_SESSION, dhcp_no_session, INFO,                                 \
+     "DHCPv4 from an address without a session passed")                       \
   _ (NO_SESSION, no_session, ERROR, "IPv4 dropped, no session for the source") \
   _ (WRONG_MAC, wrong_mac, ERROR,                                             \
      "IPv4 dropped, source MAC is not the session's")                         \
@@ -138,6 +155,22 @@ typedef enum
   BNG_IPOE_INPUT_NEXT_DROP,
   BNG_IPOE_INPUT_N_NEXT,
 } bng_ipoe_input_next_t;
+
+/* A DHCPv4 client message: UDP from port 68 to port 67, the whole UDP
+ * header in the buffer. Read on the miss path only. */
+static_always_inline int
+bng_ipoe_is_dhcp4_client (ip4_header_t *ip, u32 len)
+{
+  udp_header_t *udp;
+  u32 hl = ip4_header_bytes (ip);
+
+  if (ip->protocol != IP_PROTOCOL_UDP || len < hl + sizeof (udp_header_t) ||
+      ip4_is_fragment (ip))
+    return 0;
+  udp = (udp_header_t *) ((u8 *) ip + hl);
+  return udp->src_port == clib_host_to_net_u16 (68) &&
+	 udp->dst_port == clib_host_to_net_u16 (67);
+}
 
 /* Warm the bucket of a later packet's key without touching its line. */
 static_always_inline void
@@ -246,6 +279,13 @@ VLIB_NODE_FN (bng_ipoe_input_node)
 		  pool_elt_at_index (pm->sessions, dpo0->dpoi_index)
 		      ->encap_sw_if_index != sw_if_index0)
 		{
+		  if (bng_ipoe_is_dhcp4_client (ip0, b0->current_length))
+		    {
+		      vnet_feature_next (&next0, b0);
+		      action0 = ACTION_DHCP_NO_SESSION;
+		      error0 = BNG_IPOE_INPUT_ERROR_DHCP_NO_SESSION;
+		      goto done;
+		    }
 		  action0 = ACTION_NO_SESSION;
 		  error0 = BNG_IPOE_INPUT_ERROR_NO_SESSION;
 		  goto done;
