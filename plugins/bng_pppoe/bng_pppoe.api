@@ -15,7 +15,7 @@
  * is the control plane's to say, per group (TR-459 4.4.3, R-108).
  */
 
-option version = "2.2.0";
+option version = "2.3.0";
 import "vnet/interface_types.api";
 import "vnet/ethernet/ethernet_types.api";
 import "vnet/ip/ip_types.api";
@@ -364,14 +364,21 @@ define bng_pppoe_group_details
   u32 sessions;
 };
 
-/** \brief Dump sessions, so a control plane that restarted adopts them
+/** \brief Dump sessions, so a control plane that restarted adopts them,
+    or one session, so its counters are read at the cost of one session
     @param client_index - opaque cookie to identify the sender
     @param context - sender context, to match reply w/ request
+    @param by_index - read the one session session_index names (2.3);
+           false, every session, which is what a request of zeroes asks
+    @param session_index - the index the add returned. One that names
+           no session is answered with no details.
 */
 define bng_pppoe_session_dump
 {
   u32 client_index;
   u32 context;
+  bool by_index;
+  u32 session_index;
 };
 
 /** \brief One session as programmed, with its echo state and counters

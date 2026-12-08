@@ -87,7 +87,7 @@
 #include <bng_punt/bng_ppp.h>
 
 #define BNG_L2TP_API_MAJOR 1
-#define BNG_L2TP_API_MINOR 0
+#define BNG_L2TP_API_MINOR 1
 
 /* rfc2661 8.1: the registered port. Ours is always this one, as
  * initiator and as responder, so no other source port is ever chosen

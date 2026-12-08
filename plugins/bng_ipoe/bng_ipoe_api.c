@@ -233,8 +233,17 @@ vl_api_bng_ipoe_session_dump_t_handler (vl_api_bng_ipoe_session_dump_t *mp)
   vl_api_registration_t *reg =
     vl_api_client_index_to_registration (mp->client_index);
   bng_ipoe_session_t *sess;
+  u32 index = ntohl (mp->session_index);
   if (!reg)
     return;
+  /* One session by the index its add returned: a counter read costs
+   * that session, not every session on the box (osvbng ADR 0097). */
+  if (mp->by_index)
+    {
+      if (!pool_is_free_index (pm->sessions, index))
+	send_session_details (reg, mp->context, index);
+      return;
+    }
   pool_foreach (sess, pm->sessions)
     send_session_details (reg, mp->context, sess - pm->sessions);
 }

@@ -21,7 +21,7 @@
  * outside it.
  */
 
-option version = "1.0.0";
+option version = "1.1.0";
 import "vnet/ip/ip_types.api";
 import "plugins/bng_qos/bng_qos_types.api";
 
@@ -454,14 +454,21 @@ autoreply define bng_l2tp_session_del
   u16 local_session_id;
 };
 
-/** \brief Dump sessions, terminated and bridged
+/** \brief Dump sessions, terminated and bridged, or one session, so
+    its counters are read at the cost of one session
     @param client_index - opaque cookie to identify the sender
     @param context - sender context, to match reply w/ request
+    @param by_index - read the one session session_index names (1.1);
+           false, every session, which is what a request of zeroes asks
+    @param session_index - the index the add returned. One that names
+           no session is answered with no details.
 */
 define bng_l2tp_session_dump
 {
   u32 client_index;
   u32 context;
+  bool by_index;
+  u32 session_index;
 };
 
 /** \brief One session as programmed, with its state and counters

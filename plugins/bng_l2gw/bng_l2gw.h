@@ -47,7 +47,7 @@
 #include <vppinfra/bihash_8_8.h>
 
 #define BNG_L2GW_API_MAJOR 1
-#define BNG_L2GW_API_MINOR 0
+#define BNG_L2GW_API_MINOR 1
 
 #define BNG_L2GW_NAME_LEN 64
 
@@ -158,6 +158,8 @@ bng_l2gw_key (u32 sw_if_index, u32 kind, u32 outer, u32 inner)
 int bng_l2gw_line_add (bng_l2gw_line_t *line, u8 *group, u32 *line_index);
 int bng_l2gw_line_del (u32 sw_if_index, u16 outer, u16 inner,
 		       u8 transparent);
+u32 bng_l2gw_line_find (u32 sw_if_index, u16 outer, u16 inner,
+			u8 transparent);
 int bng_l2gw_arm_add_del (bng_l2gw_arm_t *arm, u8 is_add);
 int bng_l2gw_group_set (u8 *name, u8 is_active);
 

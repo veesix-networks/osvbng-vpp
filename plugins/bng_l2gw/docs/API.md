@@ -7,7 +7,7 @@
 | `bng_l2gw_line_del` | Delete a line by its access tuple; absent succeeds. |
 | `bng_l2gw_arm_add_del` | Arm (mode 1 DHCP, 2 packet) or disarm a range of outer VLANs; an add of an armed range is its new mode; a delete of what is not armed succeeds. |
 | `bng_l2gw_group_set` | A group's state; the first set makes it. Active announces its lines with a client MAC. |
-| `bng_l2gw_line_counters_dump` | Every line's counters, keyed as its add was: frames and bytes from the access side (up) and from the handoff side (down). |
+| `bng_l2gw_line_counters_dump` | Every line's counters, keyed as its add was: frames and bytes from the access side (up) and from the handoff side (down). With an access interface and the tags of a line's add, that line's alone (1.1). |
 
 CLI: `bng_l2gw line ...`, `bng_l2gw arm ...`, `bng_l2gw group <name>
 active|backup`, `show bng_l2gw` (the lines with their counters, the
