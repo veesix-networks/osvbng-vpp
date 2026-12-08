@@ -8,12 +8,12 @@ and counts; the control plane reads the counters from the dump.
 
 | Message | Purpose |
 | --- | --- |
-| `bng_ipoe_capabilities_get` | api version (1.8), IPv4 and IPv6 support, the anti-spoof filter, the MSS clamp, the add as an upsert (`replace`), the session limit, `framed_routes` (1.4), `qos_policer` (1.5: bng_qos and VPP's policer plugin are loaded), `qos_scheduler` (1.6: bng_qos is loaded), `qos_hierarchy` (1.7), `owner_by_address` (1.8: a session with an IPv4 address is owned by the worker its table and address hash to, the cgnat plugin's seed for the mapping of that address; a re-add that gives a session its address moves it there); ask before relying on any of it |
+| `bng_ipoe_capabilities_get` | api version (1.9), IPv4 and IPv6 support, the anti-spoof filter, the MSS clamp, the add as an upsert (`replace`), the session limit, `framed_routes` (1.4), `qos_policer` (1.5: bng_qos and VPP's policer plugin are loaded), `qos_scheduler` (1.6: bng_qos is loaded), `qos_hierarchy` (1.7), `owner_by_address` (1.8: a session with an IPv4 address is owned by the worker its table and address hash to, the cgnat plugin's seed for the mapping of that address; a re-add that gives a session its address moves it there); ask before relying on any of it |
 | `bng_ipoe_session_add` | program one session, or change a programmed one in place: the circuit, the client's IPv4 address, IA_NA address, delegated prefix and link-local (any family, at least one address), its MAC, the local MAC, the tags, the VRF, the TCP MSS clamp per family, the framed routes (1.4, at most 16), a policer per direction (1.5, `bng_qos_types.api`, type NONE for none), a downstream scheduler (1.6, mode NONE for none) |
 | `bng_ipoe_session_del` | delete one session by circuit and whichever address identifies it (IPv4, else IPv6, else the delegated prefix) |
 | `bng_ipoe_interface_enable_disable` | run the input nodes of both families on an interface, or stop them; idempotent |
 | `bng_ipoe_interface_dump` | the interfaces the nodes run on, for adoption after a control plane restart |
-| `bng_ipoe_session_dump` | every session as programmed with both families' counters, its framed routes, its policers with their per-color counters and its owner thread (1.5), its scheduler with its class counters (1.6), for adoption and for the statistics reports |
+| `bng_ipoe_session_dump` | every session as programmed with both families' counters, its framed routes, its policers with their per-color counters and its owner thread (1.5), its scheduler with its class counters (1.6), for adoption; with `by_index` the sessions whose adds returned the indexes in `session_indexes` (1.9), which is how the statistics reports read the sessions they are about in one call, without paying for every other one |
 
 The add and the delete are idempotent and a change is one call. An add
 whose (circuit, address) in either family names a programmed session

@@ -63,7 +63,7 @@
 #include <bng_punt/bng_ppp.h>
 
 #define BNG_PPPOE_API_MAJOR 2
-#define BNG_PPPOE_API_MINOR 2
+#define BNG_PPPOE_API_MINOR 3
 
 /* A session's group, named by the control plane (bng_pppoe.api): the
  * unit the echo gate and the activation announce work on (TR-459
