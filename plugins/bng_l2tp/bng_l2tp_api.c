@@ -325,6 +325,20 @@ vl_api_bng_l2tp_session_dump_t_handler (vl_api_bng_l2tp_session_dump_t *mp)
   bng_l2tp_session_t *sess;
   if (!reg)
     return;
+  /* The sessions named, by the indexes their adds returned: a counter
+   * read costs those sessions and one call, not every session on the
+   * box nor a call per session (osvbng ADR 0097). */
+  if (mp->by_index)
+    {
+      u32 n = ntohl (mp->n_session_indexes);
+      for (u32 i = 0; i < n; i++)
+	{
+	  u32 index = ntohl (mp->session_indexes[i]);
+	  if (!pool_is_free_index (lm->sessions, index))
+	    send_session_details (reg, mp->context, index);
+	}
+      return;
+    }
   pool_foreach (sess, lm->sessions)
     send_session_details (reg, mp->context, sess - lm->sessions);
 }

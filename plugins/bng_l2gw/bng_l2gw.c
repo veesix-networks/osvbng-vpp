@@ -202,19 +202,30 @@ done:
   return rv;
 }
 
+/* Context A. The line an access tuple names as its add gave it, ~0
+ * for none. */
+u32
+bng_l2gw_line_find (u32 sw_if_index, u16 outer, u16 inner, u8 transparent)
+{
+  u64 v;
+  u64 key = transparent ?
+	      bng_l2gw_key (sw_if_index, BNG_L2GW_KEY_WILDCARD, outer, 0) :
+	      bng_l2gw_key (sw_if_index, BNG_L2GW_KEY_EXACT, outer, inner);
+  if (!bng_l2gw_lookup (key, &v) || (v & 1))
+    return ~0;
+  return v >> 1;
+}
+
 /* Context A. A delete of a line that is not there succeeds. */
 int
 bng_l2gw_line_del (u32 sw_if_index, u16 outer, u16 inner, u8 transparent)
 {
   bng_l2gw_main_t *gm = &bng_l2gw_main;
   vlib_main_t *vm = vlib_get_main ();
-  u64 *access, *handoff, v;
-  u64 key = transparent ?
-	      bng_l2gw_key (sw_if_index, BNG_L2GW_KEY_WILDCARD, outer, 0) :
-	      bng_l2gw_key (sw_if_index, BNG_L2GW_KEY_EXACT, outer, inner);
-  if (!bng_l2gw_lookup (key, &v) || (v & 1))
+  u64 *access, *handoff;
+  u32 index = bng_l2gw_line_find (sw_if_index, outer, inner, transparent);
+  if (index == ~0)
     return 0;
-  u32 index = v >> 1;
   bng_l2gw_line_t *l = pool_elt_at_index (gm->lines, index);
   access = bng_l2gw_line_keys (l, &handoff);
   vlib_worker_thread_barrier_sync (vm);

@@ -135,37 +135,54 @@ vl_api_bng_l2gw_group_set_t_handler (vl_api_bng_l2gw_group_set_t *mp)
 }
 
 static void
+send_line_counters (vl_api_registration_t *reg, u32 context, u32 index)
+{
+  bng_l2gw_main_t *gm = &bng_l2gw_main;
+  bng_l2gw_line_t *l = pool_elt_at_index (gm->lines, index);
+  vl_api_bng_l2gw_line_counters_details_t *rmp;
+  vlib_counter_t up, down;
+
+  vlib_get_combined_counter (&gm->up, index, &up);
+  vlib_get_combined_counter (&gm->down, index, &down);
+  rmp = vl_msg_api_alloc (sizeof (*rmp));
+  clib_memset (rmp, 0, sizeof (*rmp));
+  rmp->_vl_msg_id =
+    htons (VL_API_BNG_L2GW_LINE_COUNTERS_DETAILS + gm->msg_id_base);
+  rmp->context = context;
+  rmp->sw_if_index = htonl (l->access_sw_if_index);
+  rmp->outer = htons (l->access_outer_first);
+  rmp->inner = htons (l->access_inner);
+  rmp->transparent = l->transparent;
+  rmp->up_packets = clib_host_to_net_u64 (up.packets);
+  rmp->up_bytes = clib_host_to_net_u64 (up.bytes);
+  rmp->down_packets = clib_host_to_net_u64 (down.packets);
+  rmp->down_bytes = clib_host_to_net_u64 (down.bytes);
+  vl_api_send_msg (reg, (u8 *) rmp);
+}
+
+static void
 vl_api_bng_l2gw_line_counters_dump_t_handler (
   vl_api_bng_l2gw_line_counters_dump_t *mp)
 {
   bng_l2gw_main_t *gm = &bng_l2gw_main;
   vl_api_registration_t *reg = vl_api_client_index_to_registration (
     mp->client_index);
-  vl_api_bng_l2gw_line_counters_details_t *rmp;
   bng_l2gw_line_t *l;
-  vlib_counter_t up, down;
   if (!reg)
     return;
-  pool_foreach (l, gm->lines)
+  /* One line by the tuple its add gave it: a counter read costs that
+   * line, not every line on the box (osvbng ADR 0097). */
+  if (mp->by_line)
     {
-      u32 i = l - gm->lines;
-      vlib_get_combined_counter (&gm->up, i, &up);
-      vlib_get_combined_counter (&gm->down, i, &down);
-      rmp = vl_msg_api_alloc (sizeof (*rmp));
-      clib_memset (rmp, 0, sizeof (*rmp));
-      rmp->_vl_msg_id =
-	htons (VL_API_BNG_L2GW_LINE_COUNTERS_DETAILS + gm->msg_id_base);
-      rmp->context = mp->context;
-      rmp->sw_if_index = htonl (l->access_sw_if_index);
-      rmp->outer = htons (l->access_outer_first);
-      rmp->inner = htons (l->access_inner);
-      rmp->transparent = l->transparent;
-      rmp->up_packets = clib_host_to_net_u64 (up.packets);
-      rmp->up_bytes = clib_host_to_net_u64 (up.bytes);
-      rmp->down_packets = clib_host_to_net_u64 (down.packets);
-      rmp->down_bytes = clib_host_to_net_u64 (down.bytes);
-      vl_api_send_msg (reg, (u8 *) rmp);
+      u32 index =
+	bng_l2gw_line_find (ntohl (mp->sw_if_index), ntohs (mp->outer),
+			    ntohs (mp->inner), mp->transparent);
+      if (index != ~0)
+	send_line_counters (reg, mp->context, index);
+      return;
     }
+  pool_foreach (l, gm->lines)
+    send_line_counters (reg, mp->context, l - gm->lines);
 }
 
 #include <bng_l2gw/bng_l2gw.api.c>

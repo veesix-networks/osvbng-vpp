@@ -61,7 +61,7 @@
 #include <bng_qos/bng_qos.h>
 
 #define BNG_IPOE_API_MAJOR 1
-#define BNG_IPOE_API_MINOR 8
+#define BNG_IPOE_API_MINOR 9
 
 /* Framed routes per session (bng_ipoe.api): a bound on the main
  * thread's work per add, not a data path limit. */
