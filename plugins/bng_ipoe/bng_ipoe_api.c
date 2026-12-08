@@ -246,6 +246,16 @@ bng_ipoe_api_init (vlib_main_t *vm)
 {
   bng_ipoe_main_t *pm = &bng_ipoe_main;
   pm->msg_id_base = setup_message_id_table ();
+  /* The session dump reads what only the main thread changes (the pool
+   * is grown and shrunk by this file's handlers, on this thread) and the
+   * per-thread counters every reader takes without the barrier, so it
+   * runs without stopping the workers. Under the barrier the control
+   * plane's counter poll held every worker for the length of a dump of
+   * every session; at 50,000 that was long enough for the access port's
+   * 8,192 receive descriptors to overflow, and a DHCPRELEASE lost there
+   * is never sent again (osvbng tests/55-scale-mlx5). */
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),
+			      pm->msg_id_base + VL_API_BNG_IPOE_SESSION_DUMP, 1);
   return 0;
 }
 
