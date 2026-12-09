@@ -77,11 +77,23 @@ bng_punt_proto_has_no_interface (bng_punt_protocol_t protocol)
  * from binding before discovery does (osvbng ADR 0099 point 8). The
  * PPP control of sessions terminated inside a tunnel is the same frames
  * as a PPPoE session's, so the same figures.
+ *
+ * DHCPv4, DHCPv6 and PPPoE discovery are 20000 (osvbng ADR 0101 point
+ * 7). 5000 admits 2500 setups a second only when every packet is a
+ * first one: in a wave offered above the rate a DHCPDISCOVER that was
+ * turned away is sent again, and one wave of 50,000 IPoE subscribers
+ * set up at about 1000 a second with two DISCOVERs in three policed,
+ * behind a control plane that sets up 2500. At 20000 the same wave ran
+ * at the control plane's rate, and a stop of 50,000 PPPoE subscribers
+ * in one burst had no PADT policed where 5000 policed about half of
+ * them. 40000 measured the same as 20000. The session stage's 40000
+ * still does not bind first: its count in a wave at discovery's 20000
+ * was 829 frames or none.
  */
 static f64 bng_punt_default_rate[BNG_PUNT_N_PROTO] = {
-  [BNG_PUNT_PROTO_DHCPV4] = 5000,
-  [BNG_PUNT_PROTO_DHCPV6] = 5000,
-  [BNG_PUNT_PROTO_PPPOE_DISCOVERY] = 5000,
+  [BNG_PUNT_PROTO_DHCPV4] = 20000,
+  [BNG_PUNT_PROTO_DHCPV6] = 20000,
+  [BNG_PUNT_PROTO_PPPOE_DISCOVERY] = 20000,
   [BNG_PUNT_PROTO_PPPOE_SESSION] = 40000,
   [BNG_PUNT_PROTO_L2TP] = 500,
   [BNG_PUNT_PROTO_L2GW_TRIGGER] = 500,
@@ -89,9 +101,9 @@ static f64 bng_punt_default_rate[BNG_PUNT_N_PROTO] = {
 };
 
 static u32 bng_punt_default_burst[BNG_PUNT_N_PROTO] = {
-  [BNG_PUNT_PROTO_DHCPV4] = 1000,
-  [BNG_PUNT_PROTO_DHCPV6] = 1000,
-  [BNG_PUNT_PROTO_PPPOE_DISCOVERY] = 1000,
+  [BNG_PUNT_PROTO_DHCPV4] = 2000,
+  [BNG_PUNT_PROTO_DHCPV6] = 2000,
+  [BNG_PUNT_PROTO_PPPOE_DISCOVERY] = 2000,
   [BNG_PUNT_PROTO_PPPOE_SESSION] = 4000,
   [BNG_PUNT_PROTO_L2TP] = 50,
   [BNG_PUNT_PROTO_L2GW_TRIGGER] = 50,

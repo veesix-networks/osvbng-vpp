@@ -162,12 +162,17 @@ divided burst would police them on a box with many workers (a PPPoE
 discovery burst of 100 over 21 workers is 4 packets a thread). The
 worst case this admits is one burst per worker at once.
 
-The DHCPv4 and DHCPv6 defaults are 5000 packets a second with a burst
-of 1000. A DHCPv4 session setup is two punted messages, so the default
-admits about 2500 setups a second. The earlier 1000 admitted 500, which
-a reconnect wave of a few thousand subscribers exceeded while the
-control plane behind it had room to spare. The other protocols keep
-their defaults.
+The DHCPv4, DHCPv6 and PPPoE discovery defaults are 20000 packets a
+second with a burst of 2000. A session setup is two punted messages of
+each, but a wave offered above the rate sends again what was turned
+away, so a rate admits far fewer setups than half of itself: at 5000
+one wave of 50,000 IPoE subscribers set up at about 1000 a second with
+two DHCPDISCOVERs in three policed, behind a control plane that sets
+up 2500, and a stop of 50,000 PPPoE subscribers in one burst had about
+half its PADTs policed. At 20000 the wave runs at the control plane's
+rate and no PADT is policed; 40000 measured the same. PPPoE session and
+PPP stay at 40000 with a burst of 4000, L2TP and the packet triggers
+at 500 with a burst of 50.
 
 ## Counters
 
