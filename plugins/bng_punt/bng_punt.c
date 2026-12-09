@@ -68,7 +68,13 @@ bng_punt_proto_has_no_interface (bng_punt_protocol_t protocol)
  * capped near 100 setups a second and a 400-a-second storm collapsed
  * into retries and flaps; with them out of the way one control plane
  * set up 20,000 PPPoE sessions at 1000 a second with none flapped
- * (osvbng tests/55-scale-mlx5). 20000 and 5000 leave twice that. The
+ * (osvbng tests/55-scale-mlx5). 20000 and 5000 left twice that, until
+ * the rate was divided among the workers alone and discovery's 5000
+ * admitted 2500 sessions a second: their PPP is about 30000 packets a
+ * second, so the session stage policed frames of sessions half way
+ * through LCP (135,449 in one wave of 50,000) where the discovery
+ * stage should have turned away PADIs. 40000 keeps the session stage
+ * from binding before discovery does (osvbng ADR 0099 point 8). The
  * PPP control of sessions terminated inside a tunnel is the same frames
  * as a PPPoE session's, so the same figures.
  */
@@ -76,20 +82,32 @@ static f64 bng_punt_default_rate[BNG_PUNT_N_PROTO] = {
   [BNG_PUNT_PROTO_DHCPV4] = 5000,
   [BNG_PUNT_PROTO_DHCPV6] = 5000,
   [BNG_PUNT_PROTO_PPPOE_DISCOVERY] = 5000,
-  [BNG_PUNT_PROTO_PPPOE_SESSION] = 20000,
+  [BNG_PUNT_PROTO_PPPOE_SESSION] = 40000,
   [BNG_PUNT_PROTO_L2TP] = 500,
   [BNG_PUNT_PROTO_L2GW_TRIGGER] = 500,
-  [BNG_PUNT_PROTO_PPP] = 20000,
+  [BNG_PUNT_PROTO_PPP] = 40000,
 };
 
 static u32 bng_punt_default_burst[BNG_PUNT_N_PROTO] = {
   [BNG_PUNT_PROTO_DHCPV4] = 1000,
   [BNG_PUNT_PROTO_DHCPV6] = 1000,
   [BNG_PUNT_PROTO_PPPOE_DISCOVERY] = 1000,
-  [BNG_PUNT_PROTO_PPPOE_SESSION] = 2000,
+  [BNG_PUNT_PROTO_PPPOE_SESSION] = 4000,
   [BNG_PUNT_PROTO_L2TP] = 50,
   [BNG_PUNT_PROTO_L2GW_TRIGGER] = 50,
-  [BNG_PUNT_PROTO_PPP] = 2000,
+  [BNG_PUNT_PROTO_PPP] = 4000,
+};
+
+/*
+ * The share of its burst a bucket must hold, beside the packet's own
+ * token, to admit a packet of each class (osvbng ADR 0099 point 3). An
+ * ending packet needs none, so it is the last a draining bucket turns
+ * away; a new packet needs half, so it is the first.
+ */
+static const f64 bng_punt_class_floor[BNG_PUNT_N_CLASS] = {
+  [BNG_PUNT_CLASS_CONTINUING] = 0.25,
+  [BNG_PUNT_CLASS_NEW] = 0.5,
+  [BNG_PUNT_CLASS_ENDING] = 0,
 };
 
 /*
@@ -98,6 +116,14 @@ static u32 bng_punt_default_burst[BNG_PUNT_N_PROTO] = {
  * spreads across workers, and a storm landing on one worker is limited
  * to its share. That errs towards protecting the management link, which
  * is the direction a punt policer should err in.
+ *
+ * It is divided among the threads that receive packets: the workers
+ * when there are workers, the main thread when there are none. A share
+ * for a main thread that polls nothing was a third of the rate never
+ * used on a box with two workers, which policed 5000 at 3333 (osvbng
+ * ADR 0099 point 4). The main thread keeps a worker's share all the
+ * same, for the little it punts itself (a CLI replay, an interface
+ * polled there by a configuration that says so).
  *
  * The burst is not divided. A subscriber's flow hashes whole onto one
  * worker, so the handshakes of a few subscribers arriving together land
@@ -111,6 +137,7 @@ bng_punt_policer_apply (void)
 {
   bng_punt_main_t *pm = &bng_punt_main;
   u32 n_threads = vec_len (pm->per_thread);
+  u32 n_receiving = n_threads > 1 ? n_threads - 1 : 1;
 
   for (u32 t = 0; t < n_threads; t++)
     {
@@ -118,10 +145,12 @@ bng_punt_policer_apply (void)
 
       for (int i = 0; i < BNG_PUNT_N_PROTO; i++)
 	{
-	  pt->rate[i] = pm->policer_rate[i] / (f64) n_threads;
+	  pt->rate[i] = pm->policer_rate[i] / (f64) n_receiving;
 	  pt->burst[i] = (f64) pm->policer_burst[i];
 	  if (pt->burst[i] < 1.0)
 	    pt->burst[i] = 1.0;
+	  for (int c = 0; c < BNG_PUNT_N_CLASS; c++)
+	    pt->need[i][c] = 1.0 + bng_punt_class_floor[c] * pt->burst[i];
 	  pt->tokens[i] = pt->burst[i];
 	  pt->last_update[i] = vlib_time_now (pm->vlib_main);
 	}
@@ -584,12 +613,16 @@ bng_punt_show_stats_command_fn (vlib_main_t *vm, unformat_input_t *input,
 		   pm->shm_initialized ? "ready" : "NOT INITIALIZED",
 		   pm->client_connected ? "attached" : "not attached",
 		   pm->n_punt_rings);
-  vlib_cli_output (vm, "%-14s %12s %12s %12s %10s %8s", "protocol", "punted",
-		   "dropped", "policed", "rate", "burst");
+  /* policed is the three classes together; the columns after burst
+   * are it by class, added on the right so a reader of the older
+   * columns still finds them. */
+  vlib_cli_output (vm, "%-14s %12s %12s %12s %10s %8s %12s %12s %12s",
+		   "protocol", "punted", "dropped", "policed", "rate", "burst",
+		   "new", "continuing", "ending");
 
   for (int i = 0; i < BNG_PUNT_N_PROTO; i++)
     {
-      u64 punted = 0, dropped = 0, policed = 0;
+      u64 punted = 0, dropped = 0, policed[BNG_PUNT_N_CLASS] = { 0 };
       bng_punt_per_thread_t *pt;
 
       /* Aggregation is off the data path, which is why the counters
@@ -598,12 +631,17 @@ bng_punt_show_stats_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	{
 	  punted += pt->punted[i];
 	  dropped += pt->dropped[i];
-	  policed += pt->policed[i];
+	  for (int c = 0; c < BNG_PUNT_N_CLASS; c++)
+	    policed[c] += pt->policed[i][c];
 	}
 
-      vlib_cli_output (vm, "%-14s %12llu %12llu %12llu %10.0f %8u",
-		       bng_punt_proto_names[i], punted, dropped, policed,
-		       pm->policer_rate[i], pm->policer_burst[i]);
+      vlib_cli_output (
+	vm, "%-14s %12llu %12llu %12llu %10.0f %8u %12llu %12llu %12llu",
+	bng_punt_proto_names[i], punted, dropped,
+	policed[BNG_PUNT_CLASS_NEW] + policed[BNG_PUNT_CLASS_CONTINUING] +
+	  policed[BNG_PUNT_CLASS_ENDING],
+	pm->policer_rate[i], pm->policer_burst[i], policed[BNG_PUNT_CLASS_NEW],
+	policed[BNG_PUNT_CLASS_CONTINUING], policed[BNG_PUNT_CLASS_ENDING]);
     }
 
   return 0;

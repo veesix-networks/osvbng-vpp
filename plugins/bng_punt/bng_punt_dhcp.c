@@ -41,8 +41,7 @@ format_bng_punt_dhcp_trace (u8 *s, va_list *args)
   _ (PUNTED, punted, INFO, "DHCPv4 frames punted")                            \
   _ (NOT_ENABLED, not_enabled, INFO, "DHCPv4 frames dropped, punt not "       \
 				     "enabled on interface")                  \
-  _ (NO_SPACE, no_space, ERROR, "DHCPv4 frames dropped, punt ring full or "   \
-				"policed")
+  foreach_bng_punt_drop_error ("DHCPv4 frames")
 
 typedef enum
 {
@@ -69,7 +68,7 @@ VLIB_NODE_FN (bng_punt_dhcp_node)
 {
   u32 n_left_from, *from, *to_next;
   u32 next_index = BNG_PUNT_DHCP_NEXT_DROP;
-  u32 n_punted = 0, n_not_enabled = 0, n_no_space = 0;
+  u32 n_not_enabled = 0, n_result[BNG_PUNT_N_RESULT] = { 0 };
 
   from = vlib_frame_vector_args (frame);
   n_left_from = frame->n_vectors;
@@ -87,6 +86,8 @@ VLIB_NODE_FN (bng_punt_dhcp_node)
 	  u32 sw_if_index0 = vnet_buffer (b0)->sw_if_index[VLIB_RX];
 	  /* for the trace: the UDP header is just before the payload */
 	  udp_header_t *udp0 = vlib_buffer_get_current (b0) - sizeof (*udp0);
+	  bng_punt_class_t class0;
+	  bng_punt_result_t result0;
 	  u8 punted0 = 0;
 
 	  to_next[0] = bi0;
@@ -103,16 +104,16 @@ VLIB_NODE_FN (bng_punt_dhcp_node)
 	      goto trace0;
 	    }
 
+	  /* The class is read here, where the buffer is still at the
+	   * BOOTP message. */
+	  class0 = bng_punt_dhcp4_class (vlib_buffer_get_current (b0),
+					 b0->current_length);
 	  bng_punt_rewind_to_l2 (b0);
 
-	  if (PREDICT_TRUE (bng_punt_to_shm (vm, b0, sw_if_index0,
-					     BNG_PUNT_PROTO_DHCPV4) == 0))
-	    {
-	      n_punted++;
-	      punted0 = 1;
-	    }
-	  else
-	    n_no_space++;
+	  result0 = bng_punt_to_shm (vm, b0, sw_if_index0,
+				     BNG_PUNT_PROTO_DHCPV4, class0);
+	  n_result[result0]++;
+	  punted0 = result0 == BNG_PUNT_OK;
 
 	trace0:
 	  if (PREDICT_FALSE ((node->flags & VLIB_NODE_FLAG_TRACE) &&
@@ -135,11 +136,11 @@ VLIB_NODE_FN (bng_punt_dhcp_node)
     }
 
   vlib_node_increment_counter (vm, node->node_index, BNG_PUNT_DHCP_ERROR_PUNTED,
-			       n_punted);
+			       n_result[BNG_PUNT_OK]);
   vlib_node_increment_counter (vm, node->node_index,
 			       BNG_PUNT_DHCP_ERROR_NOT_ENABLED, n_not_enabled);
-  vlib_node_increment_counter (vm, node->node_index,
-			       BNG_PUNT_DHCP_ERROR_NO_SPACE, n_no_space);
+  bng_punt_count_drops (vm, node->node_index,
+			BNG_PUNT_DHCP_ERROR_POLICED_CONTINUING, n_result);
 
   return frame->n_vectors;
 }

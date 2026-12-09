@@ -37,7 +37,7 @@
  * it was not built for rather than guessing, so a mismatched pair fails
  * loudly at attach instead of corrupting frames.
  */
-#define BNG_PUNT_SHM_VERSION 4
+#define BNG_PUNT_SHM_VERSION 5
 
 #define BNG_PUNT_SHM_DEFAULT_PUNT_RING_SIZE   4096
 #define BNG_PUNT_SHM_DEFAULT_EGRESS_RING_SIZE 4096
@@ -116,6 +116,31 @@ typedef struct
 _Static_assert (sizeof (bng_punt_l2tp_peer_t) == 20, "l2tp peer prefix layout");
 
 /*
+ * What a punted message is to the exchange it belongs to (version 5;
+ * osvbng ADR 0099). Every stage that drops control packets under
+ * pressure, this plugin's policer first, drops new before continuing
+ * before ending: a message that ends a session is often sent once
+ * (rfc2131 4.4.6, rfc2516 5.5), one that continues an exchange has
+ * work behind it already, and one that starts an exchange is sent
+ * again. Continuing is zero, so a sender that names no class and a
+ * message a classifier cannot read are continuing.
+ */
+typedef enum
+{
+  /* From a subscriber already answered: a DHCPREQUEST, a DHCPv6
+   * Request, Renew or Rebind, a PADR, a session's PPP, the control of
+   * a tunnel held here. */
+  BNG_PUNT_CLASS_CONTINUING = 0,
+  /* Starts an exchange: a DHCPDISCOVER, a Solicit, a PADI, a first
+   * SCCRQ, a data trigger. */
+  BNG_PUNT_CLASS_NEW = 1,
+  /* Ends a session or a lease: a DHCPRELEASE, a DHCPDECLINE, a DHCPv6
+   * Release or Decline, a PADT. */
+  BNG_PUNT_CLASS_ENDING = 2,
+  BNG_PUNT_N_CLASS,
+} bng_punt_class_t;
+
+/*
  * Region header at offset 0. Every other offset in the region is
  * derived from here, so the driver never hardcodes geometry.
  */
@@ -168,8 +193,8 @@ _Static_assert (sizeof (bng_punt_ring_header_t) == 64,
  * are deliberately no VLAN fields here to go stale against the frame
  * itself. With any other kind (version 3) the data starts where the
  * protocol's and the kind's comments say and handle names the object.
- * The layout is the version 2 layout: kind and handle were reserved
- * and zero.
+ * Version 5 adds the class and grows the descriptor from 24 to 32
+ * octets, two to a cache line.
  */
 typedef struct
 {
@@ -180,9 +205,11 @@ typedef struct
   uint8_t kind;			/* bng_punt_kind_t */
   uint32_t handle;		/* by kind; 0 for INTERFACE */
   uint64_t timestamp;		/* VPP clock, nanoseconds */
+  uint8_t punt_class;		/* bng_punt_class_t */
+  uint8_t reserved[7];		/* must be 0 */
 } bng_punt_desc_t;
 
-_Static_assert (sizeof (bng_punt_desc_t) == 24, "punt descriptor layout");
+_Static_assert (sizeof (bng_punt_desc_t) == 32, "punt descriptor layout");
 
 /*
  * Egress descriptor: driver -> VPP. Without flags the data is an
