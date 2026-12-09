@@ -67,9 +67,14 @@ bng_ipoe session [del] interface <if> [client-ip <a.b.c.d>] [client-ip6 <addr>]
                  client-mac <mac> local-mac <mac> [outer-vlan <n> [inner-vlan <n>]] [vrf <n>]
                  [mss <v4> <v6>] [framed-route <prefix>/<len>]...
 bng_ipoe interface <if> [enable|disable]
-show bng_ipoe sessions
+show bng_ipoe sessions [summary]
 show bng_ipoe interfaces
 ```
+
+`show bng_ipoe sessions summary` prints the count alone. Use it for
+anything that polls: a CLI command runs with the workers stopped, and
+printing tens of thousands of sessions holds them long enough for a
+port to drop frames at receive.
 
 `show bng_ipoe sessions` prints the clamp on the circuit line as
 `mss <v4> <v6>` (0 0 for none) and a `framed <prefix>...` line for a

@@ -56,15 +56,20 @@ typedef struct
    * Token bucket per protocol. rate is this thread's share of the
    * configured aggregate and burst is the configured burst, whole
    * (bng_punt_policer_apply); tokens/last_update are datapath state.
+   * need is what the bucket must hold to admit a packet of each class
+   * (osvbng ADR 0099 point 3): one token for an ending packet, a
+   * quarter of the burst and one for a continuing packet, half and
+   * one for a new packet.
    */
   f64 rate[BNG_PUNT_N_PROTO];
   f64 burst[BNG_PUNT_N_PROTO];
   f64 tokens[BNG_PUNT_N_PROTO];
   f64 last_update[BNG_PUNT_N_PROTO];
+  f64 need[BNG_PUNT_N_PROTO][BNG_PUNT_N_CLASS];
 
   u64 punted[BNG_PUNT_N_PROTO];
   u64 dropped[BNG_PUNT_N_PROTO];
-  u64 policed[BNG_PUNT_N_PROTO];
+  u64 policed[BNG_PUNT_N_PROTO][BNG_PUNT_N_CLASS];
   u64 ring_full;
   u64 truncated;
 } bng_punt_per_thread_t;
@@ -230,14 +235,63 @@ bng_punt_get_per_thread (vlib_main_t *vm)
 }
 
 /*
- * Token bucket for one protocol on this thread. Single writer by
- * construction, so no atomics and no locks; a rate of 0 means
- * unlimited. `now` is passed in because the caller already read the
- * clock for the descriptor timestamp.
+ * Why bng_punt_entity_to_shm did not punt a frame. A node counts each
+ * apart: a policed class and a full ring are different faults to an
+ * operator, the first a rate to raise or a storm to find and the
+ * second a driver that is not draining. The order is the order of the
+ * error counters foreach_bng_punt_drop_error declares.
+ */
+typedef enum
+{
+  BNG_PUNT_OK = 0,
+  BNG_PUNT_POLICED_CONTINUING = 1 + BNG_PUNT_CLASS_CONTINUING,
+  BNG_PUNT_POLICED_NEW = 1 + BNG_PUNT_CLASS_NEW,
+  BNG_PUNT_POLICED_ENDING = 1 + BNG_PUNT_CLASS_ENDING,
+  BNG_PUNT_RING_FULL,
+  BNG_PUNT_NOT_READY,
+  BNG_PUNT_N_RESULT,
+} bng_punt_result_t;
+
+/*
+ * The error counters of a punting node for the frames it could not
+ * punt, one per bng_punt_result_t after BNG_PUNT_OK and in its order.
+ * what names the node's frames in the counter's text, after the
+ * reason: `show errors` prints 35 characters of it, and the reason is
+ * what must survive the cut.
+ */
+#define foreach_bng_punt_drop_error(what)                                     \
+  _ (POLICED_CONTINUING, policed_continuing, ERROR,                           \
+     "policed (continuing): " what)                                           \
+  _ (POLICED_NEW, policed_new, ERROR, "policed (new): " what)                 \
+  _ (POLICED_ENDING, policed_ending, ERROR, "policed (ending): " what)        \
+  _ (RING_FULL, ring_full, ERROR, "punt ring full: " what)                    \
+  _ (NOT_READY, not_ready, ERROR, "punt region not ready: " what)
+
+/* Add a frame's worth of results to a node's drop counters. first is
+ * the node's POLICED_CONTINUING error and n is indexed by result. */
+static_always_inline void
+bng_punt_count_drops (vlib_main_t *vm, u32 node_index, u32 first, const u32 *n)
+{
+  for (u32 r = BNG_PUNT_POLICED_CONTINUING; r < BNG_PUNT_N_RESULT; r++)
+    if (PREDICT_FALSE (n[r] != 0))
+      vlib_node_increment_counter (vm, node_index,
+				   first + r - BNG_PUNT_POLICED_CONTINUING,
+				   n[r]);
+}
+
+/*
+ * Token bucket for one protocol on this thread, one bucket for the
+ * three classes (osvbng ADR 0099 point 3). A packet is admitted while
+ * the bucket holds what its class needs, so when the bucket runs low
+ * the new packets stop first, the continuing ones next and the ending
+ * ones last, and the protocol never punts more than its rate. Single
+ * writer by construction, so no atomics and no locks; a rate of 0
+ * means unlimited. `now` is passed in because the caller already read
+ * the clock for the descriptor timestamp.
  */
 static_always_inline int
 bng_punt_policer_allow (bng_punt_per_thread_t *pt, f64 now,
-			bng_punt_protocol_t protocol)
+			bng_punt_protocol_t protocol, bng_punt_class_t class)
 {
   f64 elapsed;
 
@@ -251,13 +305,13 @@ bng_punt_policer_allow (bng_punt_per_thread_t *pt, f64 now,
   if (pt->tokens[protocol] > pt->burst[protocol])
     pt->tokens[protocol] = pt->burst[protocol];
 
-  if (PREDICT_TRUE (pt->tokens[protocol] >= 1.0))
+  if (PREDICT_TRUE (pt->tokens[protocol] >= pt->need[protocol][class]))
     {
       pt->tokens[protocol] -= 1.0;
       return 1;
     }
 
-  pt->policed[protocol]++;
+  pt->policed[protocol][class]++;
   return 0;
 }
 
@@ -293,15 +347,17 @@ bng_punt_rewind_to_l2 (vlib_buffer_t *b)
  * packet (see up/vpp/plugins/CLAUDE.md, punt dispatch buffer
  * positions). kind and handle name what an arrival inside a tunnel
  * belongs to (bng_punt_shared.h); an arrival on an interface passes
- * BNG_PUNT_KIND_INTERFACE and 0.
+ * BNG_PUNT_KIND_INTERFACE and 0. class is what the message is to its
+ * exchange, read by the caller from the message type.
  *
- * Returns 0 on success. A full ring, a policed packet or an
+ * Returns BNG_PUNT_OK on success. A full ring, a policed packet or an
  * uninitialised region all drop, and never block: the punt leg sheds
  * rather than pushing back into the dataplane (ADR 0010).
  */
-static_always_inline int
+static_always_inline bng_punt_result_t
 bng_punt_entity_to_shm (vlib_main_t *vm, vlib_buffer_t *b, u32 sw_if_index,
-			bng_punt_protocol_t protocol, u8 kind, u32 handle)
+			bng_punt_protocol_t protocol, u8 kind, u32 handle,
+			bng_punt_class_t class)
 {
   bng_punt_main_t *pm = &bng_punt_main;
   bng_punt_per_thread_t *pt;
@@ -312,13 +368,13 @@ bng_punt_entity_to_shm (vlib_main_t *vm, vlib_buffer_t *b, u32 sw_if_index,
   f64 now;
 
   if (PREDICT_FALSE (!pm->shm_initialized))
-    return -1;
+    return BNG_PUNT_NOT_READY;
 
   pt = bng_punt_get_per_thread (vm);
   now = vlib_time_now (vm);
 
-  if (PREDICT_FALSE (!bng_punt_policer_allow (pt, now, protocol)))
-    return -1;
+  if (PREDICT_FALSE (!bng_punt_policer_allow (pt, now, protocol, class)))
+    return BNG_PUNT_POLICED_CONTINUING + class;
 
   mask = BNG_PUNT_RING_MASK (pm->punt_ring_size);
   head = atomic_load_explicit (&pt->ring->head, memory_order_relaxed);
@@ -328,7 +384,7 @@ bng_punt_entity_to_shm (vlib_main_t *vm, vlib_buffer_t *b, u32 sw_if_index,
     {
       pt->ring_full++;
       pt->dropped[protocol]++;
-      return -1;
+      return BNG_PUNT_RING_FULL;
     }
 
   slot = head & mask;
@@ -351,6 +407,8 @@ bng_punt_entity_to_shm (vlib_main_t *vm, vlib_buffer_t *b, u32 sw_if_index,
   desc->kind = kind;
   desc->handle = handle;
   desc->timestamp = (u64) (now * 1e9);
+  desc->punt_class = (u8) class;
+  clib_memset_u8 (desc->reserved, 0, sizeof (desc->reserved));
 
   /* Release: the descriptor and its frame must be visible before head. */
   atomic_store_explicit (&pt->ring->head, head + 1, memory_order_release);
@@ -364,16 +422,123 @@ bng_punt_entity_to_shm (vlib_main_t *vm, vlib_buffer_t *b, u32 sw_if_index,
     }
 
   pt->punted[protocol]++;
-  return 0;
+  return BNG_PUNT_OK;
 }
 
 /* An arrival on an interface: the frame from its Ethernet header. */
-static_always_inline int
+static_always_inline bng_punt_result_t
 bng_punt_to_shm (vlib_main_t *vm, vlib_buffer_t *b, u32 sw_if_index,
-		 bng_punt_protocol_t protocol)
+		 bng_punt_protocol_t protocol, bng_punt_class_t class)
 {
   return bng_punt_entity_to_shm (vm, b, sw_if_index, protocol,
-				 BNG_PUNT_KIND_INTERFACE, 0);
+				 BNG_PUNT_KIND_INTERFACE, 0, class);
+}
+
+/*
+ * The class of a DHCPv4 message from its message type, option 53
+ * (rfc2132 9.6). p is the BOOTP message, the UDP payload, and len what
+ * the buffer holds of it. The options start after the fixed 236 octets
+ * and the magic cookie; the walk is bounded by len and stops at the
+ * first 53. A message with no readable type is continuing.
+ */
+static_always_inline bng_punt_class_t
+bng_punt_dhcp4_class (const u8 *p, u32 len)
+{
+  u32 i = 240;
+
+  while (i + 2 < len)
+    {
+      u8 code = p[i];
+
+      if (code == 0) /* pad */
+	{
+	  i++;
+	  continue;
+	}
+      if (code == 255) /* end */
+	break;
+      if (code == 53)
+	{
+	  switch (p[i + 2])
+	    {
+	    case 1: /* DHCPDISCOVER */
+	      return BNG_PUNT_CLASS_NEW;
+	    case 4: /* DHCPDECLINE */
+	    case 7: /* DHCPRELEASE */
+	      return BNG_PUNT_CLASS_ENDING;
+	    default:
+	      return BNG_PUNT_CLASS_CONTINUING;
+	    }
+	}
+      i += 2 + p[i + 1];
+    }
+  return BNG_PUNT_CLASS_CONTINUING;
+}
+
+static_always_inline bng_punt_class_t
+bng_punt_dhcp6_type_class (u8 type)
+{
+  switch (type)
+    {
+    case 1: /* SOLICIT */
+      return BNG_PUNT_CLASS_NEW;
+    case 8: /* RELEASE */
+    case 9: /* DECLINE */
+      return BNG_PUNT_CLASS_ENDING;
+    default:
+      return BNG_PUNT_CLASS_CONTINUING;
+    }
+}
+
+/*
+ * The class of a DHCPv6 message from its msg-type, the first octet
+ * (rfc8415 8). A Relay-forward (rfc8415 9: msg-type, hop-count, two
+ * addresses, then options) is what an access node's relay agent wraps
+ * the client's message in, so its class is the class of the message
+ * in its Relay Message option (9), one level deep; a relay inside a
+ * relay is continuing.
+ */
+static_always_inline bng_punt_class_t
+bng_punt_dhcp6_class (const u8 *p, u32 len)
+{
+  u32 i = 34;
+
+  if (len < 1)
+    return BNG_PUNT_CLASS_CONTINUING;
+  if (p[0] != 12) /* RELAY-FORW */
+    return bng_punt_dhcp6_type_class (p[0]);
+
+  while (i + 4 < len)
+    {
+      u32 code = (p[i] << 8) | p[i + 1];
+      u32 olen = (p[i + 2] << 8) | p[i + 3];
+
+      if (code == 9) /* OPTION_RELAY_MSG */
+	return p[i + 4] == 12 ? BNG_PUNT_CLASS_CONTINUING :
+				bng_punt_dhcp6_type_class (p[i + 4]);
+      i += 4 + olen;
+    }
+  return BNG_PUNT_CLASS_CONTINUING;
+}
+
+/*
+ * The class of a PPPoE discovery packet from its CODE (rfc2516 4): p
+ * is the PPPoE header, whose second octet it is.
+ */
+static_always_inline bng_punt_class_t
+bng_punt_pppoe_disc_class (const u8 *p, u32 len)
+{
+  if (len < 2)
+    return BNG_PUNT_CLASS_CONTINUING;
+  switch (p[1])
+    {
+    case 0x09: /* PADI */
+      return BNG_PUNT_CLASS_NEW;
+    case 0xa7: /* PADT */
+      return BNG_PUNT_CLASS_ENDING;
+    default:
+      return BNG_PUNT_CLASS_CONTINUING;
+    }
 }
 
 static_always_inline int

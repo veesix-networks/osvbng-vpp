@@ -940,8 +940,16 @@ show_bng_ipoe_sessions_fn (vlib_main_t *vm, unformat_input_t *input,
 {
   bng_ipoe_main_t *pm = &bng_ipoe_main;
   bng_ipoe_session_t *sess;
+  int summary = unformat (input, "summary");
 
   vlib_cli_output (vm, "%u session(s)", pool_elts (pm->sessions));
+  /* A CLI command runs with the workers stopped, and printing 50,000
+   * sessions held them long enough for the access port to drop what
+   * arrived, DHCPRELEASEs among it (osvbng
+   * research/control-overload.md, M7). summary is the count alone,
+   * for anything that polls. */
+  if (summary)
+    return 0;
   pool_foreach (sess, pm->sessions)
     vlib_cli_output (vm, "%U", format_bng_ipoe_session, sess - pm->sessions);
   return 0;
@@ -949,7 +957,7 @@ show_bng_ipoe_sessions_fn (vlib_main_t *vm, unformat_input_t *input,
 
 VLIB_CLI_COMMAND (show_bng_ipoe_sessions_command, static) = {
   .path = "show bng_ipoe sessions",
-  .short_help = "show bng_ipoe sessions",
+  .short_help = "show bng_ipoe sessions [summary]",
   .function = show_bng_ipoe_sessions_fn,
 };
 

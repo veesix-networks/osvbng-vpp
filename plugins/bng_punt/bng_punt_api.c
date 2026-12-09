@@ -92,7 +92,8 @@ vl_api_bng_punt_stats_dump_t_handler (vl_api_bng_punt_stats_dump_t *mp)
 	{
 	  punted += pt->punted[i];
 	  dropped += pt->dropped[i];
-	  policed += pt->policed[i];
+	  for (int c = 0; c < BNG_PUNT_N_CLASS; c++)
+	    policed += pt->policed[i][c];
 	}
 
       rmp = vl_msg_api_alloc (sizeof (*rmp));

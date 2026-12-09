@@ -1048,12 +1048,17 @@ show_bng_pppoe_sessions_fn (vlib_main_t *vm, unformat_input_t *input,
 {
   bng_pppoe_main_t *pm = &bng_pppoe_main;
   bng_pppoe_session_t *sess;
+  int summary = unformat (input, "summary");
 
   vlib_cli_output (vm,
 		   "%u session(s), %lu keepalive events sent, %lu with no "
 		   "listener, %lu activation echoes sent",
 		   pool_elts (pm->sessions), pm->events_sent,
 		   pm->events_unconsumed, pm->activation_echoes);
+  /* The totals alone, for anything that polls: the walk below runs
+   * with the workers stopped (bng_ipoe's show has the measurement). */
+  if (summary)
+    return 0;
   pool_foreach (sess, pm->sessions)
     vlib_cli_output (vm, "%U", format_bng_pppoe_session, sess - pm->sessions);
   return 0;
@@ -1061,7 +1066,7 @@ show_bng_pppoe_sessions_fn (vlib_main_t *vm, unformat_input_t *input,
 
 VLIB_CLI_COMMAND (show_bng_pppoe_sessions_command, static) = {
   .path = "show bng_pppoe sessions",
-  .short_help = "show bng_pppoe sessions",
+  .short_help = "show bng_pppoe sessions [summary]",
   .function = show_bng_pppoe_sessions_fn,
 };
 

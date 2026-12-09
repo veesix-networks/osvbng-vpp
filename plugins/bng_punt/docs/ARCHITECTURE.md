@@ -129,10 +129,29 @@ of the all-ones broadcast route the DHCPv4 punt installs.
 
 Punt policers size the management link, not the subscriber load: a
 storm that outruns the CP is exactly what they exist to stop. Configured
-rates are aggregate; the plugin divides them into equal per-thread
-buckets. Traffic spread across workers sees the aggregate rate, and a
-storm landing on one worker is limited to that worker's share, which
-errs towards protecting the link.
+rates are aggregate; the plugin divides them into equal buckets, one
+for each thread that receives packets: the workers when there are
+workers, the main thread when there are none. Traffic spread across
+workers sees the aggregate rate, and a storm landing on one worker is
+limited to that worker's share, which errs towards protecting the
+link. Until shared memory version 5 the main thread was counted in the
+division on a box with workers, so two workers policed a rate of 5000
+at 3333.
+
+A protocol has one bucket for its three classes (API.md, the
+descriptor's class) and a packet is admitted while the bucket holds
+what its class needs: one token for an ending packet, a quarter of the
+burst and one for a continuing packet, half the burst and one for a new
+packet. When more arrives than the rate, the bucket settles at the new
+packets' floor: they take what the rate has left, and every continuing
+and ending packet passes. So a DHCPREQUEST for an offer already made is
+not policed to make room for another DHCPDISCOVER, and a DHCPRELEASE or
+a PADT, which its sender does not send twice (rfc2131 4.4.6, rfc2516
+5.5), is the last thing a storm displaces. Measured before this, one
+bucket without classes held a control plane that sets up 2267
+subscribers a second to 589 and policed 14,381 of 50,000 releases
+(osvbng ADR 0099). The cost is that a flood of one class starves the
+classes below it.
 
 The burst is not divided: every thread's bucket holds the configured
 burst. A subscriber's flow hashes whole onto one worker, so a handful
@@ -152,9 +171,12 @@ their defaults.
 
 Per-protocol totals (`show bng_punt stats`, `bng_punt_stats_dump`) come
 from summing the per-thread counters. Per-node error counters carry the
-reason a frame did not punt: not enabled on the interface, ring full or
-policed, sibling plugin absent, or a caller-supplied protocol that does
-not exist.
+reason a frame did not punt: not enabled on the interface, policed (one
+counter per class), ring full, the region not ready, sibling plugin
+absent, or a caller-supplied protocol that does not exist. Policed and
+ring full are apart because they are different faults: the first is a
+rate to raise or a storm to find, the second a driver that is not
+draining. `show bng_punt stats` has the policed count by class too.
 
 ## Shared memory region
 

@@ -53,7 +53,7 @@ There is no ARP and no IPv6 ND, in either enum, on purpose.
 
 ## Shared memory protocol
 
-Defined by `bng_punt_shared.h`, version 4. The region starts with a
+Defined by `bng_punt_shared.h`, version 5. The region starts with a
 header giving every other offset, so the driver derives geometry rather
 than hardcoding it:
 
@@ -107,6 +107,21 @@ Punt descriptors carry `sw_if_index`, length, protocol and a timestamp.
 They deliberately carry no VLAN fields: the frame starts at its
 Ethernet header with its tags intact, so the driver reads the tags from
 the frame and cannot disagree with it.
+
+From version 5 a descriptor is 32 octets and carries a class, what the
+message is to the exchange it belongs to, read from its message type by
+the node that punts it:
+
+| Class | Messages |
+| --- | --- |
+| 0 continuing | DHCPREQUEST and every DHCPv4 type not below, DHCPv6 Request, Renew, Rebind and every type not below, PADR, a PPPoE session's PPP, PPP inside an L2TP session, the control of a held tunnel, anything unreadable |
+| 1 new | DHCPDISCOVER, DHCPv6 Solicit, PADI, an L2TP message that matched a circuit and no tunnel, a data trigger |
+| 2 ending | DHCPRELEASE, DHCPDECLINE, DHCPv6 Release and Decline, PADT |
+
+A DHCPv6 Relay-forward has the class of the message it relays, one
+level deep. The policer uses the class (ARCHITECTURE.md, Policing), and
+a consumer that drops under pressure should drop in the same order: new
+first, ending last.
 
 From version 3 a descriptor also carries a kind and a handle, in the
 two fields version 2 reserved as zero. Kind 0 is the arrival on an
