@@ -103,6 +103,12 @@ static u32 bng_punt_default_burst[BNG_PUNT_N_PROTO] = {
  * token, to admit a packet of each class (osvbng ADR 0099 point 3). An
  * ending packet needs none, so it is the last a draining bucket turns
  * away; a new packet needs half, so it is the first.
+ *
+ * The share is counted in whole packets, rounded down: a share smaller
+ * than a packet holds nothing back. As a fraction, a burst of 2 let a
+ * PADI through at two tokens and policed its PADR at one, because a
+ * continuing packet needed one and a half, so the smallest burst that
+ * admitted one handshake was 4.
  */
 static const f64 bng_punt_class_floor[BNG_PUNT_N_CLASS] = {
   [BNG_PUNT_CLASS_CONTINUING] = 0.25,
@@ -150,7 +156,8 @@ bng_punt_policer_apply (void)
 	  if (pt->burst[i] < 1.0)
 	    pt->burst[i] = 1.0;
 	  for (int c = 0; c < BNG_PUNT_N_CLASS; c++)
-	    pt->need[i][c] = 1.0 + bng_punt_class_floor[c] * pt->burst[i];
+	    pt->need[i][c] =
+	      1.0 + (f64) (u64) (bng_punt_class_floor[c] * pt->burst[i]);
 	  pt->tokens[i] = pt->burst[i];
 	  pt->last_update[i] = vlib_time_now (pm->vlib_main);
 	}

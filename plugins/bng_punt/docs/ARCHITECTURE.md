@@ -142,7 +142,9 @@ A protocol has one bucket for its three classes (API.md, the
 descriptor's class) and a packet is admitted while the bucket holds
 what its class needs: one token for an ending packet, a quarter of the
 burst and one for a continuing packet, half the burst and one for a new
-packet. When more arrives than the rate, the bucket settles at the new
+packet. The share of the burst is counted in whole packets, rounded
+down, so a burst of 2 admits a PADI and the PADR behind it. When more
+arrives than the rate, the bucket settles at the new
 packets' floor: they take what the rate has left, and every continuing
 and ending packet passes. So a DHCPREQUEST for an offer already made is
 not policed to make room for another DHCPDISCOVER, and a DHCPRELEASE or
