@@ -6,12 +6,13 @@
 # VPP version bump (v0 lesson: dependency layers changing under you is
 # how ABI surprises happen).
 #
-# The base is the distro the artifacts install on (the UP image is
-# ubuntu:24.04): debs built against another distro's glibc and library
-# names fail there with unmet dependencies. A change of base is a new
-# image tag and new volumes, never the old ones rebuilt in place.
+# The base is the distro the artifacts install on, Debian 13: the UP
+# image and a host installed from the packages run the same debs. Debs
+# built against another distro's glibc and library names fail there
+# with unmet dependencies. A change of base is a new image tag and new
+# volumes (builder.sh), never the old ones rebuilt in place.
 
-FROM ubuntu:24.04
+FROM debian:13
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git make sudo curl ca-certificates ccache python3 xz-utils \
