@@ -57,7 +57,7 @@
 #include <cgnat/cgnat_table.h>
 
 #define CGNAT_API_MAJOR 1
-#define CGNAT_API_MINOR 3
+#define CGNAT_API_MINOR 4
 
 /* The arrays of cgnat.api. */
 #define CGNAT_MAX_INSIDE_VRFS	   16
