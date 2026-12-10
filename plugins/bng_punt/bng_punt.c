@@ -89,13 +89,23 @@ bng_punt_proto_has_no_interface (bng_punt_protocol_t protocol)
  * them. 40000 measured the same as 20000. The session stage's 40000
  * still does not bind first: its count in a wave at discovery's 20000
  * was 829 frames or none.
+ *
+ * L2TP control is 20000 too (osvbng ADR 0103 point 6). A tunnelled
+ * session is about two control messages from the peer, and a peer
+ * sends them a window at a time. At 500 with a burst of 50 a LAC's
+ * tunnels had ICRPs policed in a ramp offered at 500 sessions a
+ * second; every one cost its tunnel a retransmission interval, a
+ * second, and 10,000 sessions took 230 s, 43 a second. What opens a
+ * tunnel is bounded before it gets here: bng_l2tp refuses an SCCRQ
+ * from a peer no circuit lists and holds the rest to the circuit's
+ * own setup rate.
  */
 static f64 bng_punt_default_rate[BNG_PUNT_N_PROTO] = {
   [BNG_PUNT_PROTO_DHCPV4] = 20000,
   [BNG_PUNT_PROTO_DHCPV6] = 20000,
   [BNG_PUNT_PROTO_PPPOE_DISCOVERY] = 20000,
   [BNG_PUNT_PROTO_PPPOE_SESSION] = 40000,
-  [BNG_PUNT_PROTO_L2TP] = 500,
+  [BNG_PUNT_PROTO_L2TP] = 20000,
   [BNG_PUNT_PROTO_L2GW_TRIGGER] = 500,
   [BNG_PUNT_PROTO_PPP] = 40000,
 };
@@ -105,7 +115,7 @@ static u32 bng_punt_default_burst[BNG_PUNT_N_PROTO] = {
   [BNG_PUNT_PROTO_DHCPV6] = 2000,
   [BNG_PUNT_PROTO_PPPOE_DISCOVERY] = 2000,
   [BNG_PUNT_PROTO_PPPOE_SESSION] = 4000,
-  [BNG_PUNT_PROTO_L2TP] = 50,
+  [BNG_PUNT_PROTO_L2TP] = 2000,
   [BNG_PUNT_PROTO_L2GW_TRIGGER] = 50,
   [BNG_PUNT_PROTO_PPP] = 4000,
 };
