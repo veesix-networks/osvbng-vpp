@@ -180,8 +180,25 @@ typedef enum
   BNG_IPOE_INPUT_N_NEXT,
 } bng_ipoe_input_next_t;
 
+/* The gate every packet of a session passes ahead of the test below:
+ * one compare for a packet that is not UDP, and for UDP behind a
+ * header without options one load of both ports, on the line the
+ * header is on. A header with options is left to the test. The load
+ * may read past a datagram shorter than its headers, into the
+ * buffer's own data, and decides nothing by itself. */
+static_always_inline int
+bng_ipoe_may_be_dhcp4_client (ip4_header_t *ip)
+{
+  if (ip->protocol != IP_PROTOCOL_UDP)
+    return 0;
+  if (PREDICT_FALSE (ip->ip_version_and_header_length != 0x45))
+    return 1;
+  return *(u32 *) (ip + 1) == clib_host_to_net_u32 ((68 << 16) | 67);
+}
+
 /* A DHCPv4 client message: UDP from port 68 to port 67, the whole UDP
- * header in the buffer. Read on the miss path only. */
+ * header in the buffer. Read on the miss path, and on a session's
+ * packet the gate above let through. */
 static_always_inline int
 bng_ipoe_is_dhcp4_client (ip4_header_t *ip, u32 len)
 {
@@ -388,8 +405,8 @@ VLIB_NODE_FN (bng_ipoe_input_node)
 	     * whatever server it names (rfc2131 4.4.5, 4.4.6): not
 	     * forwarded, not metered, not counted as the session's
 	     * traffic. */
-	    if (PREDICT_FALSE (
-		  bng_ipoe_is_dhcp4_client (ip0, b0->current_length)) &&
+	    if (PREDICT_FALSE (bng_ipoe_may_be_dhcp4_client (ip0)) &&
+		bng_ipoe_is_dhcp4_client (ip0, b0->current_length) &&
 		PREDICT_TRUE (punt_dhcp_next != (u32) ~0))
 	      {
 		if (bng_ipoe_dhcp4_to_punt (vm, b0, ip0))
