@@ -32,18 +32,34 @@
  *   circuit's FIB to this plugin's 5.22; osvbng ADR 0038 point 4): the
  *   DPO for a session on this      IPv6 filter's shape, taken only on
  *   circuit with this source MAC   the bihash miss, counted apart
- *   no session, a DHCPv4 client    passed and counted apart: a
- *   message (UDP 68 to 67)         RENEWING or REBINDING DHCPREQUEST
- *                                  and a DHCPRELEASE come from the
- *                                  client's address (rfc2131 4.4.5,
- *                                  4.4.6), and only the control plane
- *                                  can judge them. Its ACK can precede
+ *   a DHCPv4 client message (UDP   handed to bng_punt's DHCPv4 node
+ *   68 to 67) from a session with  whatever its destination, counted
+ *   its MAC, or from an address    apart for each: a RENEWING
+ *   without a session              DHCPREQUEST and a DHCPRELEASE are
+ *                                  unicast from the client's address
+ *                                  to the server that leased it
+ *                                  (rfc2131 4.4.5, 4.4.6), and behind
+ *                                  a relay that server is not this
+ *                                  node: left to the FIB they reached
+ *                                  it past the control plane, which
+ *                                  then cut the subscriber's address
+ *                                  at the first expiry of a lease the
+ *                                  client had renewed and never saw a
+ *                                  release (osvbng tests/55-scale-mlx5,
+ *                                  the relay wave). Only the control
+ *                                  plane can judge them. Without a
+ *                                  session too: its ACK can precede
  *                                  the session's install here, and a
  *                                  client that released in that window
  *                                  was held until its lease ran out
- *                                  (osvbng tests/55-scale-mlx5: 78 of
- *                                  50,000 released in a storm). The
- *                                  punt's DHCPv4 policer bounds them.
+ *                                  (78 of 50,000 released in a storm).
+ *                                  The UDP checksum and length are
+ *                                  checked here as ip4-local checks
+ *                                  them (rfc768), since the packet no
+ *                                  longer passes it. The punt's DHCPv4
+ *                                  policer bounds them. Without
+ *                                  bng_punt they pass to the lookup
+ *                                  as any packet does.
  *   anything else                  dropped and counted: no session for
  *                                  the source, or the session's MAC is
  *                                  another
@@ -70,6 +86,7 @@
 #include <vnet/feature/feature.h>
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/ip/ip4_packet.h>
+#include <vnet/ip/ip4.h>
 #include <vnet/udp/udp_packet.h>
 #include <vnet/fib/ip4_fib.h>
 #include <vnet/dpo/load_balance.h>
@@ -96,16 +113,20 @@ typedef enum
   ACTION_FRAMED,
   ACTION_POLICED,
   ACTION_HANDOFF,
+  ACTION_DHCP_PUNT,
+  ACTION_DHCP_BAD,
 } bng_ipoe_input_action_t;
 
 static const char *action_names[] = { "forwarded", "passed, no source address",
-				      "passed, dhcpv4 without a session",
+				      "to the punt, dhcpv4 without a session",
 				      "passed, pppoe session frame",
 				      "dropped, no session",
 				      "dropped, source MAC is not the session's",
 				      "forwarded, framed route source",
 				      "dropped by the policer",
-				      "handed to the session's owner" };
+				      "handed to the session's owner",
+				      "to the punt, dhcpv4 of a session",
+				      "dropped, dhcpv4 with a wrong UDP checksum or length" };
 
 static u8 *
 format_bng_ipoe_input_trace (u8 *s, va_list *args)
@@ -124,7 +145,10 @@ format_bng_ipoe_input_trace (u8 *s, va_list *args)
   _ (UNADDRESSED, unaddressed, INFO, "IPv4 from 0.0.0.0 passed (DHCP)")       \
   _ (PPPOE, pppoe, INFO, "IPv4 of a PPPoE session frame passed")              \
   _ (DHCP_NO_SESSION, dhcp_no_session, INFO,                                 \
-     "DHCPv4 from an address without a session passed")                       \
+     "DHCPv4 from an address without a session handed to the punt")           \
+  _ (DHCP_PUNT, dhcp_punt, INFO, "DHCPv4 of a session handed to the punt")    \
+  _ (DHCP_BAD, dhcp_bad, ERROR,                                               \
+     "DHCPv4 dropped, wrong UDP checksum or length")                          \
   _ (NO_SESSION, no_session, ERROR, "IPv4 dropped, no session for the source") \
   _ (WRONG_MAC, wrong_mac, ERROR,                                             \
      "IPv4 dropped, source MAC is not the session's")                         \
@@ -172,6 +196,39 @@ bng_ipoe_is_dhcp4_client (ip4_header_t *ip, u32 len)
 	 udp->dst_port == clib_host_to_net_u16 (67);
 }
 
+/* Put a DHCPv4 client message where bng-punt-dhcp expects one, at the
+ * UDP payload as the UDP port demux leaves it (plugins/CLAUDE.md, punt
+ * dispatch buffer positions). What ip4-local checks on the way to that
+ * demux is checked here, the packet not passing it: the UDP checksum
+ * unless it is zero or the driver vouched for it (rfc768), and the UDP
+ * length against the datagram's. Returns 0 for a packet that fails
+ * either, left where it was. */
+static_always_inline int
+bng_ipoe_dhcp4_to_punt (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip)
+{
+  u32 hl = ip4_header_bytes (ip);
+  udp_header_t *udp = (udp_header_t *) ((u8 *) ip + hl);
+  u32 flags = b->flags;
+  int offloaded =
+    (flags & VNET_BUFFER_F_OFFLOAD) &&
+    (vnet_buffer (b)->oflags & VNET_BUFFER_OFFLOAD_F_UDP_CKSUM);
+
+  if (clib_net_to_host_u16 (ip->length) <
+      hl + clib_net_to_host_u16 (udp->length))
+    return 0;
+  if (!offloaded)
+    {
+      if (udp->checksum == 0)
+	flags |= VNET_BUFFER_F_L4_CHECKSUM_CORRECT;
+      else if (!(flags & VNET_BUFFER_F_L4_CHECKSUM_COMPUTED))
+	flags = ip4_tcp_udp_validate_checksum (vm, b);
+      if (!(flags & VNET_BUFFER_F_L4_CHECKSUM_CORRECT))
+	return 0;
+    }
+  vlib_buffer_advance (b, hl + sizeof (udp_header_t));
+  return 1;
+}
+
 /* Warm the bucket of a later packet's key without touching its line. */
 static_always_inline void
 prefetch_session (bng_ipoe_main_t *pm, vlib_buffer_t *b)
@@ -194,6 +251,7 @@ VLIB_NODE_FN (bng_ipoe_input_node)
   u32 counts[BNG_IPOE_INPUT_N_ERROR] = { 0 };
   bng_qos_handoff_t ho = { .n = 0 };
   u64 time0 = bng_qos_time_now ();
+  u32 punt_dhcp_next = pm->punt_dhcp_next;
 
   from = vlib_frame_vector_args (frame);
   n_left_from = frame->n_vectors;
@@ -281,9 +339,17 @@ VLIB_NODE_FN (bng_ipoe_input_node)
 		{
 		  if (bng_ipoe_is_dhcp4_client (ip0, b0->current_length))
 		    {
-		      vnet_feature_next (&next0, b0);
 		      action0 = ACTION_DHCP_NO_SESSION;
 		      error0 = BNG_IPOE_INPUT_ERROR_DHCP_NO_SESSION;
+		      if (PREDICT_FALSE (punt_dhcp_next == (u32) ~0))
+			vnet_feature_next (&next0, b0);
+		      else if (bng_ipoe_dhcp4_to_punt (vm, b0, ip0))
+			next0 = punt_dhcp_next;
+		      else
+			{
+			  action0 = ACTION_DHCP_BAD;
+			  error0 = BNG_IPOE_INPUT_ERROR_DHCP_BAD;
+			}
 		      goto done;
 		    }
 		  action0 = ACTION_NO_SESSION;
@@ -316,6 +382,27 @@ VLIB_NODE_FN (bng_ipoe_input_node)
 	      {
 		action0 = ACTION_WRONG_MAC;
 		error0 = BNG_IPOE_INPUT_ERROR_WRONG_MAC;
+		goto done;
+	      }
+	    /* The session's own DHCPv4 message is the control plane's
+	     * whatever server it names (rfc2131 4.4.5, 4.4.6): not
+	     * forwarded, not metered, not counted as the session's
+	     * traffic. */
+	    if (PREDICT_FALSE (
+		  bng_ipoe_is_dhcp4_client (ip0, b0->current_length)) &&
+		PREDICT_TRUE (punt_dhcp_next != (u32) ~0))
+	      {
+		if (bng_ipoe_dhcp4_to_punt (vm, b0, ip0))
+		  {
+		    next0 = punt_dhcp_next;
+		    action0 = ACTION_DHCP_PUNT;
+		    error0 = BNG_IPOE_INPUT_ERROR_DHCP_PUNT;
+		  }
+		else
+		  {
+		    action0 = ACTION_DHCP_BAD;
+		    error0 = BNG_IPOE_INPUT_ERROR_DHCP_BAD;
+		  }
 		goto done;
 	      }
 	    /* The MSS clamp on the subscriber's SYN (ADR 0043 point 1;

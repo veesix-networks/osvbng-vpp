@@ -1207,6 +1207,7 @@ bng_ipoe_init (vlib_main_t *vm)
    * policer or a scheduler is refused, which the capability reply
    * says. */
   pm->qos = bng_qos_get_main ();
+  pm->punt_dhcp_next = ~0;
   vlib_log_notice (pm->log_class, "ready: up to %u sessions, qos %s",
 		   pm->max_sessions, pm->qos ? "loaded" : "absent");
   return 0;
@@ -1225,6 +1226,17 @@ bng_ipoe_main_loop_enter (vlib_main_t *vm)
   pm->fq_input6 = vlib_frame_queue_main_init (bng_ipoe_input6_node.index, 0);
   pm->fq_encap4 = vlib_frame_queue_main_init (bng_ipoe_encap4_node.index, 0);
   pm->fq_encap6 = vlib_frame_queue_main_init (bng_ipoe_encap6_node.index, 0);
+  /* bng_punt has registered its nodes by now, if it is loaded: the
+   * arc a subscriber's DHCPv4 message takes to the control plane
+   * whatever its destination (bng_ipoe_input.c). */
+  vlib_node_t *n = vlib_get_node_by_name (vm, (u8 *) "bng-punt-dhcp");
+  if (n)
+    pm->punt_dhcp_next =
+      vlib_node_add_next (vm, bng_ipoe_input_node.index, n->index);
+  else
+    vlib_log_warn (pm->log_class,
+		   "bng_punt is not loaded: a DHCPv4 message to a server "
+		   "that is not this node is forwarded to it");
   return 0;
 }
 
