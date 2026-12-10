@@ -485,6 +485,28 @@ typedef struct
   cgnat_destination_t *destinations;
 } cgnat_pool_t;
 
+/* The interface addresses of one table, for the question in2out asks
+ * of every packet it would hand to another worker: could this node be
+ * its destination. A packet to this node is passed where it arrived,
+ * because a frame queue that is full drops and a DHCPRELEASE is sent
+ * once. The answer for a transit packet is one word: a bit of `filter`
+ * chosen by the destination. A set bit is checked against `addrs`, and
+ * a match is confirmed by the FIB (cgnat_dst_is_local), so the set can
+ * only save a lookup, never pass what the FIB would forward. A receive
+ * route that is not an interface address is not in the set and reaches
+ * the owner as before. */
+typedef struct
+{
+  u64 filter;
+  u32 *addrs;
+} cgnat_local_t;
+
+static_always_inline u64
+cgnat_local_bit (u32 addr)
+{
+  return 1ULL << ((addr * 0x9e3779b1u) >> 26);
+}
+
 typedef struct
 {
   /* The pools, main thread under the barrier; a pool index names one
@@ -505,6 +527,10 @@ typedef struct
    * passed (cgnat_interface_enable_disable drop_unmapped, 1.3): read on
    * the owner table's miss, never on the hit path. */
   clib_bitmap_t *drop_unmapped_by_sw_if_index;
+  /* This node's own interface addresses by fib index, kept from ip4's
+   * address callbacks under the barrier: what in2out asks before a
+   * handoff (cgnat_local_t). */
+  cgnat_local_t *local_by_fib;
 
   dpo_type_t dpo_type;
   fib_source_t fib_src;

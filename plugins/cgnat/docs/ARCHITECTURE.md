@@ -218,8 +218,17 @@ in a translated table); a TTL of 1 or less passes untranslated and
 counted (rfc5508 7.2: the next hop's rewrite discards it with a Time
 Exceeded that quotes the packet as the subscriber sent it, and a
 traceroute probe makes no session); a hit off this thread is collected
-for the handoff; a hit here is classified (a flow, an ICMP error, an
-ICMP type neither query nor error, a protocol without ports) and a
+for the handoff, unless this node delivers the packet to itself, which
+passes on the thread it arrived on (nothing of it is translated, and a
+frame queue that is full drops: a stop of 50,000 subscribers lost DHCP
+RELEASEs there, each a session left to its lease). That question is
+asked of every packet that would be handed off, so it is answered
+from the table's own interface addresses, kept from ip4's address
+callbacks: one word for a transit packet, and the FIB only to confirm
+a match. A hit here is
+classified (a flow, an ICMP error, an ICMP type neither query nor
+error, a protocol without ports), anything but a flow passes when it
+is to this node itself, and a
 flow is the session table lookup by the 6-tuple, the rewrite of source
 address and port with rfc1624's incremental checksum update of the IP
 and transport headers (a UDP checksum of zero stays zero), the IPv4 ID
