@@ -171,8 +171,16 @@ two DHCPDISCOVERs in three policed, behind a control plane that sets
 up 2500, and a stop of 50,000 PPPoE subscribers in one burst had about
 half its PADTs policed. At 20000 the wave runs at the control plane's
 rate and no PADT is policed; 40000 measured the same. PPPoE session and
-PPP stay at 40000 with a burst of 4000, L2TP and the packet triggers
-at 500 with a burst of 50.
+PPP stay at 40000 with a burst of 4000, the packet triggers at 500
+with a burst of 50.
+
+L2TP control is 20000 with a burst of 2000. A tunnelled session is
+about two control messages from the peer, sent a window at a time. At
+500 with a burst of 50 a LAC had ICRPs policed in a ramp of 500
+sessions a second, each costing its tunnel a retransmission interval,
+and 10,000 sessions took 230 s. An SCCRQ is bounded earlier, by
+bng_l2tp: a peer no circuit lists is refused and the rest are held to
+the circuit's setup rate.
 
 ## Counters
 
