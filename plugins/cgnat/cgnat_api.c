@@ -330,8 +330,9 @@ vl_api_cgnat_mapping_counters_t_handler (vl_api_cgnat_mapping_counters_t *mp)
 
 /* The counters of the mappings named, in one handler: a control plane
  * reads its subscribers' counters every statistics interval, and a
- * call a mapping was a round trip and a barrier a subscriber (50,000
- * took 35 s of a 60 s interval on osvbng's lab box). Under the barrier
+ * call a mapping was a round trip and a barrier a subscriber (350,917
+ * calls for 50,000 held 200 s on osvbng's lab box, a tenth with this).
+ * Under the barrier
  * as the single read is, since a worker grows its own mapping pool;
  * the caller bounds the list, and so the time the workers stand. */
 static void
