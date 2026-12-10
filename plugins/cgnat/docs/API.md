@@ -5,7 +5,7 @@ Every add is an upsert and every delete of what is absent succeeds
 interface indices are this node's own, resolved by the control plane's
 driver at its edge (osvbng rule 5).
 
-## Binapi (`cgnat.api`, 1.3)
+## Binapi (`cgnat.api`, 1.4)
 
 | Message | Purpose |
 | --- | --- |
@@ -17,6 +17,7 @@ driver at its edge (osvbng rule 5).
 | `cgnat_mapping_del` | the mapping and its sessions, on the owner |
 | `cgnat_mapping_dump`, `cgnat_mapping_details` | every mapping or the one named, with its owner thread (display only), `installed`, blocks and counters (1.1: `portless_drops` among them) |
 | `cgnat_mapping_counters` | one mapping's counters, for the statistics reports (1.1: `portless_drops`) |
+| `cgnat_mapping_counters_dump`, `cgnat_mapping_counters_details` | (1.4) the counters of the mappings named by key, one call for all of them; each details carries the mapping's position in the request, and a key that names no mapping is answered with none. The handler runs under the barrier, so the caller bounds the list |
 | `cgnat_interface_enable_disable` | run `cgnat-in2out` on an interface, or stop; idempotent. The control plane enables the circuits that carry a mapping, so a subscriber in no pool never enters the node (the NAT-less row of PERF.md). (1.3) `drop_unmapped`: a source with no mapping is dropped and counted rather than passed, the routed inside interface of a translator without session plugins; a repeated enable with the other value is the interface's new rule |
 | `cgnat_interface_dump`, `cgnat_interface_details` | the interfaces the feature runs on |
 | `want_cgnat_events`, `cgnat_ports_exhausted_event` | a mapping that refused a new session, at most once per second per mapping while a condition holds (rfc6888 REQ-11; TR-459.2 5.3.3); (1.3) `reason` (PORTS_EXHAUSTED: no free port in its blocks; SESSION_LIMIT: `max_sessions_per_subscriber` held, rfc6888 REQ-4 a) and `protocol`, the refused flow's IP protocol, so a control plane's rfc8158 Ports Exhausted and per-user quota records have their source |
