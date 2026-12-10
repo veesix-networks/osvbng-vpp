@@ -174,6 +174,10 @@ typedef struct
   u32 fq_encap4;
   u32 fq_encap6;
 
+  /* bng-ipoe-input's arc to bng_punt's DHCPv4 node, set at main loop
+   * entry; ~0 when bng_punt is not loaded. */
+  u32 punt_dhcp_next;
+
   u32 max_sessions;
   u16 msg_id_base;
   vlib_log_class_t log_class;

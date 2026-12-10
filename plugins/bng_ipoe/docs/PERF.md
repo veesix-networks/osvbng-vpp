@@ -219,3 +219,28 @@ Reading it:
   its control law widens no further than the limit lets the sojourn
   fall, which is the AQM's shape, not a defect. The lab's shaped
   profiles hold 64 KB per class.
+
+## The DHCPv4 gate on a session's packet (2026-12-10)
+
+bng-ipoe-input hands a session's own DHCPv4 client message (UDP 68 to
+67) to the punt whatever its destination, so every packet of a session
+passes a gate ahead of the forward: one compare for a packet that is
+not UDP, and for UDP behind a header without options one load of both
+ports. Measured with `PERF_SCENARIO=ipoe-baseline.sh make vpp-perf` on
+the mlx5 lab host, the same box before and after, two runs each; the
+rig's stream is UDP, the gate's dearer side. The absolute numbers are
+that host's and not the table's above.
+
+| scenario, saturated (clk/pkt, vec 256) | before | after |
+| - | - | - |
+| forward: IPv4 of a session with its MAC | 34.9, 34.9 | 36.4, 35.9 |
+| spoofed: no session for the source, dropped | 34.7, 34.4 | 37.1, 37.0 |
+| wrong-mac: the session's source from another MAC, dropped | 30.1, 30.4 | 28.8, 28.7 |
+
+The two drop paths run no new code (the miss path's test is the one it
+had; the wrong MAC is refused ahead of the gate) and moved 2 clocks
+each way between builds, which is what a rebuild's layout does on this
+rig. The forward path's 1.3 is inside that and in the direction the
+gate predicts. A first version that ran the whole test on every UDP
+packet (protocol, length, fragment, two port compares) measured 38.2
+and 38.4 and was not kept.

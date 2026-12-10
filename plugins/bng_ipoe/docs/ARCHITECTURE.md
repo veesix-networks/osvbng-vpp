@@ -171,13 +171,22 @@ after checking the source against its own session and counts it there
 subscriber's upstream). A source that names a session on this interface
 with this source MAC is counted and passed on with the session's FIB
 as its lookup table (the session's, not the circuit's). A DHCPv4 client
-message (UDP 68 to 67) from an address with no session is passed and
-counted apart: a RENEWING or REBINDING DHCPREQUEST and a DHCPRELEASE
-come from the client's address (rfc2131 4.4.5, 4.4.6) and only the
-control plane can judge them. The control plane's ACK can precede the
-session's install here, and a client that released in that window was
-held until its lease ran out (the osvbng lab, tests/55-scale-mlx5: 78
-of 50,000 in a release storm); the punt's DHCPv4 policer bounds them.
+message (UDP 68 to 67) is not forwarded: from a session with its MAC,
+or from an address with no session, it is handed to bng_punt's DHCPv4
+node whatever its destination, and counted apart for each. A RENEWING
+DHCPREQUEST and a DHCPRELEASE are unicast from the client's address to
+the server that leased it (rfc2131 4.4.5, 4.4.6), and behind a relay
+that server is not this node: left to the FIB they reached it past the
+control plane, which then cut the subscriber's address at the first
+expiry of a lease the client had renewed and never saw a release (the
+osvbng lab, tests/55-scale-mlx5's relay wave). Only the control plane
+can judge them. Without a session too: the control plane's ACK can
+precede the session's install here, and a client that released in that
+window was held until its lease ran out (78 of 50,000 in a release
+storm). The packet no longer passes ip4-local, so its UDP checksum and
+length are checked here as ip4-local checks them (rfc768), and one that
+fails is dropped and counted; the punt's DHCPv4 policer bounds the
+rest. With bng_punt not loaded they pass to the lookup as any packet.
 Anything else is dropped and counted: no session for the source, or the session's
 MAC is another (TR-459 6.8.1.5: the source MAC is the subscriber's
 identity and the broadband anti-spoof filter).
