@@ -728,10 +728,50 @@ cgnat_config (vlib_main_t *vm, unformat_input_t *input)
 
 VLIB_CONFIG_FUNCTION (cgnat_config, "cgnat");
 
+/* Context A: an interface address comes or goes. The workers read
+ * local_by_fib with no lock, so the change is made with them stopped;
+ * the barrier nests when the caller already holds it. An interface
+ * changes table only with no address on it (VPP refuses the bind
+ * otherwise), so the table read here is the one the address was added
+ * under. */
+static void
+cgnat_ip4_add_del_interface_address (ip4_main_t *im, uword opaque,
+				     u32 sw_if_index, ip4_address_t *address,
+				     u32 address_length, u32 if_address_index,
+				     u32 is_del)
+{
+  cgnat_main_t *cm = &cgnat_main;
+  vlib_main_t *vm = vlib_get_main ();
+  u32 fib_index = ip4_fib_table_get_index_for_sw_if_index (sw_if_index);
+  cgnat_local_t *l;
+
+  vlib_worker_thread_barrier_sync (vm);
+  vec_validate (cm->local_by_fib, fib_index);
+  l = &cm->local_by_fib[fib_index];
+  if (!is_del)
+    vec_add1 (l->addrs, address->as_u32);
+  else
+    for (u32 i = 0; i < vec_len (l->addrs); i++)
+      if (l->addrs[i] == address->as_u32)
+	{
+	  vec_del1 (l->addrs, i);
+	  break;
+	}
+  l->filter = 0;
+  for (u32 i = 0; i < vec_len (l->addrs); i++)
+    l->filter |= cgnat_local_bit (l->addrs[i]);
+  vlib_worker_thread_barrier_release (vm);
+}
+
 static clib_error_t *
 cgnat_init (vlib_main_t *vm)
 {
   cgnat_main_t *cm = &cgnat_main;
+  ip4_add_del_interface_address_callback_t cb = {
+    .function = cgnat_ip4_add_del_interface_address,
+  };
+
+  vec_add1 (ip4_main.add_del_interface_address_callbacks, cb);
 
   cm->vlib_main = vm;
   cm->vnet_main = vnet_get_main ();

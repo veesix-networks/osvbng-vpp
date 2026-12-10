@@ -29,6 +29,12 @@
  *                                  packet as the subscriber sent it
  *                                  (rfc5508 7.2; design/cgnat.md
  *                                  reading 3); no session for a probe
+ *   mapping on another worker,     passed and counted on the worker it
+ *   destination this node's        arrived on: nothing of it is
+ *                                  translated, so it needs no owner
+ *                                  and must not wait on, or be
+ *                                  dropped at, the owner's frame queue
+ *                                  (a DHCP RELEASE is sent once)
  *   mapping on another worker      handed to this same node on the
  *                                  owner through the frame queue, the
  *                                  mapping index in the buffer opaque
@@ -58,6 +64,10 @@
  *                                  (REQ-3, REQ-5)
  *   session hit                    source rewritten to the outside
  *                                  address and port, refreshed, counted
+ *   none of a flow's kinds (a      passed and counted, before the three
+ *   protocol without ports, an     rows above act on it: this node
+ *   ICMP type or error),           answers for its own address
+ *   destination this node's
  *   session miss, destination this node's (a receive route in the
  *                                  inside table: the gateway, the DHCP
  *                                  server address), the all-ones
@@ -179,6 +189,28 @@ cgnat_dst_is_local (u32 fib_index, const ip4_address_t *dst)
   lb = load_balance_get (ip4_fib_forwarding_lookup (fib_index, dst));
   dpo = load_balance_get_bucket_i (lb, 0);
   return lb->lb_n_buckets == 1 && dpo->dpoi_type == DPO_RECEIVE;
+}
+
+/* Whether cgnat_dst_is_local is worth asking before a handoff: the
+ * broadcast, multicast, or one of the table's interface addresses
+ * (cgnat.h cgnat_local_t). A transit packet answers no from one word. */
+static_always_inline int
+cgnat_dst_may_be_local (cgnat_main_t *cm, u32 fib_index,
+			const ip4_address_t *dst)
+{
+  const cgnat_local_t *l;
+  if (PREDICT_FALSE (dst->as_u32 == 0xffffffff ||
+		     ip4_address_is_multicast (dst)))
+    return 1;
+  if (PREDICT_FALSE (fib_index >= vec_len (cm->local_by_fib)))
+    return 0;
+  l = &cm->local_by_fib[fib_index];
+  if (PREDICT_TRUE (!(l->filter & cgnat_local_bit (dst->as_u32))))
+    return 0;
+  for (u32 i = 0; i < vec_len (l->addrs); i++)
+    if (l->addrs[i] == dst->as_u32)
+      return 1;
+  return 0;
 }
 
 static u8 *
@@ -601,6 +633,23 @@ VLIB_NODE_FN (cgnat_in2out_node)
 	      mapping_index0 = (u32) okv0.value;
 	      if (PREDICT_FALSE ((okv0.value >> 32) != thread_index))
 		{
+		  /* What this node delivers to itself needs nothing of
+		   * the owner, so it does not cross to it: a frame queue
+		   * drops when it is full, and a stop of 50,000
+		   * subscribers put half their DHCPRELEASEs through one,
+		   * which left the sessions of the 31 to 48 it dropped
+		   * to their leases (osvbng tests/55-scale-mlx5). The
+		   * FIB is asked only for an address that is one of the
+		   * table's own (cgnat.h cgnat_local_t). */
+		  if (PREDICT_FALSE (
+			cgnat_dst_may_be_local (cm, fib0, &ip0->dst_address) &&
+			cgnat_dst_is_local (fib0, &ip0->dst_address)))
+		    {
+		      vnet_feature_next (&next0, b0);
+		      action0 = ACTION_LOCAL;
+		      error0 = CGNAT_IN2OUT_ERROR_LOCAL;
+		      goto done;
+		    }
 		  owner0 = okv0.value >> 32;
 		  cgnat_buffer (b0)->index = mapping_index0;
 		  b0->flags |= CGNAT_BUFFER_F_HANDED_OFF;
@@ -621,6 +670,20 @@ VLIB_NODE_FN (cgnat_in2out_node)
 	  kind0 = cgnat_classify (b0, ip0, l40, &src_port0, &dst_port0);
 	  if (PREDICT_FALSE (kind0 != CGNAT_KIND_FLOW))
 	    {
+	      /* To this node itself: passed, as it is on a worker that
+	       * is not the owner (above), so what happens to a packet
+	       * does not depend on the worker it arrived on. The node
+	       * answers for its own address: a port unreachable a
+	       * subscriber returns to this node's traceroute was
+	       * dropped here for want of a mapping of the inner
+	       * packet, which is this node's own. */
+	      if (PREDICT_FALSE (cgnat_dst_is_local (fib0, &ip0->dst_address)))
+		{
+		  vnet_feature_next (&next0, b0);
+		  action0 = ACTION_LOCAL;
+		  error0 = CGNAT_IN2OUT_ERROR_LOCAL;
+		  goto done;
+		}
 	      /* The no-translate set first (rfc6888 REQ-6): a traceroute
 	       * probe's error, a GRE tunnel or an ICMP type this node
 	       * does not translate, to the ISP's own server, is passed as
