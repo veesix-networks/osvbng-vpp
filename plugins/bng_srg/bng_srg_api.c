@@ -40,6 +40,7 @@ vl_api_bng_srg_capabilities_get_t_handler (
 		  rmp->local_address = true;
 		  rmp->ra_l2tp_link = sm->l2tp_cp_encap_node_idx != ~0;
 		  rmp->rs_l2tp_link = sm->l2tp_cp_encap_node_idx != ~0;
+		  rmp->ra_ether_link = true;
 		}));
 }
 
@@ -176,6 +177,7 @@ vl_api_bng_srg_ra_config_t_handler (vl_api_bng_srg_ra_config_t *mp)
   bng_srg_name_terminate (c.srg_name, mp->srg_name, sizeof (c.srg_name));
   c.is_l2tp = mp->l2tp_link;
   c.l2tp_session_index = ntohl (mp->l2tp_session_index);
+  c.is_ether = mp->ether_link;
   rv = bng_srg_ra_config (&c, mp->is_add);
   REPLY_MACRO (VL_API_BNG_SRG_RA_CONFIG_REPLY);
 }

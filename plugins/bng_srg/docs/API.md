@@ -5,11 +5,11 @@ humans and the perf rig. Nothing in either names a subscriber or a
 group by anything but the control plane's own name; interface indices
 stay inside the driver that terminates this API.
 
-## Binapi (1.8)
+## Binapi (1.9)
 
 | Message | Purpose |
 | --- | --- |
-| `bng_srg_capabilities_get` | what this build implements: the ARP responder, the NA responder, the RA sender, `replace` (1.3), `multi_group` (1.5), `local_address` (1.6), `ra_l2tp_link` (1.7, false when bng_l2tp is not loaded), `rs_l2tp_link` (1.8, a Router Solicitation inside an L2TP link is answered; false when bng_l2tp is not loaded) |
+| `bng_srg_capabilities_get` | what this build implements: the ARP responder, the NA responder, the RA sender, `replace` (1.3), `multi_group` (1.5), `local_address` (1.6), `ra_l2tp_link` (1.7, false when bng_l2tp is not loaded), `rs_l2tp_link` (1.8, a Router Solicitation inside an L2TP link is answered; false when bng_l2tp is not loaded), `ra_ether_link` (1.9, `bng_srg_ra_config` takes `ether_link`) |
 | `bng_srg_add_del` | create, change or delete a group: virtual MAC plus the circuits it spans; the virtual MAC's EUI-64 becomes a receive entry on each ip6-enabled circuit. An add over an existing group is its new shape in the one call (1.3, `replace`): the circuits that stay keep the virtual MAC, the responders and the pending announce; a member circuit deleted from VPP leaves its groups the same way, releasing its port's virtual MAC references. A circuit may be in several groups (1.5, TR-459 4.4.8) whose virtual MACs differ and whose gateways do not overlap; a group that would collide with another group of the circuit is refused with `VALUE_EXIST` |
 | `bng_srg_set_state` | active or backup; moves the virtual MAC on the ports, gates the responders and the RAs. While a group is backup no frame leaves its circuits or their port from its virtual MAC, whichever plugin built it (the backup gate, ADR 0083). An activation a port refuses the MAC for fails with `UNSUPPORTED`, the group backup and unchanged (1.4); a change of an active group likewise |
 | `bng_srg_gateway_add_del` | a gateway address the responders answer for, IPv4 or IPv6; one another group of a shared circuit answers for is refused with `VALUE_EXIST` (1.5) |
@@ -52,6 +52,21 @@ drops and counts ("the index names no tunnel or terminated session")
 until it is deleted, and would send into whatever session took the
 index next. A session re-added in place keeps its index and its RA
 state.
+
+**An Ethernet link (1.9, `ra_ether_link`).** `bng_srg_ra_config` with
+`ether_link` is the RA of one IPoE subscriber that has a prefix of its
+own (rfc8273): named by the circuit and the subscriber's MAC, framed
+as the circuit's RA is but to that MAC alone with the tags given
+(rfc6085), sent to the all-nodes address with the Source Link-Layer
+Address option, carrying the prefixes given. The add sends the first
+RA at once and the link then advertises on its own timer, so the
+prefix's lifetimes are refreshed without the subscriber asking. A
+Router Solicitation from that MAC on the circuit is answered with the
+link's RA on the link's schedule; a solicitor with no link is the
+circuit's, as before. The delete sends one last RA with every
+prefix's lifetimes zero, since the subscriber stays on the circuit
+after its session and rfc4862 5.5.3 has it stop preferring the
+addresses it formed. `show bng srg ra` lists it as `ether <mac>`.
 
 **A Router Solicitation on an L2TP link (1.8, `rs_l2tp_link`).** No
 message carries it. bng_l2tp hands a solicitation received inside a
