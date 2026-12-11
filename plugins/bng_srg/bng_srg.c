@@ -858,6 +858,13 @@ show_bng_srg_ra_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	ra->ra_multicast, ra->ra_unicast, ra->rs_unicast_answered,
 	ra->rs_dropped_backup, ra->finals,
 	ra->next_unsolicited ? ra->next_unsolicited - now : 0.0);
+      if (ra->probe_interval)
+	vlib_cli_output (vm,
+			 "    probe %U every %us, %llu sent, %llu missed, "
+			 "%u of %u in a row",
+			 format_ip6_address, &ra->probe_target,
+			 ra->probe_interval, ra->probes_sent, ra->probes_missed,
+			 ra->probe_missed, ra->probe_max_missed);
       vec_free (link);
       vec_free (circuit);
     }
@@ -1247,6 +1254,13 @@ bng_srg_main_loop_enter (vlib_main_t *vm)
     vec_validate_aligned (pt->rs_intake, BNG_SRG_RS_INTAKE_SLOTS - 1,
 			  CLIB_CACHE_LINE_BYTES);
   sm->rs_fq_index = vlib_frame_queue_main_init (bng_srg_rs_node.index, 0);
+  /* bng_punt has registered its nodes by now, if it is loaded: where
+   * the copy of a Router Solicitation goes, to be a session's start
+   * on an interface enabled for it (1.10, osvbng ADR 0105). */
+  sm->rs_punt_next = ~0;
+  n = vlib_get_node_by_name (vm, (u8 *) "bng-punt-shm-tx");
+  if (n)
+    sm->rs_punt_next = vlib_node_add_next (vm, bng_srg_nd_node.index, n->index);
   return 0;
 }
 

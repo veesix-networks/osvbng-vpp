@@ -552,6 +552,119 @@ ra_listeners_forget (u32 sw_if_index)
   vec_free (gone);
 }
 
+/*
+ * The link's neighbour probe as the call names it (1.10, osvbng ADR
+ * 0105), apart from the RA's parameters: a change of the probe restarts
+ * no burst of advertisements. The same probe again changes nothing; a
+ * new one starts its first interval now, with no miss carried over.
+ * n_probing is what a worker reads to hand a subscriber's Neighbor
+ * Advertisement over at all, one aligned word.
+ */
+static void
+ra_probe_set (bng_srg_ra_t *ra, const bng_srg_ra_config_t *c, f64 now)
+{
+  bng_srg_main_t *sm = &bng_srg_main;
+
+  if (ra->probe_interval == c->probe_interval &&
+      ra->probe_max_missed == c->probe_max_missed &&
+      (!c->probe_interval ||
+       ip6_address_is_equal (&ra->probe_target, &c->probe_target)))
+    return;
+  if (c->probe_interval && !ra->probe_interval)
+    sm->n_probing++;
+  else if (!c->probe_interval && ra->probe_interval)
+    sm->n_probing--;
+  ra->probe_interval = c->probe_interval;
+  ra->probe_max_missed = c->probe_max_missed;
+  ra->probe_target = c->probe_target;
+  ra->probe_missed = ra->probe_seen = ra->probe_outstanding = 0;
+  ra->probe_next = c->probe_interval ? now + c->probe_interval : 0;
+  if (c->probe_interval)
+    ra_wake ();
+}
+
+/*
+ * One pass's visit of a link's probe: nothing until its interval ends.
+ * Then the interval that ended is judged (a miss when a probe went and
+ * nothing came back; the count cleared by anything that came), the
+ * link reported when the misses reach probe_max_missed, and the next
+ * probe sent. A link whose group is backup here sends nothing and
+ * counts nothing: the active member probes (TR-459 R-108). Returns
+ * the frames sent.
+ */
+static u32
+ra_probe_service (vlib_main_t *vm, bng_srg_ra_t *ra, f64 now)
+{
+  bng_srg_main_t *sm = &bng_srg_main;
+  vnet_main_t *vnm = sm->vnet_main;
+  ra_identity_t *ids;
+  vnet_hw_interface_t *hw;
+  vlib_buffer_t *b;
+  u32 bi, l2_len;
+
+  if (!ra->probe_interval || ra->probe_next > now)
+    return 0;
+  ra->probe_next = now + ra->probe_interval;
+  if (!ra_may_send (ra))
+    {
+      ra->probe_missed = ra->probe_seen = ra->probe_outstanding = 0;
+      return 0;
+    }
+  if (ra->probe_seen)
+    ra->probe_missed = 0;
+  else if (ra->probe_outstanding)
+    {
+      ra->probes_missed++;
+      if (ra->probe_missed < 255)
+	ra->probe_missed++;
+    }
+  ra->probe_seen = ra->probe_outstanding = 0;
+  if (ra->probe_missed >= ra->probe_max_missed)
+    bng_srg_send_unreachable_event (ra);
+
+  if (!vnet_sw_interface_is_valid (vnm, ra->sw_if_index))
+    return 0;
+  hw = vnet_get_sup_hw_interface (vnm, ra->sw_if_index);
+  if (!hw || hw->output_node_index == 0)
+    return 0;
+  ids = ra_identities (ra, ~0);
+  if (!vec_len (ids) || vlib_buffer_alloc (vm, &bi, 1) != 1)
+    {
+      vec_free (ids);
+      return 0;
+    }
+  b = vlib_get_buffer (vm, bi);
+  b->flags |= VNET_BUFFER_F_LOCALLY_ORIGINATED;
+  vnet_buffer (b)->sw_if_index[VLIB_RX] = 0;
+  vnet_buffer (b)->sw_if_index[VLIB_TX] = hw->sw_if_index;
+  l2_len =
+    bng_srg_l2_header (vlib_buffer_get_current (b), ra->client_mac,
+		       ids[0].mac, ra->outer_vlan, ra->inner_vlan,
+		       ra->outer_tpid, ETHERNET_TYPE_IP6);
+  b->current_length += l2_len;
+  vlib_buffer_advance (b, l2_len);
+  bng_srg_build_ns (vm, b, &ra->probe_target, &ids[0].ll, &ra->probe_target,
+		    ids[0].mac);
+  vec_free (ids);
+
+  vlib_frame_t *f = vlib_get_frame_to_node (vm, sm->intf_output_node_idx);
+  u32 *to_next = vlib_frame_vector_args (f);
+  to_next[0] = bi;
+  f->n_vectors = 1;
+  vlib_put_frame_to_node (vm, sm->intf_output_node_idx, f);
+  ra->probe_outstanding = 1;
+  ra->probes_sent++;
+  return 1;
+}
+
+void
+bng_srg_ra_probe_answered (u32 sw_if_index, const u8 *src_mac)
+{
+  bng_srg_ra_t *ra = ra_link_get (sw_if_index, src_mac, 0);
+  if (ra)
+    ra->probe_seen = 1;
+}
+
 /* The parameters are the ones held: a repeat of what the circuit or the
  * link already advertises changes nothing and restarts no burst (osvbng
  * ADR 0047). Only the members in use are compared; a link's group is
@@ -681,6 +794,8 @@ bng_srg_ra_config (const bng_srg_ra_config_t *c, u8 is_add)
 			   c->pppoe_session_id);
 	      mhash_unset (&sm->ra_link_by_key, &k, 0);
 	    }
+	  if (ra->probe_interval)
+	    sm->n_probing--;
 	  pool_put (sm->ras, ra);
 	  return 0;
 	}
@@ -713,8 +828,18 @@ bng_srg_ra_config (const bng_srg_ra_config_t *c, u8 is_add)
 		   !sm->nd_enabled[c->sw_if_index]))
     return VNET_API_ERROR_FEATURE_DISABLED;
 
+  /* A probe is an Ethernet link's, of a link-local target, with a
+   * count of misses to report at (1.10). */
+  if (c->probe_interval &&
+      (!is_ether || !c->probe_max_missed ||
+       !ip6_address_is_link_local_unicast (&c->probe_target)))
+    return VNET_API_ERROR_INVALID_VALUE;
+
   if (ra && ra_config_equal (ra, c, link_srg))
-    return 0;
+    {
+      ra_probe_set (ra, c, now);
+      return 0;
+    }
   if (!ra)
     {
       u32 index;
@@ -778,6 +903,7 @@ bng_srg_ra_config (const bng_srg_ra_config_t *c, u8 is_add)
   clib_memcpy (ra->dnssl, c->dnssl, sizeof (ra->dnssl));
   ra->n_prefixes = c->n_prefixes;
   clib_memcpy (ra->prefixes, c->prefixes, sizeof (ra->prefixes));
+  ra_probe_set (ra, c, now);
   /*
    * A link sends its first RA to the peer at once (the install's RA,
    * ADR 0041 amendment point 1), and that RA is the first of its
@@ -962,6 +1088,9 @@ bng_srg_ra_solicited (u32 sw_if_index, const u8 *src_mac,
     bng_srg_ra_t *link = ra_link_get (sw_if_index, src_mac, 0);
     if (link)
       {
+	/* A solicitation is the subscriber speaking: its probe's
+	 * interval is answered. */
+	link->probe_seen = 1;
 	if (!ra_may_send (link))
 	  link->rs_dropped_backup++;
 	else
@@ -1171,9 +1300,10 @@ bng_srg_ra_group_deleted (bng_srg_t *srg)
 static u32
 ra_service (vlib_main_t *vm, bng_srg_ra_t *ra, f64 now)
 {
+  u32 probes = ra->probe_interval ? ra_probe_service (vm, ra, now) : 0;
   /* The one field a state that is not due costs the pass. */
   if (!ra->next_unsolicited || ra->next_unsolicited > now)
-    return 0;
+    return probes;
   if (!ra_may_send (ra))
     {
       ra_stop (ra, 1);
