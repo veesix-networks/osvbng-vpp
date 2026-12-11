@@ -75,7 +75,7 @@
 
 #define BNG_SRG_NAME_LEN 64
 #define BNG_SRG_API_MAJOR 1
-#define BNG_SRG_API_MINOR 8
+#define BNG_SRG_API_MINOR 9
 
 /* Prefix Information options an RA may carry (rfc4861 4.6.2): a PPP
  * link advertises its SLAAC /64 (ADR 0041 amendment point 2); an IPoE
@@ -325,6 +325,16 @@ typedef struct
    */
   u8 is_l2tp;
   u32 l2tp_session_index;
+  /*
+   * An Ethernet link (1.9, rfc8273): one IPoE subscriber of a circuit
+   * with a prefix of its own, named by the circuit and its MAC with
+   * pppoe_session_id zero. Its RA is the circuit's frame, not a PPP
+   * one: Ethernet to the subscriber's MAC with the link's tags, the
+   * Source Link-Layer Address option present, to the all-nodes address
+   * (rfc8273 section 4, rfc6085), so no other host of the circuit is
+   * taught the prefix.
+   */
+  u8 is_ether;
   /* A link's group (osvbng ADR 0065 point 4): the identity its RAs are
    * sourced from and the state that gates them; ~0 on a link of an
    * ungrouped circuit, which speaks from the port, and on an L2TP link
@@ -581,6 +591,9 @@ typedef struct
    * and nothing above this line is read. */
   u8 is_l2tp;
   u32 l2tp_session_index;
+  /* An Ethernet link (1.9) when is_ether: sw_if_index, client_mac and
+   * the tags name it and pppoe_session_id is zero. */
+  u8 is_ether;
   u16 max_interval;
   u16 router_lifetime;
   u8 hop_limit;

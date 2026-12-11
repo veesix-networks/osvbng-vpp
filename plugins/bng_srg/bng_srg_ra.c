@@ -97,7 +97,9 @@ bng_srg_ra_get (u32 sw_if_index)
 }
 
 /* A PPP link's RA state (ADR 0041 amendment point 1), found by
- * (circuit, client MAC, session id) through the main-thread hash. */
+ * (circuit, client MAC, session id) through the main-thread hash. An
+ * Ethernet link's is found the same way with session id zero, which no
+ * PPPoE session has (rfc2516 section 5.4). */
 static void
 ra_link_key (bng_srg_ra_link_key_t *k, u32 sw_if_index, const u8 *client_mac,
 	     u16 session_id)
@@ -136,7 +138,7 @@ ra_l2tp_get (u32 session_index)
 static int
 ra_is_link (const bng_srg_ra_t *ra)
 {
-  return ra->pppoe_session_id != 0 || ra->is_l2tp;
+  return ra->pppoe_session_id != 0 || ra->is_l2tp || ra->is_ether;
 }
 
 static int
@@ -435,7 +437,19 @@ ra_send (vlib_main_t *vm, bng_srg_ra_t *ra, const ra_identity_t *id,
   vnet_buffer (b)->sw_if_index[VLIB_RX] = 0;
   vnet_buffer (b)->sw_if_index[VLIB_TX] = hw->sw_if_index;
 
-  if (ra_is_link (ra))
+  if (ra->is_ether)
+    /*
+     * An Ethernet link's RA is the circuit's frame to its one
+     * subscriber (rfc8273 section 4: the link-layer unicast address
+     * of the subscriber that was assigned the prefix MUST be the
+     * link-layer destination, rfc6085), with the link's own tags; the
+     * L2 destination and tags passed are ignored, as for a PPP link.
+     */
+    l2_len =
+      bng_srg_l2_header (vlib_buffer_get_current (b), ra->client_mac, id->mac,
+			 ra->outer_vlan, ra->inner_vlan, ra->outer_tpid,
+			 ETHERNET_TYPE_IP6);
+  else if (ra_is_link (ra))
     /*
      * A PPP link's RA is framed in the session to its one peer (ADR
      * 0041 amendment point 1): Ethernet to client_mac from the circuit
@@ -466,9 +480,9 @@ ra_send (vlib_main_t *vm, bng_srg_ra_t *ra, const ra_identity_t *id,
   /* No Source Link-Layer Address option on a PPP link (rfc4861 4.6.1;
    * ADR 0041 amendment point 3). */
   bng_srg_build_ra (vm, b, ra, src, dst, id->mac, router_lifetime, mtu,
-		    !ra_is_link (ra));
+		    !ra_is_link (ra) || ra->is_ether);
 
-  if (ra_is_link (ra))
+  if (ra_is_link (ra) && !ra->is_ether)
     {
       /* The PPPoE LENGTH, now that the IPv6 payload is built: PPP
        * protocol plus the IPv6 packet (rfc2516 section 4). The frame's
@@ -554,7 +568,7 @@ ra_config_equal (const bng_srg_ra_t *ra, const bng_srg_ra_config_t *c,
     return 0;
   if (ra_is_link (ra) && ra->srg_index != link_srg)
     return 0;
-  if (ra->pppoe_session_id &&
+  if ((ra->pppoe_session_id || ra->is_ether) &&
       (ra->outer_vlan != c->outer_vlan || ra->inner_vlan != c->inner_vlan ||
        ra->outer_tpid != c->outer_tpid))
     return 0;
@@ -582,13 +596,15 @@ bng_srg_ra_config (const bng_srg_ra_config_t *c, u8 is_add)
   bng_srg_main_t *sm = &bng_srg_main;
   vlib_main_t *vm = sm->vlib_main;
   int is_l2tp = c->is_l2tp != 0;
-  int is_link = is_l2tp || c->pppoe_session_id != 0;
+  int is_ether = c->is_ether != 0;
+  int is_link = is_l2tp || is_ether || c->pppoe_session_id != 0;
   bng_srg_ra_t *ra;
   f64 now = vlib_time_now (vm);
   u32 link_srg = ~0;
 
   /* One call names one kind of link. */
-  if (is_l2tp && c->pppoe_session_id)
+  if ((is_l2tp && c->pppoe_session_id) ||
+      (is_ether && (is_l2tp || c->pppoe_session_id)))
     return VNET_API_ERROR_INVALID_VALUE;
   if (is_l2tp)
     ra = ra_l2tp_get (c->l2tp_session_index);
@@ -644,6 +660,23 @@ bng_srg_ra_config (const bng_srg_ra_config_t *c, u8 is_add)
 	  else
 	    {
 	      bng_srg_ra_link_key_t k;
+	      /*
+	       * An Ethernet link's subscriber stays on the circuit when
+	       * its session ends, still holding addresses it formed in
+	       * the prefix: one last RA deprecates it (Preferred and
+	       * Valid Lifetime zero; rfc4862 5.5.3 e has the host keep
+	       * the addresses no longer than two hours whatever is
+	       * advertised, and prefer none of them from now).
+	       */
+	      if (ra->is_ether && ra->n_prefixes && ra_may_send (ra))
+		{
+		  for (u32 i = 0; i < ra->n_prefixes; i++)
+		    ra->prefixes[i].valid_lifetime =
+		      ra->prefixes[i].preferred_lifetime = 0;
+		  ra->finals += ra_send_all (vm, ra, ~0, all_nodes_mac,
+					     &all_nodes_addr, 0, 0, 0, 0,
+					     ra->router_lifetime);
+		}
 	      ra_link_key (&k, c->sw_if_index, c->client_mac,
 			   c->pppoe_session_id);
 	      mhash_unset (&sm->ra_link_by_key, &k, 0);
@@ -712,6 +745,7 @@ bng_srg_ra_config (const bng_srg_ra_config_t *c, u8 is_add)
 	  bng_srg_ra_link_key_t k;
 	  uword iw = index;
 	  ra->pppoe_session_id = c->pppoe_session_id;
+	  ra->is_ether = is_ether;
 	  clib_memcpy (ra->client_mac, c->client_mac, 6);
 	  ra_link_key (&k, c->sw_if_index, c->client_mac, c->pppoe_session_id);
 	  mhash_set (&sm->ra_link_by_key, &k, iw, 0);
@@ -919,6 +953,22 @@ bng_srg_ra_solicited (u32 sw_if_index, const u8 *src_mac,
       ra_solicited_multicast (ra, now);
       return;
     }
+  /* A solicitor that is an Ethernet link of the circuit is answered
+   * with its own RA, the one that carries its prefix, on the link's
+   * schedule (rfc8273 section 4: a solicited RA to the all-nodes group
+   * at the subscriber's link-layer address). Without a link it is the
+   * circuit's solicitor below, as before. */
+  {
+    bng_srg_ra_t *link = ra_link_get (sw_if_index, src_mac, 0);
+    if (link)
+      {
+	if (!ra_may_send (link))
+	  link->rs_dropped_backup++;
+	else
+	  ra_solicited_multicast (link, now);
+	return;
+      }
+  }
   /* A solicitor whose session is a listener of the circuit is answered
    * by that session's group alone (osvbng ADR 0065 point 4), and not at
    * all while that group is backup here; one unknown (an RS before

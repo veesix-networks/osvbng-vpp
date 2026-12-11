@@ -16,7 +16,7 @@
  * policy above this API.
  */
 
-option version = "1.8.0";
+option version = "1.9.0";
 import "vnet/interface_types.api";
 import "vnet/ethernet/ethernet_types.api";
 import "vnet/ip/ip_types.api";
@@ -72,6 +72,8 @@ define bng_srg_capabilities_get
            gated by the link's group (rfc4861 6.2.6). No message
            carries it: bng_l2tp hands the solicitation over. False
            when bng_l2tp is not loaded
+    @param ra_ether_link - (1.9) bng_srg_ra_config takes ether_link:
+           one IPoE subscriber's RA with a prefix of its own (rfc8273)
 */
 define bng_srg_capabilities_get_reply
 {
@@ -87,6 +89,7 @@ define bng_srg_capabilities_get_reply
   bool local_address;
   bool ra_l2tp_link;
   bool rs_l2tp_link;
+  bool ra_ether_link;
 };
 
 /** \brief Create or delete a group with its virtual MAC and circuits
@@ -341,6 +344,22 @@ autoreply define bng_srg_nd_enable_disable
            sends nothing until it is deleted or its index is a
            session's again; a caller deletes the RA state before the
            session
+    @param ether_link - (1.9) the link is one IPoE subscriber of the
+           circuit with a prefix of its own (rfc8273), named by
+           sw_if_index and client_mac with pppoe_session_id zero; a
+           non-zero pppoe_session_id or l2tp_link beside it is refused
+           with INVALID_VALUE. Its RA is an Ethernet frame to client_mac
+           with the tags given, sent to the all-nodes address with the
+           Source Link-Layer Address option (rfc8273 section 4,
+           rfc6085), so no other host of the circuit learns the prefix;
+           a prefix of such a link is given with A set and L clear. The
+           add sends the first RA at once and starts the burst, a change
+           applies in place, and the subscriber's Router Solicitations
+           on the circuit are answered with this RA on the link's own
+           schedule. The delete sends one last RA with every prefix's
+           lifetimes zero (rfc4862 5.5.3), the subscriber staying on the
+           circuit after its session. srg_name is the link's group as a
+           PPP link's is
 */
 autoreply define bng_srg_ra_config
 {
@@ -371,6 +390,7 @@ autoreply define bng_srg_ra_config
   string srg_name[64];
   bool l2tp_link;
   u32 l2tp_session_index;
+  bool ether_link;
 };
 
 /** \brief Count a listener on a circuit: a session whose subscriber

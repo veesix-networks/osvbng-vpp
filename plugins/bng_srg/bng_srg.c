@@ -823,7 +823,7 @@ show_bng_srg_ra_command_fn (vlib_main_t *vm, unformat_input_t *input,
   bng_srg_main_t *sm = &bng_srg_main;
   bng_srg_ra_t *ra;
   f64 now = vlib_time_now (vm);
-  vlib_cli_output (vm, "%-24s %-20s %-6s %-6s %-9s %-10s %-8s %-8s %-8s "
+  vlib_cli_output (vm, "%-24s %-28s %-6s %-6s %-9s %-10s %-8s %-8s %-8s "
 		       "%-6s %-8s",
 		   "Circuit", "Link", "Max", "Min", "Lifetime", "Listeners",
 		   "RA mcast", "RA ucast", "RS ucast", "Backup", "Finals");
@@ -843,16 +843,18 @@ show_bng_srg_ra_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	  if (ra->pppoe_session_id)
 	    link = format (0, "sess %u %U", ra->pppoe_session_id,
 			   format_mac_address, ra->client_mac);
+	  else if (ra->is_ether)
+	    link = format (0, "ether %U", format_mac_address, ra->client_mac);
 	  else
 	    link = format (0, "circuit");
 	  circuit = format (0, "%U", format_vnet_sw_if_index_name,
 			    sm->vnet_main, ra->sw_if_index);
 	}
       vlib_cli_output (
-	vm, "%-24v %-20v %-6u %-6u %-9u %-10u %-8llu %-8llu %-8llu "
+	vm, "%-24v %-28v %-6u %-6u %-9u %-10u %-8llu %-8llu %-8llu "
 	    "%-6llu %-8llu  next %.1fs",
 	circuit, link, ra->max_interval, ra->min_interval, ra->router_lifetime,
-	ra->pppoe_session_id || ra->is_l2tp ? 1 : ra->listeners,
+	ra->pppoe_session_id || ra->is_l2tp || ra->is_ether ? 1 : ra->listeners,
 	ra->ra_multicast, ra->ra_unicast, ra->rs_unicast_answered,
 	ra->rs_dropped_backup, ra->finals,
 	ra->next_unsolicited ? ra->next_unsolicited - now : 0.0);
@@ -1086,6 +1088,8 @@ bng_srg_ra_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	c.pppoe_session_id = tmp;
       else if (unformat (input, "l2tp-session %u", &c.l2tp_session_index))
 	c.is_l2tp = 1;
+      else if (unformat (input, "ether-link"))
+	c.is_ether = 1;
       else if (unformat (input, "client-mac %U", unformat_ethernet_address,
 			 c.client_mac))
 	;
@@ -1132,7 +1136,7 @@ bng_srg_ra_command_fn (vlib_main_t *vm, unformat_input_t *input,
 VLIB_CLI_COMMAND (bng_srg_ra_command, static) = {
   .path = "bng srg ra",
   .short_help = "bng srg ra <if> | l2tp-session <index> [del] "
-		"[pppoe-session <id> client-mac <mac> "
+		"[pppoe-session <id> client-mac <mac> | ether-link client-mac <mac> "
 		"[outer-vlan <n> [inner-vlan <n>]]] [group <name>] "
 		"[interval <s>] [lifetime <s>] [hop-limit <n>] [mtu <n>] "
 		"[dns <addr>]... [prefix <p>/<len> [valid <n>] "
