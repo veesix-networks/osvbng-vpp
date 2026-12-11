@@ -48,8 +48,15 @@ boundary. Both ends of this table must move together.
 | 4 L2TP | `PROTOCOL_L2TP` |
 | 5 L2GW trigger | `PROTOCOL_TRIGGER` |
 | 6 PPP | `PROTOCOL_PPP` |
+| 7 ND RS | `PROTOCOL_ND_RS` |
 
-There is no ARP and no IPv6 ND, in either enum, on purpose.
+There is no ARP in either enum, on purpose, and no IPv6 ND message is
+handed over to be answered: bng_srg answers them on the box. From 1.3
+a copy of a Router Solicitation from a link-local source is punted on
+an interface enabled for protocol 7, as what starts a session (osvbng
+ADR 0105). bng_srg sends the copy through `bng-punt-shm-tx`, which
+drops it where the interface is not enabled, and still answers the
+solicitation itself.
 
 ## Shared memory protocol
 

@@ -75,7 +75,7 @@
 
 #define BNG_SRG_NAME_LEN 64
 #define BNG_SRG_API_MAJOR 1
-#define BNG_SRG_API_MINOR 9
+#define BNG_SRG_API_MINOR 10
 
 /* Prefix Information options an RA may carry (rfc4861 4.6.2): a PPP
  * link advertises its SLAAC /64 (ADR 0041 amendment point 2); an IPoE
@@ -376,7 +376,35 @@ typedef struct
   u64 rs_unicast_answered;
   u64 rs_dropped_backup;
   u64 finals;
+
+  /*
+   * The neighbour probe of an Ethernet link (1.10, osvbng ADR 0105):
+   * every probe_interval seconds a Neighbor Solicitation for
+   * probe_target, the subscriber's link-local, unicast to its MAC
+   * (rfc4861 7.2.2, the form of 7.3.3's probe). An interval that ends
+   * with no Neighbor Advertisement and no Router Solicitation from the
+   * subscriber is a miss; at probe_max_missed in a row the link is
+   * reported unreachable, and again every interval until it answers or
+   * is deleted. The plugin deletes nothing: what the report ends is
+   * the control plane's to say. Zero interval: no probe. Main thread.
+   */
+  u16 probe_interval;
+  u8 probe_max_missed;
+  u8 probe_missed;
+  u8 probe_seen;	/* something arrived from it since the last probe */
+  u8 probe_outstanding; /* a probe has gone and its interval not ended */
+  ip6_address_t probe_target;
+  f64 probe_next;
+  u64 probes_sent;
+  u64 probes_missed;
 } bng_srg_ra_t;
+
+/* An API client registered for unreachable events (1.10). */
+typedef struct bng_srg_event_client
+{
+  u32 client_index;
+  u32 client_pid;
+} bng_srg_event_client_t;
 
 /*
  * Per-thread state: the responders' counters per group, the RS intake
@@ -503,6 +531,17 @@ typedef struct
   /* The frame queue that carries a Router Solicitation from the worker
    * that received it to the main thread's bng-srg-rs node. */
   u32 rs_fq_index;
+  /* bng-srg-nd's arc to bng-punt-shm-tx, ~0 without bng_punt: where
+   * the copy of a Router Solicitation goes (1.10, osvbng ADR 0105). */
+  u32 rs_punt_next;
+  /* Links with a neighbour probe: while zero a subscriber's Neighbor
+   * Advertisement is dropped by the worker as before. Written on the
+   * main thread, read by workers a packet at a time. */
+  u32 n_probing;
+  /* The API clients that asked for unreachable events. */
+  struct bng_srg_event_client *event_clients;
+  u64 unreachable_events;
+  u64 unreachable_unconsumed;
   vlib_log_class_t log_class;
   /* The FIB source of every group's local address entries. */
   fib_source_t fib_source;
@@ -594,6 +633,11 @@ typedef struct
   /* An Ethernet link (1.9) when is_ether: sw_if_index, client_mac and
    * the tags name it and pppoe_session_id is zero. */
   u8 is_ether;
+  /* An Ethernet link's neighbour probe (1.10): zero interval for none,
+   * else a link-local target and at least one miss. */
+  u16 probe_interval;
+  u8 probe_max_missed;
+  ip6_address_t probe_target;
   u16 max_interval;
   u16 router_lifetime;
   u8 hop_limit;
@@ -658,6 +702,16 @@ u32 bng_srg_l2_header (u8 *p, const u8 *dst_mac, const u8 *src_mac,
 u32 bng_srg_pppoe_l2_header (u8 *p, const u8 *dst_mac, const u8 *src_mac,
 			     u16 outer_vlan, u16 inner_vlan, u16 outer_tpid,
 			     u16 session_id);
+/* A Neighbor Solicitation for target with the Source Link-Layer Address
+ * option, built as bng_srg_build_na builds its message. */
+void bng_srg_build_ns (vlib_main_t *vm, vlib_buffer_t *b,
+		       const ip6_address_t *target, const ip6_address_t *src,
+		       const ip6_address_t *dst, const u8 *sll_mac);
+/* Something arrived from the subscriber of an Ethernet link: its
+ * Neighbor Advertisement, handed over by the worker. Main thread. */
+void bng_srg_ra_probe_answered (u32 sw_if_index, const u8 *src_mac);
+/* The report of a link that missed probe_max_missed probes. */
+void bng_srg_send_unreachable_event (const bng_srg_ra_t *ra);
 void bng_srg_build_na (vlib_main_t *vm, vlib_buffer_t *b,
 		       const ip6_address_t *target, const ip6_address_t *src,
 		       const ip6_address_t *dst, const u8 *tll_mac,

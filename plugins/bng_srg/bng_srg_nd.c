@@ -223,6 +223,38 @@ bng_srg_build_na (vlib_main_t *vm, vlib_buffer_t *b,
   vlib_buffer_reset (b);
 }
 
+/*
+ * A Neighbor Solicitation (rfc4861 4.3) for target, appended as
+ * bng_srg_build_na appends its message: the Source Link-Layer Address
+ * option (4.6.1) so the answer needs no resolution of us. The probe of
+ * a subscriber (7.2.2: unicast to the neighbour, osvbng ADR 0105).
+ */
+void
+bng_srg_build_ns (vlib_main_t *vm, vlib_buffer_t *b,
+		  const ip6_address_t *target, const ip6_address_t *src,
+		  const ip6_address_t *dst, const u8 *sll_mac)
+{
+  const u16 icmp_len = sizeof (icmp6_neighbor_solicitation_or_advertisement_header_t) +
+		       sizeof (icmp6_neighbor_discovery_ethernet_link_layer_address_option_t);
+  u8 *p = vlib_buffer_get_current (b);
+  ip6_header_t *ip = ip6_nd_header (p, src, dst, icmp_len);
+  icmp6_neighbor_solicitation_or_advertisement_header_t *ns =
+    (void *) (ip + 1);
+  icmp6_neighbor_discovery_ethernet_link_layer_address_option_t *opt =
+    (void *) (ns + 1);
+
+  ns->icmp.type = ICMP6_neighbor_solicitation;
+  ns->icmp.code = 0;
+  ns->advertisement_flags = 0;
+  ns->target_address = *target;
+  opt->header.type = ICMP6_NEIGHBOR_DISCOVERY_OPTION_source_link_layer_address;
+  opt->header.n_data_u64s = 1;
+  clib_memcpy (opt->ethernet_address, sll_mac, 6);
+  b->current_length += sizeof (*ip) + icmp_len;
+  icmp6_checksum (vm, b, ip, &ns->icmp);
+  vlib_buffer_reset (b);
+}
+
 /* rfc8106 5.2: the DNSSL field is a multiple of 8 octets. */
 static u32
 dnssl_padded (u32 len)
@@ -344,6 +376,8 @@ typedef enum
   _ (RA_GUARD, "RA or redirect from the subscriber side, dropped")            \
   _ (OWN_ANNOUNCE, "the group's own announcement, not answered")              \
   _ (RS_HANDED, "RS handed to the RA sender")                                 \
+  _ (RS_COPIED, "RS copied toward the punt path")                             \
+  _ (NA_HANDED, "NA of a probed subscriber handed to the prober")             \
   _ (RS_NO_RA, "RS on a circuit without RA parameters, dropped")              \
   _ (RS_LIMITED, "RS over its subscriber's intake limit, dropped")            \
   _ (RS_CONGESTED, "RS dropped, the handoff queue is full")                   \
@@ -615,8 +649,13 @@ rs_subscriber_admit (bng_srg_per_thread_t *pt, vnet_main_t *vnm,
   if (!(si->type == VNET_SW_INTERFACE_TYPE_SUB &&
 	si->sub.eth.flags.inner_vlan_id_any))
     clib_memcpy_fast (who.mac, eth->src_address, 6);
-  if (is_pppoe)
+  if (is_pppoe == 1)
     who.words[3] = frame_pppoe_session (b);
+  else if (is_pppoe)
+    /* The caller's other kind of message from the same subscriber (a
+     * probed one's Neighbor Advertisement), limited apart from its
+     * solicitations: the session id no session has (rfc2516 5.4). */
+    who.words[3] = 0xffff;
   k1 = who.as_u64;
 
   e = &pt->rs_intake[clib_xxhash (k0 ^ clib_xxhash (k1)) &
@@ -657,6 +696,7 @@ VLIB_NODE_FN (bng_srg_nd_node)
   u32 n_left_from, *from, *to_next, next_index;
   u32 counts[BNG_SRG_ND_N_ERROR] = { 0 };
   u32 handoff[VLIB_FRAME_SIZE], n_handoff = 0;
+  u32 punts[VLIB_FRAME_SIZE], n_punt = 0;
   f64 now = vlib_time_now (vm);
 
   from = vlib_frame_vector_args (frame);
@@ -754,6 +794,24 @@ VLIB_NODE_FN (bng_srg_nd_node)
 			    ->target_address;
 		if (bng_srg_circuit_owns_mac (sw_if_index0, src_mac0))
 		  action0 = BNG_SRG_ND_ERROR_OWN_ANNOUNCE;
+		/*
+		 * While a subscriber is probed (1.10, osvbng ADR 0105)
+		 * its advertisement is the answer: handed to the main
+		 * thread, which knows whose it is, under the limit a
+		 * solicitation is under, kept apart from it. Nothing is
+		 * learnt from it but that its sender is there.
+		 */
+		else if (sm->n_probing && !is_pppoe0)
+		  {
+		    if (rs_subscriber_admit (pt, vnm, b0, sw_if_index0, 2,
+					     now))
+		      {
+			handoff0 = 1;
+			action0 = BNG_SRG_ND_ERROR_NA_HANDED;
+		      }
+		    else
+		      action0 = BNG_SRG_ND_ERROR_NA_DROPPED;
+		  }
 		else
 		  action0 = BNG_SRG_ND_ERROR_NA_DROPPED;
 		break;
@@ -767,6 +825,36 @@ VLIB_NODE_FN (bng_srg_nd_node)
 		 * the frame travels through the handoff queue. */
 		handoff0 = 1;
 		action0 = BNG_SRG_ND_ERROR_RS_HANDED;
+		/*
+		 * A copy for the control plane, which may start a session
+		 * of it (1.10, osvbng ADR 0105): from a link-local source,
+		 * since the session's probe and its RA need the
+		 * subscriber's address and one that has none yet
+		 * solicits again when it has (rfc4861 6.3.7); never a PPP
+		 * link's, whose session exists. bng_punt drops the copy
+		 * where the interface is not enabled for it. The answer
+		 * stays the box's, above.
+		 */
+		if (!is_pppoe0 && sm->rs_punt_next != ~0 &&
+		    ip6_address_is_link_local_unicast (&ip0->src_address))
+		  {
+		    /* vlib_buffer_copy copies from the current data on, so
+		     * the frame is at its Ethernet header for the copy and
+		     * back at its IPv6 header after it. */
+		    i32 to_l2 =
+		      vnet_buffer (b0)->l2_hdr_offset - b0->current_data;
+		    vlib_buffer_t *c0;
+		    vlib_buffer_advance (b0, to_l2);
+		    c0 = vlib_buffer_copy (vm, b0);
+		    vlib_buffer_advance (b0, -to_l2);
+		    if (c0)
+		      {
+			vnet_buffer (c0)->sw_if_index[VLIB_RX] = sw_if_index0;
+			vnet_buffer_punt_protocol (c0) = BNG_PUNT_PROTO_ND_RS;
+			punts[n_punt++] = vlib_get_buffer_index (vm, c0);
+			counts[BNG_SRG_ND_ERROR_RS_COPIED]++;
+		      }
+		  }
 		break;
 
 	      case ICMP6_neighbor_solicitation:
@@ -876,6 +964,9 @@ VLIB_NODE_FN (bng_srg_nd_node)
       counts[BNG_SRG_ND_ERROR_RS_HANDED] -= n_handoff - n_enq;
       counts[BNG_SRG_ND_ERROR_RS_CONGESTED] += n_handoff - n_enq;
     }
+  if (n_punt)
+    vlib_buffer_enqueue_to_single_next (vm, node, punts, sm->rs_punt_next,
+					n_punt);
   for (u32 i = 0; i < BNG_SRG_ND_N_ERROR; i++)
     if (counts[i])
       vlib_node_increment_counter (vm, node->node_index, i, counts[i]);
@@ -943,6 +1034,16 @@ VLIB_NODE_FN (bng_srg_rs_node)
       /* A PPP link's RS carries its session id; the main thread finds
        * the link RA by (circuit, src MAC, session id). */
       u16 session_id = 0;
+      /* The one other message the workers hand over: the Neighbor
+       * Advertisement of a subscriber under probe (1.10). The worker
+       * validated it, so the ICMPv6 header follows the IPv6 one. */
+      if (ip->protocol == IP_PROTOCOL_ICMP6 &&
+	  ((icmp46_header_t *) (ip + 1))->type ==
+	    ICMP6_neighbor_advertisement)
+	{
+	  bng_srg_ra_probe_answered (sw_if_index, eth->src_address);
+	  continue;
+	}
       frame_tags (eth, &outer, &inner, &tpid);
       if (bng_srg_nd_is_pppoe (b))
 	session_id = frame_pppoe_session (b);

@@ -37,6 +37,7 @@ static char *bng_punt_proto_names[BNG_PUNT_N_PROTO] = {
   [BNG_PUNT_PROTO_L2TP] = "l2tp",
   [BNG_PUNT_PROTO_L2GW_TRIGGER] = "l2gw-trigger",
   [BNG_PUNT_PROTO_PPP] = "ppp",
+  [BNG_PUNT_PROTO_ND_RS] = "nd-rs",
 };
 
 /*
@@ -108,6 +109,10 @@ static f64 bng_punt_default_rate[BNG_PUNT_N_PROTO] = {
   [BNG_PUNT_PROTO_L2TP] = 20000,
   [BNG_PUNT_PROTO_L2GW_TRIGGER] = 500,
   [BNG_PUNT_PROTO_PPP] = 40000,
+  /* One solicitation a subscriber every 3.5 s reaches here at most
+   * (bng_srg's intake limit), and each is a session's start at most
+   * once: the rate of DHCP's. */
+  [BNG_PUNT_PROTO_ND_RS] = 20000,
 };
 
 static u32 bng_punt_default_burst[BNG_PUNT_N_PROTO] = {
@@ -118,6 +123,7 @@ static u32 bng_punt_default_burst[BNG_PUNT_N_PROTO] = {
   [BNG_PUNT_PROTO_L2TP] = 2000,
   [BNG_PUNT_PROTO_L2GW_TRIGGER] = 50,
   [BNG_PUNT_PROTO_PPP] = 4000,
+  [BNG_PUNT_PROTO_ND_RS] = 2000,
 };
 
 /*
@@ -628,7 +634,7 @@ bng_punt_enable_disable_command_fn (vlib_main_t *vm, unformat_input_t *input,
 VLIB_CLI_COMMAND (bng_punt_enable_disable_command, static) = {
   .path = "bng_punt",
   .short_help = "bng_punt [enable|disable] <interface> protocol "
-		"<dhcpv4|dhcpv6|pppoe-disc|pppoe-sess|l2gw-trigger>",
+		"<dhcpv4|dhcpv6|pppoe-disc|pppoe-sess|l2gw-trigger|nd-rs>",
   .function = bng_punt_enable_disable_command_fn,
 };
 

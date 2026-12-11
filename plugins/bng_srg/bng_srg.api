@@ -16,7 +16,7 @@
  * policy above this API.
  */
 
-option version = "1.9.0";
+option version = "1.10.0";
 import "vnet/interface_types.api";
 import "vnet/ethernet/ethernet_types.api";
 import "vnet/ip/ip_types.api";
@@ -74,6 +74,15 @@ define bng_srg_capabilities_get
            when bng_l2tp is not loaded
     @param ra_ether_link - (1.9) bng_srg_ra_config takes ether_link:
            one IPoE subscriber's RA with a prefix of its own (rfc8273)
+    @param rs_punt - (1.10) a copy of a Router Solicitation from a
+           link-local source on a circuit is sent toward bng_punt as
+           its protocol 7, which punts it where the interface is
+           enabled for it: what starts the session of a subscriber
+           that speaks no DHCP. The solicitation is still answered
+           here. False when bng_punt is not loaded
+    @param nd_probe - (1.10) bng_srg_ra_config takes a neighbour probe
+           for an Ethernet link, and bng_srg_unreachable_event reports
+           a subscriber that stopped answering it
 */
 define bng_srg_capabilities_get_reply
 {
@@ -90,6 +99,8 @@ define bng_srg_capabilities_get_reply
   bool ra_l2tp_link;
   bool rs_l2tp_link;
   bool ra_ether_link;
+  bool rs_punt;
+  bool nd_probe;
 };
 
 /** \brief Create or delete a group with its virtual MAC and circuits
@@ -344,6 +355,20 @@ autoreply define bng_srg_nd_enable_disable
            sends nothing until it is deleted or its index is a
            session's again; a caller deletes the RA state before the
            session
+    @param probe_interval - (1.10) seconds between the neighbour
+           probes of an Ethernet link, zero for none: a Neighbor
+           Solicitation for probe_target unicast to client_mac
+           (rfc4861 7.2.2). An interval with no Neighbor Advertisement
+           and no Router Solicitation from the subscriber is a miss.
+           Refused with INVALID_VALUE on any other kind of link, with
+           probe_max_missed zero or with a target that is not
+           link-local. A change of the probe alone restarts no
+           advertisement. Sent only while the link's group is active
+    @param probe_max_missed - (1.10) the misses in a row at which the
+           link is reported by bng_srg_unreachable_event, and again
+           every interval until it answers or is deleted. Nothing is
+           deleted here
+    @param probe_target - (1.10) the subscriber's link-local address
     @param ether_link - (1.9) the link is one IPoE subscriber of the
            circuit with a prefix of its own (rfc8273), named by
            sw_if_index and client_mac with pppoe_session_id zero; a
@@ -391,6 +416,9 @@ autoreply define bng_srg_ra_config
   bool l2tp_link;
   u32 l2tp_session_index;
   bool ether_link;
+  u16 probe_interval;
+  u8 probe_max_missed;
+  vl_api_ip6_address_t probe_target;
 };
 
 /** \brief Count a listener on a circuit: a session whose subscriber
@@ -636,4 +664,43 @@ define bng_srg_local_address_details
   string name[64];
   u32 table_id;
   vl_api_address_t address;
+};
+
+/** \brief Register for unreachable events (1.10)
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param enable_disable - true to register, false to cancel
+    @param pid - the client's process id, echoed in each event
+*/
+autoreply define want_bng_srg_unreachable_events
+{
+  u32 client_index;
+  u32 context;
+  bool enable_disable;
+  u32 pid;
+};
+
+/** \brief An Ethernet link's subscriber missed its probes (1.10)
+    Sent when probe_max_missed probes in a row went unanswered and at
+    every interval after, until the subscriber answers or the link is
+    deleted. The plugin keeps the link and keeps advertising: ending
+    the session is the control plane's.
+    @param client_index - the registered client
+    @param pid - the client's process id
+    @param sw_if_index - the link's circuit
+    @param client_mac - the link's subscriber
+    @param missed - the misses in a row so far
+*/
+define bng_srg_unreachable_event
+{
+  u32 client_index;
+  u32 pid;
+  vl_api_interface_index_t sw_if_index;
+  vl_api_mac_address_t client_mac;
+  u32 missed;
+};
+
+service {
+  rpc want_bng_srg_unreachable_events returns want_bng_srg_unreachable_events_reply
+    events bng_srg_unreachable_event;
 };

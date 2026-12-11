@@ -35,7 +35,7 @@
 #include <bng_punt/bng_punt_shared.h>
 
 #define BNG_PUNT_API_MAJOR 1
-#define BNG_PUNT_API_MINOR 2
+#define BNG_PUNT_API_MINOR 3
 
 /*
  * Per-thread punt state. Single writer: the owning thread. Cache line

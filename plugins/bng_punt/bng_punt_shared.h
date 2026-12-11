@@ -50,9 +50,12 @@
  * Punt protocols. Dense from zero because every per-protocol array in
  * the plugin is indexed by it. This is NOT the CPRi Protocol enum: the
  * driver maps between them (docs/API.md carries the table). ARP and
- * IPv6 ND are absent by design and must never be added: TR-459 6.2.2
- * allows punt or drop per PDR and osvbng chose drop, with on-box
- * responders (up-contract.md audit item 7).
+ * IPv6 ND are answered on the box and never handed to the control
+ * plane to answer: TR-459 6.2.2 allows punt or drop per PDR and osvbng
+ * chose drop, with on-box responders (up-contract.md audit item 7).
+ * The one ND message that is punted is a copy of a Router Solicitation
+ * on an interface enabled for it, as what starts a session (osvbng ADR
+ * 0105); the answer to it is still the box's.
  */
 typedef enum
 {
@@ -69,6 +72,13 @@ typedef enum
    * (an L2TP session terminated here). The data starts at the PPP
    * protocol field and the descriptor names the session. */
   BNG_PUNT_PROTO_PPP = 6,
+  /* (api 1.3) A copy of a Router Solicitation from a link-local
+   * source on an interface enabled for it, from its Ethernet header:
+   * what starts the session of a subscriber that speaks no DHCP
+   * (osvbng ADR 0105). Sent by bng_srg's ND node through
+   * bng-punt-shm-tx, which drops it where the interface is not
+   * enabled. */
+  BNG_PUNT_PROTO_ND_RS = 7,
   BNG_PUNT_N_PROTO,
 } bng_punt_protocol_t;
 

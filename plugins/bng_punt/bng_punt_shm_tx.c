@@ -49,6 +49,8 @@ format_bng_punt_shm_tx_trace (u8 *s, va_list *args)
   _ (PUNTED, punted, INFO, "frames punted")                                   \
   _ (BAD_PROTOCOL, bad_protocol, ERROR, "frames dropped, caller set an "      \
 					"unknown punt protocol")              \
+  _ (RS_NOT_ENABLED, rs_not_enabled, INFO,                                    \
+     "not enabled here: router solicitations")                               \
   foreach_bng_punt_drop_error ("frames")
 
 typedef enum
@@ -76,7 +78,8 @@ VLIB_NODE_FN (bng_punt_shm_tx_node)
 {
   u32 n_left_from, *from, *to_next;
   u32 next_index = BNG_PUNT_SHM_TX_NEXT_DROP;
-  u32 n_bad_protocol = 0, n_result[BNG_PUNT_N_RESULT] = { 0 };
+  u32 n_bad_protocol = 0, n_rs_not_enabled = 0;
+  u32 n_result[BNG_PUNT_N_RESULT] = { 0 };
 
   from = vlib_frame_vector_args (frame);
   n_left_from = frame->n_vectors;
@@ -119,12 +122,19 @@ VLIB_NODE_FN (bng_punt_shm_tx_node)
 	   * ADR 0099 point 1). Read from what the sender already says, so
 	   * no sender passes a class. */
 	  if (proto0 == BNG_PUNT_PROTO_L2GW_TRIGGER ||
+	      proto0 == BNG_PUNT_PROTO_ND_RS ||
 	      (proto0 == BNG_PUNT_PROTO_L2TP &&
 	       kind0 == BNG_PUNT_KIND_L2TP_CIRCUIT))
 	    class0 = BNG_PUNT_CLASS_NEW;
 
 	  if (PREDICT_FALSE (proto0 >= BNG_PUNT_N_PROTO))
 	    n_bad_protocol++;
+	  /* A Router Solicitation's sender, bng_srg, copies every one it
+	   * answers and does not know where this punt is enabled: the
+	   * interface's bit is read here (osvbng ADR 0105). */
+	  else if (proto0 == BNG_PUNT_PROTO_ND_RS &&
+		   !bng_punt_enabled (proto0, sw_if_index0))
+	    n_rs_not_enabled++;
 	  else
 	    {
 	      bng_punt_result_t result0 = bng_punt_entity_to_shm (
@@ -158,6 +168,9 @@ VLIB_NODE_FN (bng_punt_shm_tx_node)
   vlib_node_increment_counter (vm, node->node_index,
 			       BNG_PUNT_SHM_TX_ERROR_BAD_PROTOCOL,
 			       n_bad_protocol);
+  vlib_node_increment_counter (vm, node->node_index,
+			       BNG_PUNT_SHM_TX_ERROR_RS_NOT_ENABLED,
+			       n_rs_not_enabled);
   bng_punt_count_drops (vm, node->node_index,
 			BNG_PUNT_SHM_TX_ERROR_POLICED_CONTINUING, n_result);
 

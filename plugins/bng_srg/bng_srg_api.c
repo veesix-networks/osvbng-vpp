@@ -41,6 +41,8 @@ vl_api_bng_srg_capabilities_get_t_handler (
 		  rmp->ra_l2tp_link = sm->l2tp_cp_encap_node_idx != ~0;
 		  rmp->rs_l2tp_link = sm->l2tp_cp_encap_node_idx != ~0;
 		  rmp->ra_ether_link = true;
+		  rmp->rs_punt = sm->rs_punt_next != ~0;
+		  rmp->nd_probe = true;
 		}));
 }
 
@@ -178,8 +180,85 @@ vl_api_bng_srg_ra_config_t_handler (vl_api_bng_srg_ra_config_t *mp)
   c.is_l2tp = mp->l2tp_link;
   c.l2tp_session_index = ntohl (mp->l2tp_session_index);
   c.is_ether = mp->ether_link;
+  c.probe_interval = ntohs (mp->probe_interval);
+  c.probe_max_missed = mp->probe_max_missed;
+  ip6_address_decode (mp->probe_target, &c.probe_target);
   rv = bng_srg_ra_config (&c, mp->is_add);
   REPLY_MACRO (VL_API_BNG_SRG_RA_CONFIG_REPLY);
+}
+
+static void
+vl_api_want_bng_srg_unreachable_events_t_handler (
+  vl_api_want_bng_srg_unreachable_events_t *mp)
+{
+  bng_srg_main_t *sm = &bng_srg_main;
+  vl_api_want_bng_srg_unreachable_events_reply_t *rmp;
+  bng_srg_event_client_t *c;
+  int rv = 0, found = 0;
+
+  vec_foreach (c, sm->event_clients)
+    if (c->client_index == mp->client_index)
+      {
+	found = 1;
+	if (!mp->enable_disable)
+	  {
+	    vec_del1 (sm->event_clients, c - sm->event_clients);
+	    break;
+	  }
+	c->client_pid = ntohl (mp->pid);
+	break;
+      }
+  if (!found && mp->enable_disable)
+    {
+      bng_srg_event_client_t nc = { .client_index = mp->client_index,
+				    .client_pid = ntohl (mp->pid) };
+      vec_add1 (sm->event_clients, nc);
+    }
+  if (!found && !mp->enable_disable)
+    rv = VNET_API_ERROR_INVALID_REGISTRATION;
+  REPLY_MACRO (VL_API_WANT_BNG_SRG_UNREACHABLE_EVENTS_REPLY);
+}
+
+/*
+ * Called from the RA process, main thread, for a link whose subscriber
+ * missed its probes. A client that went away without cancelling is
+ * forgotten when its registration is gone; a report with nobody
+ * listening is counted, so the condition is visible.
+ */
+void
+bng_srg_send_unreachable_event (const bng_srg_ra_t *ra)
+{
+  bng_srg_main_t *sm = &bng_srg_main;
+  int i = 0, sent = 0;
+
+  while (i < vec_len (sm->event_clients))
+    {
+      bng_srg_event_client_t *c = &sm->event_clients[i];
+      vl_api_registration_t *reg =
+	vl_api_client_index_to_registration (c->client_index);
+      if (!reg)
+	{
+	  vec_del1 (sm->event_clients, i);
+	  continue;
+	}
+      vl_api_bng_srg_unreachable_event_t *mp =
+	vl_msg_api_alloc (sizeof (*mp));
+      clib_memset (mp, 0, sizeof (*mp));
+      mp->_vl_msg_id =
+	htons (VL_API_BNG_SRG_UNREACHABLE_EVENT + sm->msg_id_base);
+      mp->client_index = c->client_index;
+      mp->pid = htonl (c->client_pid);
+      mp->sw_if_index = htonl (ra->sw_if_index);
+      clib_memcpy_fast (mp->client_mac, ra->client_mac, 6);
+      mp->missed = htonl (ra->probe_missed);
+      vl_api_send_msg (reg, (u8 *) mp);
+      sent++;
+      i++;
+    }
+  if (sent)
+    sm->unreachable_events++;
+  else
+    sm->unreachable_unconsumed++;
 }
 
 static void
