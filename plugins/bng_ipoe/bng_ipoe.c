@@ -386,6 +386,102 @@ owner_seed (u32 fib_index, u32 client_ip4, u32 index)
   return client_ip4 ? bng_qos_owner_seed (fib_index, client_ip4) : index;
 }
 
+/*
+ * The groups are interned by name, never freed, as bng_pppoe's are: a
+ * control plane names a few thousand over a VPP's life, and the index
+ * is what the session carries. The first mention, on a session add or
+ * a gate call, creates the group active with no sessions.
+ */
+u16
+bng_ipoe_group_index (const u8 *name)
+{
+  bng_ipoe_main_t *pm = &bng_ipoe_main;
+  uword *p;
+  u16 index;
+  if (!name || !name[0])
+    return BNG_IPOE_NO_GROUP;
+  p = hash_get_mem (pm->group_by_name, name);
+  if (p)
+    return p[0];
+  index = vec_len (pm->group_names);
+  vec_add1 (pm->group_names, format (0, "%s%c", name, 0));
+  hash_set_mem (pm->group_by_name, pm->group_names[index], index);
+  vec_validate_init_empty (pm->sessions_by_group, index, 0);
+  vec_validate_init_empty (pm->activations_by_group, index, 0);
+  vec_validate_init_empty (pm->activated_by_group, index, 0);
+  /* Workers read the bitmap per BFD packet; it grows under the barrier. */
+  vlib_worker_thread_barrier_sync (pm->vlib_main);
+  pm->backup_by_group = clib_bitmap_set (pm->backup_by_group, index, 0);
+  vlib_worker_thread_barrier_release (pm->vlib_main);
+  return index;
+}
+
+const u8 *
+bng_ipoe_group_name (u16 group)
+{
+  bng_ipoe_main_t *pm = &bng_ipoe_main;
+  if (group == BNG_IPOE_NO_GROUP || group >= vec_len (pm->group_names))
+    return (const u8 *) "";
+  return pm->group_names[group];
+}
+
+static void
+group_count (u16 group, int delta)
+{
+  bng_ipoe_main_t *pm = &bng_ipoe_main;
+  if (group != BNG_IPOE_NO_GROUP)
+    pm->sessions_by_group[group] += delta;
+}
+
+/* The index is a u16 with one value meaning none: a name that would
+ * be the 65,535th is refused where it is first given, before it is
+ * interned. */
+static int
+group_table_full (const u8 *name)
+{
+  bng_ipoe_main_t *pm = &bng_ipoe_main;
+  return name[0] && vec_len (pm->group_names) >= BNG_IPOE_NO_GROUP &&
+	 !hash_get_mem (pm->group_by_name, name);
+}
+
+/*
+ * The gate (osvbng ADR 0109 point 4; TR-459 4.4.1): a session of a
+ * backup group sends no BFD, counts no Detection Time and raises no
+ * event, and BFD arriving for it is dropped. Setting the state a group
+ * already has changes nothing, so a control plane re-applies it
+ * freely. A group leaving backup resumes its sessions: the activation
+ * is counted here and each session catches up with it where it is next
+ * touched (bng_ipoe_bfd.c), so nothing is walked and no packet can find
+ * the gate open ahead of the session's resume.
+ */
+int
+bng_ipoe_group_set_backup (const u8 *name, u8 backup)
+{
+  bng_ipoe_main_t *pm = &bng_ipoe_main;
+  u16 group;
+  int was_backup;
+
+  if (group_table_full (name))
+    return VNET_API_ERROR_LIMIT_EXCEEDED;
+  group = bng_ipoe_group_index (name);
+  if (group == BNG_IPOE_NO_GROUP)
+    return VNET_API_ERROR_INVALID_VALUE;
+  was_backup = clib_bitmap_get (pm->backup_by_group, group);
+  if (was_backup == (backup != 0))
+    return 0;
+  if (!backup)
+    {
+      pm->activations_by_group[group]++;
+      pm->activated_by_group[group] = vlib_time_now (pm->vlib_main);
+    }
+  /* Binapi handlers hold the barrier already, the CLI does not: one
+   * shot configuration, never per packet. */
+  vlib_worker_thread_barrier_sync (pm->vlib_main);
+  pm->backup_by_group = clib_bitmap_set (pm->backup_by_group, group, backup != 0);
+  vlib_worker_thread_barrier_release (pm->vlib_main);
+  return 0;
+}
+
 /* The stored list becomes want; the routes the two lists disagree on
  * leave or arrive, the rest are untouched. */
 static void
@@ -592,6 +688,10 @@ bng_ipoe_session_add (bng_ipoe_session_args_t *a, u32 *session_index)
   index = found4 != ~0 ? found4 : found6;
   if (index == ~0 && pool_elts (pm->sessions) >= pm->max_sessions)
     return VNET_API_ERROR_LIMIT_EXCEEDED;
+  if ((rv = bng_ipoe_bfd_args_check (a, index)))
+    return rv;
+  if (group_table_full (a->group))
+    return VNET_API_ERROR_LIMIT_EXCEEDED;
 
   /* The session line as this add describes it; zeroed first, as the
    * pool's zeroed get, so an unchanged session compares equal. */
@@ -616,6 +716,16 @@ bng_ipoe_session_add (bng_ipoe_session_args_t *a, u32 *session_index)
    */
   want.tx_sw_if_index =
     vnet_get_sup_hw_interface (vnm, a->encap_sw_if_index)->sw_if_index;
+  /* What bng-ipoe-input reads of the session's BFD (osvbng ADR 0109
+   * point 2); the state itself is bng_ipoe_bfd_set's, once the line
+   * is settled. */
+  want.bfd_index = BNG_IPOE_NO_BFD;
+  want.group = bng_ipoe_group_index (a->group);
+  if (a->bfd.enabled)
+    {
+      want.flags |= BNG_IPOE_F_BFD;
+      want.bfd_local_ip4 = a->bfd.local_ip4.as_u32;
+    }
 
   if (framed_held_elsewhere (&want, index, a->framed_routes))
     return VNET_API_ERROR_ENTRY_ALREADY_EXISTS;
@@ -695,10 +805,19 @@ bng_ipoe_session_add (bng_ipoe_session_args_t *a, u32 *session_index)
       {
 	u32 gone[2] = { sess->policer[0], sess->policer[1] };
 	u32 gone_sched = sess->scheduler;
-	bng_ipoe_session_t same = want;
+	bng_ipoe_session_t same;
+	/* The BFD state is the session's own object too, kept by index
+	 * across the upsert and changed in place by bng_ipoe_bfd_set. */
+	want.bfd_index = sess->bfd_index;
+	group_count (sess->group, -1);
+	group_count (want.group, 1);
+	same = want;
 	same.policer[0] = gone[0];
 	same.policer[1] = gone[1];
 	same.scheduler = gone_sched;
+	same.flags = sess->flags;
+	same.group = sess->group;
+	same.bfd_local_ip4 = sess->bfd_local_ip4;
 	if (memcmp (sess, &same, sizeof (same)))
 	  {
 	    /* The tables or the addresses moved: every route is re-made
@@ -711,12 +830,18 @@ bng_ipoe_session_add (bng_ipoe_session_args_t *a, u32 *session_index)
 	else
 	  {
 	    /* A policer or a scheduler joining or leaving touches no
-	     * route. */
+	     * route, nor does the group or BFD. */
 	    sess->policer[0] = want.policer[0];
 	    sess->policer[1] = want.policer[1];
 	    sess->scheduler = want.scheduler;
+	    sess->flags = want.flags;
+	    sess->group = want.group;
+	    sess->bfd_local_ip4 = want.bfd_local_ip4;
 	    framed_set (sess, index, a->framed_routes);
 	  }
+	bng_ipoe_bfd_set (index, &a->bfd);
+	if (sess->client_ip4)
+	  bng_ipoe_bfd_stint_end (sess->encap_sw_if_index, sess->client_ip4);
 	for (int d = 0; d < 2; d++)
 	  if (gone[d] != want.policer[d])
 	    bng_qos_free_of (pm->qos, gone[d]);
@@ -778,6 +903,14 @@ bng_ipoe_session_add (bng_ipoe_session_args_t *a, u32 *session_index)
     }
   clib_memcpy_fast (sess, &want, sizeof (want));
   framed_store (index, a->framed_routes);
+  vlib_validate_simple_counter (&pm->probe_counters, index);
+  vlib_zero_simple_counter (&pm->probe_counters, index);
+  group_count (sess->group, 1);
+  bng_ipoe_bfd_set (index, &a->bfd);
+  /* The subscriber is back: its last session's AdminDown notice, if
+   * one is still running, ends here (osvbng ADR 0109 point 6). */
+  if (sess->client_ip4)
+    bng_ipoe_bfd_stint_end (sess->encap_sw_if_index, sess->client_ip4);
 
   session_link (sess, index);
   *session_index = index;
@@ -808,6 +941,11 @@ bng_ipoe_session_del (u32 encap_sw_if_index, ip4_address_t client_ip4,
   sess = pool_elt_at_index (pm->sessions, index);
   session_unlink (sess, index);
   framed_store (index, NULL);
+  /* The BFD state goes with the session; a gateway that is listening
+   * is told AdminDown from a record of its own (osvbng ADR 0109 point
+   * 6). */
+  bng_ipoe_bfd_del (index);
+  group_count (sess->group, -1);
   bng_qos_free_of (pm->qos, sess->policer[BNG_QOS_UP]);
   bng_qos_free_of (pm->qos, sess->policer[BNG_QOS_DOWN]);
   bng_qos_sched_free_of (pm->qos, sess->scheduler);
@@ -910,6 +1048,14 @@ format_bng_ipoe_session (u8 *s, va_list *args)
   s = format (s, "\n    rx6 %lu packets %lu bytes, tx6 %lu packets %lu bytes",
 	      rx6.packets, rx6.bytes, tx6.packets, tx6.bytes);
   s = format (s, "\n    owner thread %u", sess->owner);
+  if (sess->group != BNG_IPOE_NO_GROUP)
+    s = format (s, "\n    group %s%s", bng_ipoe_group_name (sess->group),
+		bng_ipoe_group_is_backup (sess->group) ? " backup" : "");
+  if (sess->bfd_index != BNG_IPOE_NO_BFD)
+    s = format (s, "\n    %U", format_bng_ipoe_bfd, index);
+  if (sess->client_ip4)
+    s = format (s, "\n    probes reflected %lu",
+		vlib_get_simple_counter (&pm->probe_counters, index));
   for (int d = 0; d < 2; d++)
     {
       const bng_qos_policer_cfg_t *c =
@@ -986,6 +1132,38 @@ VLIB_CLI_COMMAND (show_bng_ipoe_interfaces_command, static) = {
   .function = show_bng_ipoe_interfaces_fn,
 };
 
+/* Every group named so far with its gate and session count, in
+ * bng_pppoe's form, then what BFD has done across all sessions. */
+static clib_error_t *
+show_bng_ipoe_groups_fn (vlib_main_t *vm, unformat_input_t *input,
+			 vlib_cli_command_t *cmd)
+{
+  bng_ipoe_main_t *pm = &bng_ipoe_main;
+
+  for (u32 i = 0; i < vec_len (pm->group_names); i++)
+    vlib_cli_output (vm, "%s %s, %u sessions", pm->group_names[i],
+		     clib_bitmap_get (pm->backup_by_group, i) ? "backup" :
+								"active",
+		     pm->sessions_by_group[i]);
+  if (!vec_len (pm->group_names))
+    vlib_cli_output (vm, "no group named");
+  vlib_cli_output (vm,
+		   "bfd: %u sessions, %u up, %u timers, events %lu sent %lu unconsumed, "
+		   "admin-down notices %lu started %u running %lu refused, "
+		   "no buffer %lu",
+		   pool_elts (pm->bfds), pm->bfd_up, pm->bfd_timers, pm->bfd_events_sent,
+		   pm->bfd_events_unconsumed, pm->bfd_stints_started,
+		   pool_elts (pm->bfd_stints), pm->bfd_stints_refused,
+		   pm->bfd_no_buffer);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (show_bng_ipoe_groups_command, static) = {
+  .path = "show bng_ipoe groups",
+  .short_help = "show bng_ipoe groups",
+  .function = show_bng_ipoe_groups_fn,
+};
+
 /*
  * The CLI mirrors the binapi so a session can be programmed by hand on
  * the perf rig, where no control plane runs (perf/README.md), and
@@ -1001,13 +1179,34 @@ bng_ipoe_session_command_fn (vlib_main_t *vm, unformat_input_t *input,
   ip_prefix_t framed_ip;
   fib_prefix_t framed;
   u32 tmp, tmp2, index;
+  u8 *group = 0;
   int is_del = 0, rv;
 
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
+      /* BFD at the defaults of osvbng ADR 0109 point 5 unless bfd-timers
+       * follows; the binapi takes every field. */
+      if (unformat (input, "bfd-timers %u %u %u", &a.bfd.desired_min_tx_ms,
+		    &a.bfd.required_min_rx_ms, &tmp))
+	a.bfd.detect_mult = tmp;
+      else if (unformat (input, "bfd %u %U", &a.bfd.local_discr,
+			 unformat_ip4_address, &a.bfd.local_ip4))
+	{
+	  a.bfd.enabled = 1;
+	  if (!a.bfd.detect_mult)
+	    {
+	      a.bfd.desired_min_tx_ms = a.bfd.required_min_rx_ms = 1000;
+	      a.bfd.detect_mult = 3;
+	    }
+	}
+      else if (unformat (input, "group %s", &group))
+	{
+	  bng_ipoe_name_terminate (a.group, group, sizeof (a.group));
+	  vec_free (group);
+	}
       /* "delegated-prefix" before "del": unformat matches a prefix. */
-      if (unformat (input, "delegated-prefix %U/%u", unformat_ip6_address,
-		    &a.delegated_prefix, &tmp))
+      else if (unformat (input, "delegated-prefix %U/%u", unformat_ip6_address,
+			 &a.delegated_prefix, &tmp))
 	a.delegated_len = tmp;
       else if (unformat (input, "del"))
 	is_del = 1;
@@ -1119,8 +1318,44 @@ VLIB_CLI_COMMAND (bng_ipoe_session_command, static) = {
 		"[framed-route <prefix>/<len>]... "
 		"[up-policer <cir-kbps> <pir-kbps> <cb> <eb>] "
 		"[down-policer <cir-kbps> <pir-kbps> <cb> <eb>] "
-		"[down-scheduler <rate-kbps> <burst> <limit>]",
+		"[down-scheduler <rate-kbps> <burst> <limit>] [group <name>] "
+		"[bfd <discriminator> <local-ip4>] "
+		"[bfd-timers <tx-ms> <rx-ms> <mult>]",
   .function = bng_ipoe_session_command_fn,
+};
+
+static clib_error_t *
+bng_ipoe_group_command_fn (vlib_main_t *vm, unformat_input_t *input,
+			   vlib_cli_command_t *cmd)
+{
+  u8 *name = 0;
+  int backup = 1, rv;
+
+  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (input, "active"))
+	backup = 0;
+      else if (unformat (input, "backup"))
+	backup = 1;
+      else if (unformat (input, "%s", &name))
+	;
+      else
+	return clib_error_return (0, "parse error: '%U'",
+				  format_unformat_error, input);
+    }
+  if (!name)
+    return clib_error_return (0, "group name required");
+  rv = bng_ipoe_group_set_backup (name, backup);
+  vec_free (name);
+  if (rv)
+    return clib_error_return (0, "bng_ipoe: %U", format_vnet_api_errno, rv);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (bng_ipoe_group_command, static) = {
+  .path = "bng_ipoe group",
+  .short_help = "bng_ipoe group <name> [backup|active]",
+  .function = bng_ipoe_group_command_fn,
 };
 
 static clib_error_t *
@@ -1163,6 +1398,8 @@ bng_ipoe_config (vlib_main_t *vm, unformat_input_t *input)
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
       if (unformat (input, "max-sessions %u", &pm->max_sessions))
+	;
+      else if (unformat (input, "bfd-max-stints %u", &pm->bfd_max_stints))
 	;
       else
 	return clib_error_return (0, "unknown input '%U'",
@@ -1208,6 +1445,8 @@ bng_ipoe_init (vlib_main_t *vm)
    * says. */
   pm->qos = bng_qos_get_main ();
   pm->punt_dhcp_next = ~0;
+  pm->group_by_name = hash_create_string (0, sizeof (uword));
+  bng_ipoe_bfd_init (vm);
   vlib_log_notice (pm->log_class, "ready: up to %u sessions, qos %s",
 		   pm->max_sessions, pm->qos ? "loaded" : "absent");
   return 0;
@@ -1226,6 +1465,8 @@ bng_ipoe_main_loop_enter (vlib_main_t *vm)
   pm->fq_input6 = vlib_frame_queue_main_init (bng_ipoe_input6_node.index, 0);
   pm->fq_encap4 = vlib_frame_queue_main_init (bng_ipoe_encap4_node.index, 0);
   pm->fq_encap6 = vlib_frame_queue_main_init (bng_ipoe_encap6_node.index, 0);
+  /* The workers' queue to the main thread's BFD node (bng_ipoe_bfd.h). */
+  pm->bfd_fq = vlib_frame_queue_main_init (bng_ipoe_bfd_main_node.index, 0);
   /* bng_punt has registered its nodes by now, if it is loaded: the
    * arc a subscriber's DHCPv4 message takes to the control plane
    * whatever its destination (bng_ipoe_input.c). */

@@ -51,3 +51,15 @@ node, then the plugin's own counters so the mix is explicit (a
 "punting" number where most frames actually took the ring-full shed
 path says so instead of pretending to be a punt cost). Scenario
 details live as comments in punt-baseline.sh.
+
+## The one scenario that judges
+
+`ipoe-bfd-check.sh` is not a measurement. The plugins have no unit
+harness, so bng_ipoe's BFD state machine, its discards, its timers,
+the backup gate and the binapi are exercised here case by case:
+hand-built packets into pg0, the answers read from a capture of what
+leaves it. Each case prints `ok` or `FAIL`, the last line counts them
+and the run fails on any. `WORKERS=2` runs the same cases with the
+receiving nodes on a worker and the state machine on the main thread.
+`ipoe-bfd-baseline.sh` is the measurement beside it: 10,000 sessions
+Up at one second (`SESSIONS_MANY` for another count).

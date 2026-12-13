@@ -46,6 +46,8 @@ vl_api_bng_ipoe_capabilities_get_t_handler (
 		  rmp->qos_scheduler = pm->qos != 0;
 		  rmp->qos_hierarchy = pm->qos != 0;
 		  rmp->owner_by_address = pm->qos != 0;
+		  rmp->group_gate = true;
+		  rmp->bfd = true;
 		}));
 }
 
@@ -89,6 +91,13 @@ vl_api_bng_ipoe_session_add_t_handler (vl_api_bng_ipoe_session_add_t *mp)
   bng_qos_policer_decode (&mp->up_policer, &a.policer[BNG_QOS_UP]);
   bng_qos_policer_decode (&mp->down_policer, &a.policer[BNG_QOS_DOWN]);
   bng_qos_sched_decode (&mp->down_scheduler, &a.scheduler);
+  bng_ipoe_name_terminate (a.group, mp->group, sizeof (a.group));
+  a.bfd.enabled = mp->bfd_enabled;
+  a.bfd.local_discr = ntohl (mp->bfd_local_discriminator);
+  ip4_address_decode (mp->bfd_local_ip4, &a.bfd.local_ip4);
+  a.bfd.desired_min_tx_ms = ntohl (mp->bfd_desired_min_tx_ms);
+  a.bfd.required_min_rx_ms = ntohl (mp->bfd_required_min_rx_ms);
+  a.bfd.detect_mult = mp->bfd_detect_mult;
 
   rv = bng_ipoe_session_add (&a, &index);
   vec_free (a.framed_routes);
@@ -174,6 +183,7 @@ send_session_details (vl_api_registration_t *reg, u32 context, u32 index)
   vl_api_bng_ipoe_session_details_t *rmp =
     vl_msg_api_alloc (sizeof (*rmp) + n_framed * sizeof (vl_api_prefix_t));
   vlib_counter_t rx, tx, rx6, tx6;
+  bng_ipoe_bfd_info_t bfd;
   u16 outer, inner, tpid;
   fib_protocol_t proto = sess->client_ip4 ? FIB_PROTOCOL_IP4 : FIB_PROTOCOL_IP6;
   u32 fib_index = sess->client_ip4 ? sess->fib_index : sess->fib_index6;
@@ -223,7 +233,151 @@ send_session_details (vl_api_registration_t *reg, u32 context, u32 index)
   bng_qos_sched_encode (pm->qos, sess->scheduler, &rmp->down_scheduler);
   bng_qos_sched_counters_encode (pm->qos, sess->scheduler,
 				 &rmp->down_sched_counters);
+  clib_strncpy ((char *) rmp->group, (char *) bng_ipoe_group_name (sess->group),
+		sizeof (rmp->group) - 1);
+  bng_ipoe_bfd_info (index, &bfd);
+  rmp->bfd_enabled = bfd.enabled;
+  rmp->bfd_local_discriminator = htonl (bfd.local_discr);
+  rmp->bfd_remote_discriminator = htonl (bfd.remote_discr);
+  clib_memcpy_fast (rmp->bfd_local_ip4, &sess->bfd_local_ip4, 4);
+  rmp->bfd_state = bfd.state;
+  rmp->bfd_remote_state = bfd.remote_state;
+  rmp->bfd_local_diag = bfd.local_diag;
+  rmp->bfd_remote_diag = bfd.remote_diag;
+  rmp->bfd_desired_min_tx_ms = htonl (bfd.desired_min_tx_ms);
+  rmp->bfd_required_min_rx_ms = htonl (bfd.required_min_rx_ms);
+  rmp->bfd_detect_mult = bfd.detect_mult;
+  rmp->bfd_remote_detect_mult = bfd.remote_detect_mult;
+  rmp->bfd_tx_interval_us = htonl (bfd.tx_interval_us);
+  rmp->bfd_detection_time_us = htonl (bfd.detection_time_us);
+  rmp->bfd_last_change_seconds_ago = htonl (bfd.last_change_seconds_ago);
+  rmp->bfd_rx_packets = clib_host_to_net_u64 (bfd.rx_packets);
+  rmp->bfd_tx_packets = clib_host_to_net_u64 (bfd.tx_packets);
+  rmp->bfd_rx_dropped = clib_host_to_net_u64 (bfd.rx_dropped);
+  rmp->bfd_down_count = htonl (bfd.down_count);
+  rmp->probe_reflected_packets = clib_host_to_net_u64 (
+    vlib_get_simple_counter (&pm->probe_counters, index));
   vl_api_send_msg (reg, (u8 *) rmp);
+}
+
+static void
+vl_api_bng_ipoe_group_set_backup_t_handler (
+  vl_api_bng_ipoe_group_set_backup_t *mp)
+{
+  bng_ipoe_main_t *pm = &bng_ipoe_main;
+  vl_api_bng_ipoe_group_set_backup_reply_t *rmp;
+  u8 group[BNG_IPOE_GROUP_NAME_LEN];
+  int rv;
+
+  bng_ipoe_name_terminate (group, mp->group, sizeof (group));
+  rv = bng_ipoe_group_set_backup (group, mp->backup);
+  REPLY_MACRO (VL_API_BNG_IPOE_GROUP_SET_BACKUP_REPLY);
+}
+
+/* Every group named so far with its gate as the workers read it and
+ * its session count, what `show bng_ipoe groups` prints. */
+static void
+vl_api_bng_ipoe_group_dump_t_handler (vl_api_bng_ipoe_group_dump_t *mp)
+{
+  bng_ipoe_main_t *pm = &bng_ipoe_main;
+  vl_api_registration_t *reg =
+    vl_api_client_index_to_registration (mp->client_index);
+  if (!reg)
+    return;
+  for (u32 i = 0; i < vec_len (pm->group_names); i++)
+    {
+      vl_api_bng_ipoe_group_details_t *rmp = vl_msg_api_alloc (sizeof (*rmp));
+      clib_memset (rmp, 0, sizeof (*rmp));
+      rmp->_vl_msg_id = htons (VL_API_BNG_IPOE_GROUP_DETAILS + pm->msg_id_base);
+      rmp->context = mp->context;
+      clib_strncpy ((char *) rmp->group, (char *) pm->group_names[i],
+		    sizeof (rmp->group) - 1);
+      rmp->backup = clib_bitmap_get (pm->backup_by_group, i) ? true : false;
+      rmp->sessions = htonl (pm->sessions_by_group[i]);
+      vl_api_send_msg (reg, (u8 *) rmp);
+    }
+}
+
+static void
+vl_api_want_bng_ipoe_bfd_events_t_handler (vl_api_want_bng_ipoe_bfd_events_t *mp)
+{
+  bng_ipoe_main_t *pm = &bng_ipoe_main;
+  vl_api_want_bng_ipoe_bfd_events_reply_t *rmp;
+  bng_ipoe_event_client_t *c;
+  int rv = 0, found = 0;
+
+  vec_foreach (c, pm->bfd_event_clients)
+    if (c->client_index == mp->client_index)
+      {
+	found = 1;
+	if (!mp->enable_disable)
+	  {
+	    vec_del1 (pm->bfd_event_clients, c - pm->bfd_event_clients);
+	    break;
+	  }
+	c->client_pid = ntohl (mp->pid);
+	break;
+      }
+  if (!found && mp->enable_disable)
+    {
+      bng_ipoe_event_client_t nc = { .client_index = mp->client_index,
+				     .client_pid = ntohl (mp->pid) };
+      vec_add1 (pm->bfd_event_clients, nc);
+    }
+  if (!found && !mp->enable_disable)
+    rv = VNET_API_ERROR_INVALID_REGISTRATION;
+  REPLY_MACRO (VL_API_WANT_BNG_IPOE_BFD_EVENTS_REPLY);
+}
+
+/*
+ * A change of a session's BFD state, from the state machine on the
+ * main thread, which never calls this for a session of a backup group.
+ * The UP reports the fact and the control plane decides what a Down
+ * means (osvbng ADR 0109 point 7). A client that went away without
+ * cancelling is forgotten when its registration is gone; an event with
+ * nobody listening is counted so the condition is visible.
+ */
+void
+bng_ipoe_bfd_send_event (u32 session_index, u8 previous_state)
+{
+  bng_ipoe_main_t *pm = &bng_ipoe_main;
+  bng_ipoe_session_t *sess = pool_elt_at_index (pm->sessions, session_index);
+  bng_ipoe_bfd_info_t bfd;
+  int i = 0, sent = 0;
+
+  bng_ipoe_bfd_info (session_index, &bfd);
+  while (i < vec_len (pm->bfd_event_clients))
+    {
+      bng_ipoe_event_client_t *c = &pm->bfd_event_clients[i];
+      vl_api_registration_t *reg =
+	vl_api_client_index_to_registration (c->client_index);
+      if (!reg)
+	{
+	  vec_del1 (pm->bfd_event_clients, i);
+	  continue;
+	}
+      vl_api_bng_ipoe_bfd_event_t *mp = vl_msg_api_alloc (sizeof (*mp));
+      clib_memset (mp, 0, sizeof (*mp));
+      mp->_vl_msg_id = htons (VL_API_BNG_IPOE_BFD_EVENT + pm->msg_id_base);
+      mp->client_index = c->client_index;
+      mp->pid = htonl (c->client_pid);
+      mp->session_index = htonl (session_index);
+      mp->encap_sw_if_index = htonl (sess->encap_sw_if_index);
+      clib_memcpy_fast (mp->client_ip4, &sess->client_ip4, 4);
+      clib_memcpy_fast (mp->client_mac, sess->rewrite, 6);
+      mp->state = bfd.state;
+      mp->previous_state = previous_state;
+      mp->local_diag = bfd.local_diag;
+      mp->remote_diag = bfd.remote_diag;
+      mp->remote_state = bfd.remote_state;
+      vl_api_send_msg (reg, (u8 *) mp);
+      sent++;
+      i++;
+    }
+  if (sent)
+    pm->bfd_events_sent++;
+  else
+    pm->bfd_events_unconsumed++;
 }
 
 static void

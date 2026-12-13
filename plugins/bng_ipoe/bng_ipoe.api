@@ -13,9 +13,15 @@
  * downstream frame is sourced from and the tags it carries. The plugin
  * forwards and counts; it learns nothing from the wire (up-contract.md:
  * the session is the neighbour entry) and ends nothing on its own.
+ *
+ * From 1.10 a session can hold a single-hop BFD session with its
+ * subscriber (rfc5880, rfc5881; osvbng ADR 0109), run here as the
+ * Passive end: the plugin answers a gateway that speaks first, reports
+ * every change of the session's state as an event and shows the state
+ * in the dump. What a Down means is the control plane's to decide.
  */
 
-option version = "1.9.0";
+option version = "1.10.0";
 import "vnet/interface_types.api";
 import "vnet/ethernet/ethernet_types.api";
 import "vnet/ip/ip_types.api";
@@ -84,6 +90,14 @@ define bng_ipoe_capabilities_get
            as before; a re-add that gives a session its IPv4 address
            moves it, with its scheduler, to the address's owner. False
            when bng_qos is not loaded
+    @param group_gate - (1.10) a session names its group at the add and
+           bng_ipoe_group_set_backup marks a group backup or active:
+           what the plugin originates for a session (BFD) is held while
+           its group is backup (TR-459 4.4.1)
+    @param bfd - (1.10) the add takes a BFD session for the subscriber
+           (the bfd_ fields of bng_ipoe_session_add), run by the plugin
+           as the Passive end of rfc5880 6.1, with
+           want_bng_ipoe_bfd_events and the bfd_ fields of the dump
 */
 define bng_ipoe_capabilities_get_reply
 {
@@ -101,6 +115,8 @@ define bng_ipoe_capabilities_get_reply
   bool qos_scheduler;
   bool qos_hierarchy;
   bool owner_by_address;
+  bool group_gate;
+  bool bfd;
 };
 
 /** \brief Program one IPoE session, or change one in place
@@ -178,6 +194,45 @@ define bng_ipoe_capabilities_get_reply
            zero rate, burst, limit or target, a target at or above the
            interval, an overhead or MPU outside bng_qos_types.api's
            range; FEATURE_DISABLED without the bng_qos plugin
+    @param group - (1.10) the session's group (TR-459 4.4.3), the unit
+           bng_ipoe_group_set_backup works on; empty for a session in
+           no group, which the gate never holds. A group not yet named
+           is created active. Nothing here ties the name to another
+           plugin's groups: the control plane keeps them in step
+    @param bfd_enabled - (1.10) the session holds a single-hop BFD
+           session with the subscriber (rfc5880, rfc5881), IPv4,
+           Asynchronous mode, no authentication, this end Passive
+           (rfc5880 6.1): nothing is sent until a valid BFD Control
+           packet from client_ip4 to bfd_local_ip4 on UDP 3784 has
+           named the subscriber's discriminator, and no packet creates
+           a session. The fields below are read only when this is
+           true. A re-add is the session's new shape: identical, the
+           BFD session runs on untouched; with other intervals, a Poll
+           Sequence (rfc5880 6.8.3); with another multiplier, the next
+           packet carries it; with another discriminator or local
+           address, the BFD session starts again from Down; with
+           bfd_enabled false, its state is removed. Refused with
+           INVALID_VALUE, nothing changed: a zero discriminator, a zero
+           local address, no client_ip4, a zero multiplier, an interval
+           under 1000 ms or over 4294967 ms (the packet carries
+           microseconds in 32 bits). A discriminator another session
+           holds refuses with ENTRY_ALREADY_EXISTS. When a session
+           whose subscriber has been heard is deleted, AdminDown with
+           Diag 7 is sent three times a second apart (rfc5880 6.8.16)
+           unless the subscriber is added again first
+    @param bfd_local_discriminator - (1.10) bfd.LocalDiscr, nonzero,
+           unique among the sessions of this instance (rfc5880 6.8.1),
+           chosen by the control plane and the same on every member of
+           the session's group, so a member that becomes active answers
+           as the session the subscriber knows. The UDP source port is
+           49152 plus this value modulo 16384 (rfc5881 section 4)
+    @param bfd_local_ip4 - (1.10) the address the subscriber sends BFD
+           to and is answered from, its gateway address
+    @param bfd_desired_min_tx_ms - (1.10) bfd.DesiredMinTxInterval in
+           milliseconds, at least 1000
+    @param bfd_required_min_rx_ms - (1.10) bfd.RequiredMinRxInterval in
+           milliseconds, at least 1000
+    @param bfd_detect_mult - (1.10) bfd.DetectMult, nonzero
 */
 define bng_ipoe_session_add
 {
@@ -199,6 +254,13 @@ define bng_ipoe_session_add
   vl_api_bng_qos_policer_t up_policer;
   vl_api_bng_qos_policer_t down_policer;
   vl_api_bng_qos_scheduler_t down_scheduler;
+  string group[64];
+  bool bfd_enabled;
+  u32 bfd_local_discriminator;
+  vl_api_ip4_address_t bfd_local_ip4;
+  u32 bfd_desired_min_tx_ms;
+  u32 bfd_required_min_rx_ms;
+  u8 bfd_detect_mult;
   u8 n_framed_routes;
   vl_api_prefix_t framed_routes[n_framed_routes];
 };
@@ -238,6 +300,60 @@ autoreply define bng_ipoe_session_del
   vl_api_ip4_address_t client_ip4;
   vl_api_ip6_address_t client_ip6;
   vl_api_ip6_prefix_t delegated_prefix;
+};
+
+/** \brief Mark a group backup or active (TR-459 4.4.1; 1.10)
+    For a session of a backup group the plugin sends no BFD, counts no
+    Detection Time and raises no event, and BFD arriving for it is
+    dropped and counted; its counters stay. A group leaving backup
+    resumes its sessions: each sends nothing until its subscriber is
+    heard, and the first valid packet that carries the session's
+    discriminator in Your Discriminator with the state Up is taken as
+    the session being Up, answered at once, for one Detection Time of
+    the session's own (the multiplier times the Required Min RX
+    Interval) after the activation; any other first packet finds the
+    session Down (osvbng ADR 0109 point 4). Setting the state a group
+    has changes nothing, so a control plane re-applies the gate freely.
+    A group not yet named is created active by this call; an empty name
+    is refused with INVALID_VALUE. Which groups are backup is policy
+    above this API.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param backup - true to mark, false to clear
+    @param group - the group, as sessions name it
+*/
+autoreply define bng_ipoe_group_set_backup
+{
+  u32 client_index;
+  u32 context;
+  bool backup;
+  string group[64];
+};
+
+/** \brief Dump every group named so far, one details each (1.10)
+    What `show bng_ipoe groups` prints, for a control plane that
+    restarted.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define bng_ipoe_group_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief One group
+    @param context - sender context, to match reply w/ request
+    @param group - the group
+    @param backup - the gate as the workers read it
+    @param sessions - sessions naming the group
+*/
+define bng_ipoe_group_details
+{
+  u32 context;
+  string group[64];
+  bool backup;
+  u32 sessions;
 };
 
 /** \brief Run the anti-spoof input nodes on an interface
@@ -339,6 +455,44 @@ define bng_ipoe_session_dump
            mode NONE for none
     @param down_sched_counters - its four classes' counters, as the
            owner wrote them; zero without a scheduler
+    @param group - (1.10) the session's group as given, empty for none
+    @param bfd_enabled - (1.10) the session holds a BFD session; the
+           bfd_ fields below are zero without one
+    @param bfd_local_discriminator - bfd.LocalDiscr as given
+    @param bfd_remote_discriminator - bfd.RemoteDiscr, zero until the
+           subscriber is heard and again after a Detection Time
+           without it (rfc5880 6.8.1)
+    @param bfd_local_ip4 - the answering address as given
+    @param bfd_state - bfd.SessionState, rfc5880 4.1's numbers
+           (1 Down, 2 Init, 3 Up); on a member whose group is backup,
+           what the session held when it stopped running there, Down
+           once it has been set back
+    @param bfd_remote_state - the State of the last packet received
+    @param bfd_local_diag - bfd.LocalDiag, rfc5880 4.1's numbers
+    @param bfd_remote_diag - the Diag of the last packet received
+    @param bfd_desired_min_tx_ms - bfd.DesiredMinTxInterval as given
+    @param bfd_required_min_rx_ms - bfd.RequiredMinRxInterval as given
+    @param bfd_detect_mult - bfd.DetectMult as given
+    @param bfd_remote_detect_mult - the Detect Mult last received
+    @param bfd_tx_interval_us - the negotiated transmit interval in use
+           (rfc5880 6.8.7), before jitter; zero while the subscriber
+           is not heard
+    @param bfd_detection_time_us - the Detection Time in use (rfc5880
+           6.8.4); zero while the subscriber is not heard
+    @param bfd_last_change_seconds_ago - since bfd.SessionState last
+           changed, or since the BFD session was made
+    @param bfd_rx_packets - BFD Control packets received and not
+           discarded, all threads
+    @param bfd_tx_packets - BFD Control packets sent
+    @param bfd_rx_dropped - BFD Control packets discarded for any
+           reason (the node counters of bng-ipoe-bfd say which)
+    @param bfd_down_count - times the session left Up
+    @param probe_reflected_packets - (1.10) packets the subscriber sent
+           to its own client_ip4 on UDP 3785 (an rfc9747 Unaffiliated
+           BFD Echo, the health check of
+           draft-patterson-intarea-ipoe-health), forwarded back to it
+           as any packet is and counted on the way, with or without
+           BFD on the session
     @param n_framed_routes - (1.4) how many framed routes follow
     @param framed_routes - the framed routes as given at the add
 */
@@ -374,6 +528,84 @@ define bng_ipoe_session_details
   u16 owner_thread;
   vl_api_bng_qos_scheduler_t down_scheduler;
   vl_api_bng_qos_scheduler_counters_t down_sched_counters;
+  string group[64];
+  bool bfd_enabled;
+  u32 bfd_local_discriminator;
+  u32 bfd_remote_discriminator;
+  vl_api_ip4_address_t bfd_local_ip4;
+  u8 bfd_state;
+  u8 bfd_remote_state;
+  u8 bfd_local_diag;
+  u8 bfd_remote_diag;
+  u32 bfd_desired_min_tx_ms;
+  u32 bfd_required_min_rx_ms;
+  u8 bfd_detect_mult;
+  u8 bfd_remote_detect_mult;
+  u32 bfd_tx_interval_us;
+  u32 bfd_detection_time_us;
+  u32 bfd_last_change_seconds_ago;
+  u64 bfd_rx_packets;
+  u64 bfd_tx_packets;
+  u64 bfd_rx_dropped;
+  u32 bfd_down_count;
+  u64 probe_reflected_packets;
   u8 n_framed_routes;
   vl_api_prefix_t framed_routes[n_framed_routes];
+};
+
+/** \brief Register for BFD events (1.10)
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param enable_disable - true to register, false to cancel
+    @param pid - sender's pid, echoed in every event
+*/
+autoreply define want_bng_ipoe_bfd_events
+{
+  u32 client_index;
+  u32 context;
+  bool enable_disable;
+  u32 pid;
+};
+
+/** \brief A session's BFD state changed (1.10)
+    Sent once on every change of bfd.SessionState of a session whose
+    group is active on this instance, never for a session of a backup
+    group. The plugin reports and keeps running the session; whether a
+    Down ends the subscriber is the control plane's (osvbng ADR 0109
+    point 7), and the fields tell the cases apart: a Detection Time
+    without a packet is state Down with local_diag 1; the subscriber's
+    own Down or AdminDown is state Down with local_diag 3 and
+    remote_state 1 or 0; a session started again by a re-add with a
+    new discriminator or local address is state Down with local_diag
+    7. States and diagnostics are rfc5880 4.1's numbers.
+    @param client_index - the registered client
+    @param pid - the registered pid
+    @param session_index - the plugin's index
+    @param encap_sw_if_index - the interface given at add
+    @param client_ip4 - the subscriber's IPv4 address
+    @param client_mac - the subscriber's MAC
+    @param state - bfd.SessionState now
+    @param previous_state - bfd.SessionState before the change
+    @param local_diag - bfd.LocalDiag, the reason for the change
+    @param remote_diag - the Diag of the last packet received
+    @param remote_state - the State of the last packet received
+*/
+define bng_ipoe_bfd_event
+{
+  u32 client_index;
+  u32 pid;
+  u32 session_index;
+  vl_api_interface_index_t encap_sw_if_index;
+  vl_api_ip4_address_t client_ip4;
+  vl_api_mac_address_t client_mac;
+  u8 state;
+  u8 previous_state;
+  u8 local_diag;
+  u8 remote_diag;
+  u8 remote_state;
+};
+
+service {
+  rpc want_bng_ipoe_bfd_events returns want_bng_ipoe_bfd_events_reply
+    events bng_ipoe_bfd_event;
 };

@@ -60,6 +60,15 @@
  *                                  policer bounds them. Without
  *                                  bng_punt they pass to the lookup
  *                                  as any packet does.
+ *   BFD Control (UDP 3784) from a  handed to bng-ipoe-bfd: the session's
+ *   session with BFD, from its     own BFD session, run by this plugin
+ *   address to the address the     as the Passive end (osvbng ADR 0109).
+ *   session is answered from       Any other packet to 3784 or 3785
+ *                                  takes the path it had: forwarded like
+ *                                  the rest of the session's traffic,
+ *                                  one to the session's own address on
+ *                                  3785 counted on its way (the probe
+ *                                  of rfc9747, reflected by the lookup)
  *   anything else                  dropped and counted: no session for
  *                                  the source, or the session's MAC is
  *                                  another
@@ -115,6 +124,7 @@ typedef enum
   ACTION_HANDOFF,
   ACTION_DHCP_PUNT,
   ACTION_DHCP_BAD,
+  ACTION_BFD,
 } bng_ipoe_input_action_t;
 
 static const char *action_names[] = { "forwarded", "passed, no source address",
@@ -126,7 +136,8 @@ static const char *action_names[] = { "forwarded", "passed, no source address",
 				      "dropped by the policer",
 				      "handed to the session's owner",
 				      "to the punt, dhcpv4 of a session",
-				      "dropped, dhcpv4 with a wrong UDP checksum or length" };
+				      "dropped, dhcpv4 with a wrong UDP checksum or length",
+					      "to bng-ipoe-bfd, bfd control of a session" };
 
 static u8 *
 format_bng_ipoe_input_trace (u8 *s, va_list *args)
@@ -149,6 +160,7 @@ format_bng_ipoe_input_trace (u8 *s, va_list *args)
   _ (DHCP_PUNT, dhcp_punt, INFO, "DHCPv4 of a session handed to the punt")    \
   _ (DHCP_BAD, dhcp_bad, ERROR,                                               \
      "DHCPv4 dropped, wrong UDP checksum or length")                          \
+  _ (BFD, bfd, INFO, "BFD Control of a session handed to bng-ipoe-bfd")       \
   _ (NO_SESSION, no_session, ERROR, "IPv4 dropped, no session for the source") \
   _ (WRONG_MAC, wrong_mac, ERROR,                                             \
      "IPv4 dropped, source MAC is not the session's")                         \
@@ -177,23 +189,48 @@ static vlib_error_desc_t bng_ipoe_input_error_counters[] = {
 typedef enum
 {
   BNG_IPOE_INPUT_NEXT_DROP,
+  BNG_IPOE_INPUT_NEXT_BFD,
   BNG_IPOE_INPUT_N_NEXT,
 } bng_ipoe_input_next_t;
 
-/* The gate every packet of a session passes ahead of the test below:
+/* The gate every packet of a session passes ahead of the tests below:
  * one compare for a packet that is not UDP, and for UDP behind a
  * header without options one load of both ports, on the line the
- * header is on. A header with options is left to the test. The load
- * may read past a datagram shorter than its headers, into the
- * buffer's own data, and decides nothing by itself. */
+ * header is on, compared twice: against the DHCPv4 client's pair, and
+ * its destination alone against 3784 and 3785, which differ in their
+ * last bit and so are one masked compare (BFD Control and the
+ * reflected probe, osvbng ADR 0109). A header with options is left to
+ * the tests. The load may read past a datagram shorter than its
+ * headers, into the buffer's own data, and decides nothing by itself. */
 static_always_inline int
-bng_ipoe_may_be_dhcp4_client (ip4_header_t *ip)
+bng_ipoe_udp_of_interest (ip4_header_t *ip)
 {
+  u32 ports;
   if (ip->protocol != IP_PROTOCOL_UDP)
     return 0;
   if (PREDICT_FALSE (ip->ip_version_and_header_length != 0x45))
     return 1;
-  return *(u32 *) (ip + 1) == clib_host_to_net_u32 ((68 << 16) | 67);
+  ports = *(u32 *) (ip + 1);
+  return ports == clib_host_to_net_u32 ((68 << 16) | 67) ||
+	 (ports & clib_host_to_net_u32 (0xfffe)) ==
+	   clib_host_to_net_u32 (BNG_BFD_UDP_PORT);
+}
+
+STATIC_ASSERT ((BNG_BFD_UDP_PORT | 1) == BNG_BFD_ECHO_UDP_PORT,
+	       "the gate's mask takes 3784 and 3785 as one compare");
+
+/* The destination port of an unfragmented UDP datagram whose header is
+ * in the buffer, host order; 0 for anything else. Read on a packet the
+ * gate above let through. */
+static_always_inline u16
+bng_ipoe_udp4_dst_port (ip4_header_t *ip, u32 len)
+{
+  u32 hl = ip4_header_bytes (ip);
+
+  if (ip->protocol != IP_PROTOCOL_UDP || len < hl + sizeof (udp_header_t) ||
+      ip4_is_fragment (ip))
+    return 0;
+  return clib_net_to_host_u16 (((udp_header_t *) ((u8 *) ip + hl))->dst_port);
 }
 
 /* A DHCPv4 client message: UDP from port 68 to port 67, the whole UDP
@@ -223,27 +260,77 @@ bng_ipoe_is_dhcp4_client (ip4_header_t *ip, u32 len)
 static_always_inline int
 bng_ipoe_dhcp4_to_punt (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip)
 {
-  u32 hl = ip4_header_bytes (ip);
-  udp_header_t *udp = (udp_header_t *) ((u8 *) ip + hl);
-  u32 flags = b->flags;
-  int offloaded =
-    (flags & VNET_BUFFER_F_OFFLOAD) &&
-    (vnet_buffer (b)->oflags & VNET_BUFFER_OFFLOAD_F_UDP_CKSUM);
-
-  if (clib_net_to_host_u16 (ip->length) <
-      hl + clib_net_to_host_u16 (udp->length))
+  if (!bng_ipoe_udp4_valid (vm, b, ip))
     return 0;
-  if (!offloaded)
-    {
-      if (udp->checksum == 0)
-	flags |= VNET_BUFFER_F_L4_CHECKSUM_CORRECT;
-      else if (!(flags & VNET_BUFFER_F_L4_CHECKSUM_COMPUTED))
-	flags = ip4_tcp_udp_validate_checksum (vm, b);
-      if (!(flags & VNET_BUFFER_F_L4_CHECKSUM_CORRECT))
-	return 0;
-    }
-  vlib_buffer_advance (b, hl + sizeof (udp_header_t));
+  vlib_buffer_advance (b, ip4_header_bytes (ip) + sizeof (udp_header_t));
   return 1;
+}
+
+/*
+ * A session's UDP packet the gate let through, out of line so the
+ * forward path carries the gate's two compares and a call it never
+ * makes. Returns 0 for a packet that goes on to the lookup, else
+ * UDP_TAKEN with where it goes: the next node in bits 16 up, the trace
+ * action in bits 8 to 15, the counter in the low eight.
+ *
+ *   a DHCPv4 client message   the control plane's whatever server it
+ *                             names (rfc2131 4.4.5, 4.4.6): not
+ *                             forwarded, not metered, not counted as
+ *                             the session's traffic
+ *   BFD Control               this plugin's only when all of it holds:
+ *                             the session has BFD, the packet is from
+ *                             the session's own address to the address
+ *                             the session is answered from, on UDP
+ *                             3784 (rfc5881 section 4). Routed BFD, a
+ *                             subscriber's transit BFD and a session
+ *                             without BFD keep the path they had
+ *                             (osvbng ADR 0109 points 2 and 3). Like
+ *                             the DHCPv4 message it is not forwarded,
+ *                             metered or counted as traffic;
+ *                             bng-ipoe-bfd counts it
+ *   UDP 3785 to the session's a probe the subscriber sends itself
+ *   own address               (rfc9747 section 2;
+ *                             draft-patterson-intarea-ipoe-health 3.4),
+ *                             reflected by the lookup as any packet
+ *                             is: counted here, and nothing else about
+ *                             it changes
+ */
+#define UDP_TAKEN (1u << 31)
+#define UDP_TAKE(next, action, error)                                         \
+  (UDP_TAKEN | ((next) << 16) | ((action) << 8) | (error))
+
+static __clib_noinline u32
+bng_ipoe_input_udp (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip,
+		    bng_ipoe_session_t *sess, u32 session_index)
+{
+  bng_ipoe_main_t *pm = &bng_ipoe_main;
+  u16 port = bng_ipoe_udp4_dst_port (ip, b->current_length);
+
+  if (bng_ipoe_is_dhcp4_client (ip, b->current_length))
+    {
+      if (PREDICT_FALSE (pm->punt_dhcp_next == (u32) ~0))
+	return 0;
+      if (bng_ipoe_dhcp4_to_punt (vm, b, ip))
+	return UDP_TAKE (pm->punt_dhcp_next, ACTION_DHCP_PUNT,
+			 BNG_IPOE_INPUT_ERROR_DHCP_PUNT);
+      return UDP_TAKE (BNG_IPOE_INPUT_NEXT_DROP, ACTION_DHCP_BAD,
+		       BNG_IPOE_INPUT_ERROR_DHCP_BAD);
+    }
+  if (port == BNG_BFD_UDP_PORT)
+    {
+      if (!(sess->flags & BNG_IPOE_F_BFD) ||
+	  ip->src_address.as_u32 != sess->client_ip4 ||
+	  ip->dst_address.as_u32 != sess->bfd_local_ip4)
+	return 0;
+      vnet_buffer (b)->ip.adj_index[VLIB_TX] = sess->bfd_index;
+      return UDP_TAKE (BNG_IPOE_INPUT_NEXT_BFD, ACTION_BFD,
+		       BNG_IPOE_INPUT_ERROR_BFD);
+    }
+  if (port == BNG_BFD_ECHO_UDP_PORT && sess->client_ip4 &&
+      ip->dst_address.as_u32 == sess->client_ip4)
+    vlib_increment_simple_counter (&pm->probe_counters, vm->thread_index,
+				   session_index, 1);
+  return 0;
 }
 
 /* Warm the bucket of a later packet's key without touching its line. */
@@ -401,26 +488,19 @@ VLIB_NODE_FN (bng_ipoe_input_node)
 		error0 = BNG_IPOE_INPUT_ERROR_WRONG_MAC;
 		goto done;
 	      }
-	    /* The session's own DHCPv4 message is the control plane's
-	     * whatever server it names (rfc2131 4.4.5, 4.4.6): not
-	     * forwarded, not metered, not counted as the session's
-	     * traffic. */
-	    if (PREDICT_FALSE (bng_ipoe_may_be_dhcp4_client (ip0)) &&
-		bng_ipoe_is_dhcp4_client (ip0, b0->current_length) &&
-		PREDICT_TRUE (punt_dhcp_next != (u32) ~0))
+	    /* The session's DHCPv4 client message, BFD Control and the
+	     * probe to its own address (bng_ipoe_input_udp). */
+	    if (PREDICT_FALSE (bng_ipoe_udp_of_interest (ip0)))
 	      {
-		if (bng_ipoe_dhcp4_to_punt (vm, b0, ip0))
+		u32 taken0 =
+		  bng_ipoe_input_udp (vm, b0, ip0, sess0, session_index0);
+		if (taken0)
 		  {
-		    next0 = punt_dhcp_next;
-		    action0 = ACTION_DHCP_PUNT;
-		    error0 = BNG_IPOE_INPUT_ERROR_DHCP_PUNT;
+		    next0 = (taken0 & ~UDP_TAKEN) >> 16;
+		    action0 = taken0 >> 8;
+		    error0 = taken0;
+		    goto done;
 		  }
-		else
-		  {
-		    action0 = ACTION_DHCP_BAD;
-		    error0 = BNG_IPOE_INPUT_ERROR_DHCP_BAD;
-		  }
-		goto done;
 	      }
 	    /* The MSS clamp on the subscriber's SYN (ADR 0043 point 1;
 	     * rfc9293 3.2, 3.7.1): what it announces is bounded by its own
@@ -523,6 +603,7 @@ VLIB_REGISTER_NODE (bng_ipoe_input_node) = {
   .n_next_nodes = BNG_IPOE_INPUT_N_NEXT,
   .next_nodes = {
     [BNG_IPOE_INPUT_NEXT_DROP] = "error-drop",
+    [BNG_IPOE_INPUT_NEXT_BFD] = "bng-ipoe-bfd",
   },
 };
 
