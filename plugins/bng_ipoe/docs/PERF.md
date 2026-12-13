@@ -244,3 +244,100 @@ rig. The forward path's 1.3 is inside that and in the direction the
 gate predicts. A first version that ran the whole test on every UDP
 packet (protocol, length, fragment, two port compares) measured 38.2
 and 38.4 and was not kept.
+
+## BFD (osvbng ADR 0109, api 1.10, 2026-12-13)
+
+Two questions: what a packet of a session pays for the BFD and probe
+tests in bng-ipoe-input, and what the main thread pays to run the
+sessions. Both measured on a lab node (Xeon Gold 5120, 2.2 GHz),
+release build, VPP v26.06, the rig's main thread alone; the absolute
+numbers are that host's and not the tables' above.
+
+### The forward path
+
+`PERF_SCENARIO=ipoe-baseline.sh make vpp-perf`, three runs each unless
+two are shown. The rig's stream is UDP, the dearer side of the gate:
+one more masked compare of the ports it already loaded. The session
+in the rig has no BFD.
+
+| scenario, saturated (clk/pkt, vec 256) | before | before, packet path first in the library | after |
+| - | - | - | - |
+| forward: IPv4 of a session with its MAC | 34.6, 34.6, 34.9 | 34.7, 34.8 | 34.3, 33.9, 34.1 |
+| spoofed: no session for the source, dropped | 36.8, 36.0, 35.9 | 35.9, 35.9 | 33.6, 33.6, 33.8 |
+| wrong-mac: the session's source from another MAC, dropped | 28.0, 28.0, 28.1 | 28.0, 27.9 | 26.5, 26.6, 26.7 |
+| encap: bng-ipoe-encap4, IPv4 routed to the client | 32.1, 32.1, 32.1 | 32.1, 32.3 | 33.6, 33.6, 33.8 |
+
+Paced at 50 kpps the forward path read 241, 228, 254 before and 226,
+233, 236 after; the encap 189, 185, 186 and 191, 191, 197.
+
+The forward path is unchanged, 0.6 lower on average, inside what the
+other three rows moved with no line of theirs changed (1.5 up, 1.4 and
+2.3 down). That movement is the layout of the build and it is why the
+middle column exists. The first build of this change, with the
+plugin's sources in their old order (bng_ipoe.c ahead of the nodes),
+read 41.0, 40.9, 40.9 on the forward path and 27.6, 27.6, 27.4 on the
+encap: six clocks up on one and four and a half down on the other.
+The same build with the BFD compare taken out of the gate still read
+40.9, so the compare was not the cost; where the linker put the node
+was, on a CPU whose decoded-instruction cache is sensitive to it. The
+packet path's files are now first in CMakeLists.txt, so a control
+plane file growing ahead of them cannot move them, and main's own code
+in that order is the middle column. A first form with the three tests
+inline in the node, in the old order, also read 41.0; the tests are
+out of line now (bng_ipoe_input_udp), the gate alone in the loop.
+
+### The sessions
+
+`PERF_SCENARIO=ipoe-bfd-baseline.sh make vpp-perf`, with
+`MEASURE_SECONDS=10`, and again with `SESSIONS_MANY=100000`. Every
+session has BFD at 1000 ms, 1000 ms and 3; the gateways are pcap files
+replayed by the packet generator, one packet a session a second.
+Clocks are a packet's for a node and a wake's for the process; the
+share is of one 2.2 GHz core.
+
+| steady state, every session Up | 10,000 sessions | 100,000 sessions |
+| - | - | - |
+| received a second | 10,000 | 100,000 |
+| absorbed where received | all | all |
+| bng-ipoe-input, a BFD packet (clk/pkt) | 287 | 312 |
+| bng-ipoe-bfd, the checks and the absorb (clk/pkt) | 228 | 410 |
+| frames sent a second | 11,119 | 111,016 |
+| bng-ipoe-bfd-process (clk a wake, 40 wakes a second) | 84,500 | 1,960,000 |
+| the same, a frame sent | 304 | 706 |
+| interface-output, pg0-output (clk/pkt) | 7.7, 4.9 | 9.6, 4.9 |
+| main thread, share of a core | 0.16 percent | 3.6 percent |
+| receiving side, share of a core | 0.23 percent | 3.3 percent |
+
+| | 10,000 sessions | 100,000 sessions |
+| - | - | - |
+| establish, Down to Up in two seconds: bng-ipoe-bfd-main (clk/pkt) | 779 | 826 |
+| the group backup for a second, then active: sessions resumed | 10,000 of 10,000 | 100,000 of 100,000 |
+| the resume: bng-ipoe-bfd-main (clk/pkt) | 856 | 1,060 |
+| every gateway silent: sessions Down after the Detection Time | all | all |
+
+Reading it:
+
+- The frames sent a second are the sessions over 0.9: the jitter of
+  rfc5880 6.8.7 takes 12.5 percent off the interval on average, less
+  the tick a timer can be late by.
+- The receiving nodes run one packet a call here, each for a different
+  session, so their clocks are a cold session and a cold BFD line
+  every time; they are the paced figure of the table at the top of
+  this file, not the saturated one.
+- A frame costs the process twice as much at 100,000 as at 10,000
+  because its working set, 256 bytes of BFD state and 128 of session a
+  subscriber, no longer fits the cache. It is still 3.6 percent of the
+  main thread at ten times the count the issue asked about, so the
+  transmit stays there and per-worker wheels are not built.
+- Nothing reaches the main thread in the steady state: its node does
+  not run.
+- Memory: 394 MB of the main heap populated with 10,000 sessions and
+  555 MB with 100,000, flat across each run.
+- The output nodes are left out of the establish figures. Between the
+  rig's two files no stream runs, the main thread sleeps in its file
+  poll, and vlib charges the sleep to the first node dispatched after
+  it, which is interface-output whenever the process has just sent: it
+  read 8,000 clocks a packet there and 7.7 in the steady state for the
+  same frames.
+- Not measured here: more than one worker, a real NIC and a real BFD
+  speaker. The osvbng lab's suite has those.
