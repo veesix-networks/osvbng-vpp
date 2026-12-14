@@ -291,12 +291,13 @@ VLIB_NODE_FN (bng_pppoe_bridge_encap_node)
 		}
 	      goto done;
 	    }
-	  /* Counted as the PPPoE session it is: the IP octets by family,
-	   * a frame that is not IP as a packet with none. */
+	  /* Counted as the PPPoE session it is, by the IP it carries: a
+	   * frame that is not IP is neither a packet nor octets of it
+	   * (bng_pppoe_input.c says why). */
 	  vlib_increment_combined_counter (is_ip60 ? &pm->tx6_counters :
 						     &pm->tx_counters,
-					   thread_index, session_index0, 1,
-					   ip_len0);
+					   thread_index, session_index0,
+					   ip_len0 != 0, ip_len0);
 
 	done:
 	  if (next0 == BNG_PPPOE_BRIDGE_NEXT_DROP)
