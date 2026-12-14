@@ -70,7 +70,7 @@
 #include <bng_ipoe/bng_ipoe_bfd.h>
 
 #define BNG_IPOE_API_MAJOR 1
-#define BNG_IPOE_API_MINOR 10
+#define BNG_IPOE_API_MINOR 11
 
 /* A session's group, named by the control plane (bng_ipoe.api, 1.10):
  * the unit the BFD gate works on, as bng_pppoe's echo gate does

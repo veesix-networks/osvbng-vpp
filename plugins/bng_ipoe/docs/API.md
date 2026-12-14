@@ -9,8 +9,8 @@ change of a session's BFD state (1.10).
 
 | Message | Purpose |
 | --- | --- |
-| `bng_ipoe_capabilities_get` | api version (1.10), IPv4 and IPv6 support, the anti-spoof filter, the MSS clamp, the add as an upsert (`replace`), the session limit, `framed_routes` (1.4), `qos_policer` (1.5: bng_qos and VPP's policer plugin are loaded), `qos_scheduler` (1.6: bng_qos is loaded), `qos_hierarchy` (1.7), `owner_by_address` (1.8: a session with an IPv4 address is owned by the worker its table and address hash to, the cgnat plugin's seed for the mapping of that address; a re-add that gives a session its address moves it there), `group_gate` and `bfd` (1.10: a session names its group and can hold a BFD session, below); ask before relying on any of it |
-| `bng_ipoe_session_add` | program one session, or change a programmed one in place: the circuit, the client's IPv4 address, IA_NA address, delegated prefix and link-local (any family, at least one address), its MAC, the local MAC, the tags, the VRF, the TCP MSS clamp per family, the framed routes (1.4, at most 16), a policer per direction (1.5, `bng_qos_types.api`, type NONE for none), a downstream scheduler (1.6, mode NONE for none), its group and its BFD session (1.10) |
+| `bng_ipoe_capabilities_get` | api version (1.11), IPv4 and IPv6 support, the anti-spoof filter, the MSS clamp, the add as an upsert (`replace`), the session limit, `framed_routes` (1.4), `qos_policer` (1.5: bng_qos and VPP's policer plugin are loaded), `qos_scheduler` (1.6: bng_qos is loaded), `qos_hierarchy` (1.7), `owner_by_address` (1.8: a session with an IPv4 address is owned by the worker its table and address hash to, the cgnat plugin's seed for the mapping of that address; a re-add that gives a session its address moves it there), `group_gate` and `bfd` (1.10: a session names its group and can hold a BFD session, below); ask before relying on any of it |
+| `bng_ipoe_session_add` | program one session, or change a programmed one in place: the circuit, the client's IPv4 address, IA_NA address, delegated prefix and link-local (any family, at least one address), its MAC, the local MAC, the tags, the VRF, the TCP MSS clamp per family, the framed routes (1.4, at most 16), a policer per direction (1.5, `bng_qos_types.api`, type NONE for none), a downstream scheduler (1.6, mode NONE for none), its group and its BFD session (1.10), and whether it is put back after a forwarding plane reset (1.11) |
 | `bng_ipoe_session_del` | delete one session by circuit and whichever address identifies it (IPv4, else IPv6, else the delegated prefix) |
 | `bng_ipoe_interface_enable_disable` | run the input nodes of both families on an interface, or stop them; idempotent |
 | `bng_ipoe_interface_dump` | the interfaces the nodes run on, for adoption after a control plane restart |
@@ -99,6 +99,15 @@ by what changed:
 | another discriminator or local address | the BFD session starts again from Down; if it was not Down, an event with `local_diag` 7 |
 | `bfd_enabled` false | the BFD state is removed, silently |
 
+`bfd_forwarding_reset` (1.11) is for an add that puts a session back
+after this instance lost its forwarding state, a restart: the BFD
+session that add makes starts Down with Diag 4, Forwarding Plane
+Reset (rfc5880 6.8.15), and its packets carry that until the session
+is Up. Only the add that makes the BFD session reads it; on a session
+that holds one it changes nothing. A session whose group is activated
+before its gateway is heard is the group's again (the resume below)
+and the diagnostic is dropped.
+
 What the plugin sends: the session's rewrite (so the source MAC is the
 `local_mac` of the add), source `bfd_local_ip4`, TTL 255, the C bit
 set, Required Min Echo RX Interval zero, Demand never set. A gateway's
@@ -155,7 +164,7 @@ bng_ipoe session [del] interface <if> [client-ip <a.b.c.d>] [client-ip6 <addr>]
                  client-mac <mac> local-mac <mac> [outer-vlan <n> [inner-vlan <n>]] [vrf <n>]
                  [mss <v4> <v6>] [framed-route <prefix>/<len>]...
                  [group <name>] [bfd <discriminator> <local-ip4>]
-                 [bfd-timers <tx-ms> <rx-ms> <mult>]
+                 [bfd-timers <tx-ms> <rx-ms> <mult>] [bfd-reset]
 bng_ipoe interface <if> [enable|disable]
 bng_ipoe group <name> [backup|active]
 show bng_ipoe sessions [summary]

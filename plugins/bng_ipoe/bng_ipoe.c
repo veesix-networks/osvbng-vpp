@@ -1189,6 +1189,8 @@ bng_ipoe_session_command_fn (vlib_main_t *vm, unformat_input_t *input,
       if (unformat (input, "bfd-timers %u %u %u", &a.bfd.desired_min_tx_ms,
 		    &a.bfd.required_min_rx_ms, &tmp))
 	a.bfd.detect_mult = tmp;
+      else if (unformat (input, "bfd-reset"))
+	a.bfd.forwarding_reset = 1;
       else if (unformat (input, "bfd %u %U", &a.bfd.local_discr,
 			 unformat_ip4_address, &a.bfd.local_ip4))
 	{
@@ -1320,7 +1322,7 @@ VLIB_CLI_COMMAND (bng_ipoe_session_command, static) = {
 		"[down-policer <cir-kbps> <pir-kbps> <cb> <eb>] "
 		"[down-scheduler <rate-kbps> <burst> <limit>] [group <name>] "
 		"[bfd <discriminator> <local-ip4>] "
-		"[bfd-timers <tx-ms> <rx-ms> <mult>]",
+		"[bfd-timers <tx-ms> <rx-ms> <mult>] [bfd-reset]",
   .function = bng_ipoe_session_command_fn,
 };
 

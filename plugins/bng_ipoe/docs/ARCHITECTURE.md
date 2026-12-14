@@ -325,6 +325,11 @@ own Detection Time. A session that the gateway took Down (a received
 Down or AdminDown, Diag 3) keeps announcing Down while the gateway is
 heard. The state is kept for as long as the IPoE session is.
 
+A session put back after a restart of this instance (the add's
+`bfd_forwarding_reset`) starts Down with Diag 4 (rfc5880 6.8.15): the
+gateway, still Up, is answered Down with the reason, and the session
+comes back through Init with the diagnostic until it is Up.
+
 A change of intervals by a re-add follows rfc5880 6.8.3: a Poll
 Sequence rides the periodic packets, and while Up a raised Desired
 Min TX and a lowered Required Min RX stay out of use until the

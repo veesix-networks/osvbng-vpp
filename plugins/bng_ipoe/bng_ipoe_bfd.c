@@ -791,6 +791,8 @@ bng_ipoe_bfd_args_check (const bng_ipoe_session_args_t *a, u32 session_index)
  * handler (plugins/CLAUDE.md, binapi is idempotent). The caller has
  * written the session's flag, group and answering address.
  *
+ *   BFD arriving            from Down, with Diag 4 when the add says the
+ *                           forwarding plane was reset (rfc5880 6.8.15)
  *   the same again          nothing, the state runs on
  *   BFD leaving             the state is removed
  *   a new discriminator or  another session to the gateway: from Down,
@@ -838,6 +840,16 @@ bng_ipoe_bfd_set (u32 session_index, const bng_ipoe_bfd_args_t *a)
       e->desired_min_tx_us = desired;
       e->required_min_rx_us = required;
       session_reset (e);
+      /* rfc5880 6.8.15: the forwarding plane was reset and the gateway
+       * can no longer rely on what it held, so the session is Down
+       * with Diag 4. Down it is already; the diagnostic rides the
+       * first packets the gateway is answered with and is cleared on
+       * reaching Up (state_set). An activation before the gateway is
+       * heard drops it: the session is then the group's, resumed from
+       * a member whose forwarding state was not lost (ADR 0109 point
+       * 4). */
+      if (a->forwarding_reset)
+	e->local_diag = BNG_BFD_DIAG_FWD_RESET;
       hash_set (pm->bfd_by_discr, e->local_discr, index);
       sess->bfd_index = index;
       return;

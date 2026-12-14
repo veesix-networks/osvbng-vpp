@@ -552,7 +552,154 @@ path "$T"
 echo "$T" | grep -E "ipoe-input|unreach|No listener" | sed 's/^/    /'
 check "it goes to ip4-punt instead" "ip4-punt" "$T"
 
-echo "===== the binapi (bng_ipoe.api 1.10)"
+RX3() { field "rx" "$(sess 10.1.1.12 | grep "rx .* tx .* dropped")"; }
+DROP3() { field "dropped" "$(sess 10.1.1.12)"; }
+gaps_of() { grep "dport=3784" <<<"$1" | sed 's/^t=\([0-9.]*\).*/\1/' | awk 'NR > 1 { printf "%.2f ", $1 - p } { p = $1 }'; }
+
+echo "===== one session a subscriber, found by where the packet came from (rfc5881 section 3; BFD-3)"
+cli bng_ipoe session $S3 bfd 1003 10.1.1.1 >/dev/null
+inject sta=1 my=900 $G3
+check "Your Discriminator zero is the session of its source address and circuit" "bfd Init diag 0, remote Down diag 0, discriminator 1003 remote 900" "$(sess 10.1.1.12)"
+check "and no other session's" "bfd Down diag 0, remote Down diag 0, discriminator 1001 remote 0" "$(sess 10.1.1.10)"
+cli bng_ipoe session $S3 bfd 1003 10.1.1.1 >/dev/null
+check_n "a second add for the subscriber is the same session, not another" "1 3" "$(cli show bng_ipoe sessions | grep -c "discriminator 1003") $(cli show bng_ipoe sessions summary | grep -oE "^[0-9]+")"
+
+echo "===== the slow rate while not Up (rfc5880 6.8.1, 6.8.3; BFD-9)"
+# A gateway that stays Down and asks for a packet every 100 ms: the
+# session is Init and bfd.DesiredMinTxInterval is not under a second.
+tx_on
+keep sta=1 my=900 your=1003 $G3 rx=100000
+sleep 5.2
+tx_off
+unkeep
+check "the session is Init, with the gateway asking for 100 ms" "bfd Init" "$(sess 10.1.1.12)"
+GAPS=$(gaps_of "$TX")
+echo "    transmit gaps while Init: $GAPS"
+check "packets were sent while Init" "^[4-9]$" "$(bfd_lines "$TX")"
+check_n "none closer than a second less the jitter" 0 "$(tr ' ' '\n' <<<"$GAPS" | awk 'NF && $1 < 0.74' | wc -l)"
+check_n "each advertises a Desired Min TX of a second" "$(bfd_lines "$TX")" "$(grep -c "sta=2 .* tx=1000000 " <<<"$TX")"
+
+echo "===== no periodic packet while the gateway's Required Min RX is zero (rfc5880 6.8.7; BFD-40)"
+inject sta=2 my=900 your=1003 $G3
+check "the session is Up" "bfd Up diag 0" "$(sess 10.1.1.12)"
+keep my=900 your=1003 $G3 rx=0
+sleep 1.5
+tx_on
+sleep 3
+inject sta=3 my=900 your=1003 $G3 rx=0 flags=0x20
+tx_off
+check_n "nothing periodic in 3 s; the Poll is still answered" "1 1" "$(bfd_lines "$TX") $(grep -c "flags=0x18" <<<"$TX")"
+check "the session stayed Up, hearing the gateway" "bfd Up diag 0, remote Up" "$(sess 10.1.1.12)"
+unkeep
+keep my=900 your=1003 $G3
+tx_on
+sleep 1.5
+tx_off
+check "periodic packets return with a nonzero Required Min RX" "dip=10.1.1.12 .* sta=3 flags=0x08" "$TX"
+
+echo "===== a Detect Mult of 1 keeps every interval inside 75 to 90 percent (rfc5880 6.8.7; BFD-39)"
+cli bng_ipoe session $S3 bfd 1003 10.1.1.1 bfd-timers 1000 1000 1 >/dev/null
+sleep 1.2
+tx_on
+sleep 10.2
+tx_off
+GAPS=$(gaps_of "$TX")
+echo "    transmit gaps with Detect Mult 1: $GAPS"
+check "the packets carry Detect Mult 1" "sta=3 flags=0x08 mult=1 " "$TX"
+check "ten seconds of them" "^(1[0-4])$" "$(bfd_lines "$TX")"
+check_n "no gap under 75 or over 90 percent of the interval" 0 "$(tr ' ' '\n' <<<"$GAPS" | awk 'NF && ($1 < 0.74 || $1 > 0.91)' | wc -l)"
+cli bng_ipoe session $S3 bfd 1003 10.1.1.1 >/dev/null
+unkeep
+
+echo "===== what is advertised is received (rfc5880 6.4; BFD-44)"
+# The lowest Required Min RX the add takes is the floor, a second, and
+# it is what the packets advertise; a gateway sending at that interval
+# less its jitter has every packet counted and none limited.
+R0=$(RX3)
+D0=$(DROP3)
+tx_on
+stream at "limit 8 rate 1.3" sta=3 my=900 your=1003 $G3
+sleep 7
+cli packet-generator delete at >/dev/null
+tx_off
+check_n "every packet advertises the configured Required Min RX, the floor" "$(bfd_lines "$TX")" "$(grep -c " rx=1000000 " <<<"$TX")"
+check_n "eight packets at the advertised rate are eight received, none dropped" "$((R0 + 8)) $D0" "$(RX3) $(DROP3)"
+check "and the session is Up" "bfd Up" "$(sess 10.1.1.12)"
+
+echo "===== the source port selects nothing (rfc5881 section 4; BFD-52)"
+R0=$(RX3)
+D0=$(DROP3)
+inject sta=3 my=900 your=1003 $G3 sport=65535
+inject sta=3 my=900 your=1003 $G3 sport=1024
+check_n "the session's packets are its own from any source port" "$((R0 + 2)) $D0" "$(RX3) $(DROP3)"
+inject sta=3 my=900 your=1001 $G3 sport=50153
+check_n "and the other session's port with its discriminator is still no session" "$((R0 + 2)) $((D0 + 1))" "$(RX3) $(DROP3)"
+check "the other session heard nothing" "bfd Down diag 0, remote Down diag 0, discriminator 1001 remote 0" "$(sess 10.1.1.10)"
+
+echo "===== the addresses are the subscriber's and the one it was given (rfc5881 section 6; BFD-56)"
+# The add names both: client-ip and the answering address, which the
+# control plane takes from the subnet of the lease.
+keep my=900 your=1003 $G3
+tx_on
+sleep 3.2
+tx_off
+unkeep
+check "packets were sent" "^[3-5]$" "$(bfd_lines "$TX")"
+check_n "every one from the answering address to the subscriber's" "$(bfd_lines "$TX")" "$(grep -c "sip=10.1.1.1 dip=10.1.1.12 .* dport=3784" <<<"$TX")"
+A0=$(err_count "$TAKEN")
+inject sta=3 my=900 your=1003 $G3 dip=10.1.1.2
+check_n "and one sent to another address of the subnet is not the session's" "$A0" "$(err_count "$TAKEN")"
+
+echo "===== a packet for a session that is AdminDown is discarded (rfc5880 6.8.6, 6.8.16; BFD-23)"
+# AdminDown is the state of a deleted session's notice and of nothing
+# else here: the session is gone, and what its gateway still sends is
+# dropped where any packet without a session is.
+check "the session to delete is Up" "bfd Up" "$(sess 10.1.1.12)"
+F0=$(err_count "IPv4 dropped, no session for the source")
+A0=$(err_count "$TAKEN")
+tx_on
+cli bng_ipoe session del interface pg0 client-ip 10.1.1.12
+sleep 0.4
+inject sta=3 my=900 your=1003 $G3
+inject sta=1 my=900 $G3
+sleep 3
+tx_off
+check_n "both packets are dropped, neither taken as BFD" "$((F0 + 2)) $A0" "$(err_count "IPv4 dropped, no session for the source") $(err_count "$TAKEN")"
+check_n "the notice ran on: three AdminDown, no other state sent" "3 3" "$(grep -c "dip=10.1.1.12 .* diag=7 sta=0 " <<<"$TX") $(grep -c "dip=10.1.1.12" <<<"$TX")"
+check_n "and no session was made" 2 "$(cli show bng_ipoe sessions summary | grep -oE "^[0-9]+")"
+
+echo "===== a session put back after a forwarding plane reset (rfc5880 6.8.15; BFD-47)"
+cli bng_ipoe session $S3 bfd 1003 10.1.1.1 bfd-reset >/dev/null
+check "it is Down with Diag 4" "bfd Down diag 4, remote Down diag 0, discriminator 1003 remote 0" "$(sess 10.1.1.12)"
+tx_on
+sleep 1.5
+tx_off
+check_n "and still Passive: nothing is sent before the gateway speaks" 0 "$(bfd_lines "$TX")"
+tx_on
+inject sta=3 my=900 your=1003 $G3
+tx_off
+check "a gateway still Up is answered Down with Diag 4" "dip=10.1.1.12 .* diag=4 sta=1 .* my=1003 your=900" "$TX"
+check "and Up is not taken from it" "bfd Down diag 4, remote Up" "$(sess 10.1.1.12)"
+tx_on
+inject sta=1 my=900 your=1003 $G3
+tx_off
+check "the diagnostic rides Init" "diag=4 sta=2 " "$TX"
+inject sta=2 my=900 your=1003 $G3
+check "and is cleared on reaching Up" "bfd Up diag 0" "$(sess 10.1.1.12)"
+cli bng_ipoe session $S3 bfd 1003 10.1.1.1 bfd-reset >/dev/null
+check "the same add again changes nothing of a session that holds BFD" "bfd Up diag 0, remote Init diag 0, discriminator 1003 remote 900" "$(sess 10.1.1.12)"
+cli bng_ipoe session del interface pg0 client-ip 10.1.1.12
+cli bng_ipoe session $S3 bfd 1003 10.1.1.1 bfd-reset >/dev/null
+cli bng_ipoe group g2 backup
+cli bng_ipoe group g2 active
+sleep 0.3
+inject sta=3 my=900 your=1003 $G3
+check "an activation first makes it the group's session, resumed with no diagnostic" "bfd Up diag 0, remote Up diag 0, discriminator 1003 remote 900" "$(sess 10.1.1.12)"
+# Gone before the binapi cases listen for events: left Up it would time
+# out among them.
+cli bng_ipoe session del interface pg0 client-ip 10.1.1.12
+
+echo "===== the binapi (bng_ipoe.api 1.11)"
 cat > /tmp/bfdapi.py <<'EOF'
 import sys, os, glob, time
 sys.path.insert(0, "/work/vpp/src/vpp-api/python")
@@ -593,7 +740,7 @@ def details(index):
     return vpp.api.bng_ipoe_session_dump(by_index=True, n_session_indexes=1, session_indexes=[index])[0]
 
 c = vpp.api.bng_ipoe_capabilities_get()
-check("capabilities: version 1.10 with group_gate and bfd", c.api_version == (1 << 16 | 10) and c.group_gate and c.bfd, c)
+check("capabilities: version 1.11 with group_gate and bfd", c.api_version == (1 << 16 | 11) and c.group_gate and c.bfd, c)
 vpp.api.want_bng_ipoe_bfd_events(enable_disable=True, pid=os.getpid())
 r = add()
 check("session_add with BFD succeeds", r.retval == 0, r)
@@ -646,6 +793,10 @@ check("events: a Detection Time without a packet is Down with local_diag 1", (e.
 check("details: one Down counted", details(idx).bfd_down_count == 1)
 r = add(bfd_enabled=False, bfd_local_discriminator=0)
 check("session_add without BFD removes it", r.retval == 0 and not details(idx).bfd_enabled and details(idx).bfd_local_discriminator == 0, details(idx))
+r = add(client_ip4="10.1.1.22", client_mac="02:00:00:00:00:16", bfd_local_discriminator=2002, bfd_forwarding_reset=True)
+d = details(r.session_index)
+check("session_add with bfd_forwarding_reset: Down with local diag 4 (rfc5880 6.8.15)", r.retval == 0 and (d.bfd_state, d.bfd_local_diag) == (1, 4), d)
+vpp.api.bng_ipoe_session_del(encap_sw_if_index=1, client_ip4="10.1.1.22")
 r = vpp.api.bng_ipoe_session_del(encap_sw_if_index=1, client_ip4="10.1.1.20")
 r2 = vpp.api.bng_ipoe_session_del(encap_sw_if_index=1, client_ip4="10.1.1.20")
 check("session_del, and again, both succeed", r.retval == 0 and r2.retval == 0)
