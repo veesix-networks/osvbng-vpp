@@ -427,10 +427,11 @@ VLIB_NODE_FN (bng_pppoe_input_node)
 	      b0->current_length = len0;
 	      bng_bridge_handle (b0) = sess0->bridge;
 	      bng_bridge_owner (b0) = sess0->owner;
-	      vlib_increment_combined_counter (is_ip60 ? &pm->rx6_counters :
-							 &pm->rx_counters,
-					       thread_index, session_index0,
-					       ip_len0 != 0, ip_len0);
+	      if (ip_len0)
+		vlib_increment_combined_counter (is_ip60 ? &pm->rx6_counters :
+							   &pm->rx_counters,
+						 thread_index, session_index0, 1,
+						 ip_len0);
 	      next0 = bridge_next;
 	      action0 = ACTION_BRIDGED;
 	      error0 = BNG_PPPOE_INPUT_ERROR_BRIDGED;
