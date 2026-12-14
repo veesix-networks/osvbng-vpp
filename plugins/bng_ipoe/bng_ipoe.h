@@ -206,6 +206,8 @@ typedef struct
   /* bng-ipoe-input's arc to bng_punt's DHCPv4 node, set at main loop
    * entry; ~0 when bng_punt is not loaded. */
   u32 punt_dhcp_next;
+  /* bng-ipoe-input6's arc to bng_punt's DHCPv6 node, the same. */
+  u32 punt_dhcp6_next;
 
   /*
    * The groups the control plane has named (1.10), interned once each

@@ -154,7 +154,19 @@ on this circuit whose MAC is the frame's source: one lookup covers the
 with nothing kept in step with the FIB. A link-local source passes
 only to a link-local or multicast destination (ND and DHCPv6 to the
 link, rfc4291 2.5.6), the unspecified source only to multicast (a DAD
-probe), a multicast source never. The encap node does ip6-rewrite's
+probe), a multicast source never. A session's UDP datagram to port 547
+is not forwarded: it is handed to bng_punt's DHCPv6 node whatever its
+destination, and counted apart (`dhcp_punt`). A client that an
+rfc8415 server sent the Server Unicast option sends its Renew and
+Release to that server's own address, and behind a relay left to the
+FIB they reached it past the control plane, which then ended the
+session at the expiry of a lease its client had renewed (the osvbng
+lab, tests/14-dhcp-relay-proxy). rfc9915 section 16 has a relay and a
+server not accept such a message, which only the control plane can
+refuse and count; the client then rebinds by multicast. The UDP header
+is read straight behind the IPv6 header, extension headers not walked,
+and without bng_punt the packet keeps the path it had. The encap node
+does ip6-rewrite's
 duty without fragmentation: a packet over the circuit's IPv6 MTU draws
 ICMPv6 Packet Too Big (rfc8200 5, rfc4443 3.2). The IPv6 identity of a
 session for the control plane (the delete, the dump) is its /128, or

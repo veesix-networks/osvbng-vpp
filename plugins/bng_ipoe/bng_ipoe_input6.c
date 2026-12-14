@@ -43,6 +43,10 @@
  *                                  miss, another prefix's DPO, another
  *                                  circuit or another MAC: dropped and
  *                                  counted
+ *   a session's UDP datagram to    the control plane's whatever its
+ *   port 547                       destination: not forwarded, not
+ *                                  metered, not counted as the
+ *                                  session's traffic (below)
  *
  * One FIB lookup covers the /128 and the delegated prefix at whatever
  * length each session has, with nothing kept in step with the FIB; its
@@ -86,6 +90,7 @@ typedef enum
   ACTION6_MCAST_SRC,
   ACTION6_POLICED,
   ACTION6_HANDOFF,
+  ACTION6_DHCP_PUNT,
 } bng_ipoe_input6_action_t;
 
 static const char *action6_names[] = {
@@ -99,6 +104,7 @@ static const char *action6_names[] = {
   "dropped, multicast source",
   "dropped by the policer",
   "handed to the session's owner",
+  "handed to the punt, DHCPv6 of a session",
 };
 
 static u8 *
@@ -131,7 +137,8 @@ format_bng_ipoe_input6_trace (u8 *s, va_list *args)
   _ (POLICED, policed, ERROR, "IPv6 dropped by the session's policer")        \
   _ (HANDOFF, handoff, INFO, "IPv6 handed to the session's owner")            \
   _ (HANDOFF_CONGESTION, handoff_congestion, ERROR,                           \
-     "IPv6 dropped, the owner's frame queue is full")
+     "IPv6 dropped, the owner's frame queue is full")                         \
+  _ (DHCP_PUNT, dhcp_punt, INFO, "DHCPv6 of a session handed to the punt")
 
 typedef enum
 {
@@ -153,6 +160,34 @@ typedef enum
   BNG_IPOE_INPUT6_N_NEXT,
 } bng_ipoe_input6_next_t;
 
+/*
+ * A session's DHCPv6 message: UDP to port 547 straight behind the IPv6
+ * header, extension headers not walked (bng_pppoe's in-band rule has
+ * the same reach). It is the control plane's whatever its destination.
+ * A client that was once sent a Server Unicast option sends its
+ * Request, Renew, Release and Decline to the server's own address
+ * (rfc8415 18.2), and behind a relay that server is not this node:
+ * left to the FIB the Renew reached it past the control plane, the
+ * server answered, and the control plane ended the session at the
+ * expiry of a lease its client had renewed (the osvbng lab,
+ * tests/14-dhcp-relay-proxy). rfc9915 obsoletes the option and has a
+ * relay and a server not accept a client's unicast message (16), which
+ * only the control plane can count and refuse; the client then rebinds
+ * by multicast. The IPv4 node takes a DHCPv4 client message for the
+ * same reason.
+ *
+ * Two compares on the forward path for a UDP packet, one for anything
+ * else. The port is read where the IPv6 header ends: past a datagram
+ * shorter than its headers that is the buffer's own data, and the
+ * length is checked before the packet is taken.
+ */
+static_always_inline int
+bng_ipoe_is_dhcp6 (ip6_header_t *ip)
+{
+  return ip->protocol == IP_PROTOCOL_UDP &&
+	 ((udp_header_t *) (ip + 1))->dst_port == clib_host_to_net_u16 (547);
+}
+
 VLIB_NODE_FN (bng_ipoe_input6_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
@@ -164,6 +199,7 @@ VLIB_NODE_FN (bng_ipoe_input6_node)
   u32 counts[BNG_IPOE_INPUT6_N_ERROR] = { 0 };
   bng_qos_handoff_t ho = { .n = 0 };
   u64 time0 = bng_qos_time_now ();
+  u32 punt_dhcp6_next = pm->punt_dhcp6_next;
 
   from = vlib_frame_vector_args (frame);
   n_left_from = frame->n_vectors;
@@ -303,6 +339,23 @@ VLIB_NODE_FN (bng_ipoe_input6_node)
 	      {
 		action0 = ACTION6_WRONG_MAC;
 		error0 = BNG_IPOE_INPUT6_ERROR_WRONG_MAC;
+		goto done;
+	      }
+	    /* Put where bng-punt-dhcp6 expects it, at the UDP payload as
+	     * the port demux leaves it (plugins/CLAUDE.md, punt dispatch
+	     * buffer positions). The control plane verifies the UDP
+	     * checksum ip6-local would have (rfc8200 8.1). Without
+	     * bng_punt the packet keeps the path it had. */
+	    if (PREDICT_FALSE (bng_ipoe_is_dhcp6 (ip0)) &&
+		b0->current_length >=
+		  sizeof (ip6_header_t) + sizeof (udp_header_t) &&
+		punt_dhcp6_next != (u32) ~0)
+	      {
+		vlib_buffer_advance (b0, sizeof (ip6_header_t) +
+					   sizeof (udp_header_t));
+		next0 = punt_dhcp6_next;
+		action0 = ACTION6_DHCP_PUNT;
+		error0 = BNG_IPOE_INPUT6_ERROR_DHCP_PUNT;
 		goto done;
 	      }
 	    /* The MSS clamp on the subscriber's SYN (ADR 0043 point 1;

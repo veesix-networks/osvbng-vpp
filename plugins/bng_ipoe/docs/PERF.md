@@ -341,3 +341,25 @@ Reading it:
   same frames.
 - Not measured here: more than one worker, a real NIC and a real BFD
   speaker. The osvbng lab's suite has those.
+
+## The DHCPv6 test on a session's IPv6 packet (2026-12-14)
+
+bng-ipoe-input6 hands a session's UDP datagram to port 547 to the punt
+whatever its destination (ARCHITECTURE.md, the IPv6 half), so every
+packet of a session passes a test ahead of the forward: one compare
+for a packet that is not UDP, two for one that is. Measured with
+`PERF_SCENARIO=ipoe6-baseline.sh make vpp-perf` on a lab node (Xeon
+Gold 5120, 2.2 GHz), release build, VPP v26.06, the same box before
+and after, two runs each; the rig's stream is UDP, the test's dearer
+side. The absolute numbers are that host's and not the tables' above.
+
+| scenario, saturated (clk/pkt, vec 256) | before | after |
+| - | - | - |
+| forward6: IPv6 from the session's /128 with its MAC | 56.2, 56.3 | 50.4, 50.6 |
+| forward6-pd: IPv6 from the delegated prefix | 70.0, 69.9 | 62.2, 62.2 |
+| spoofed6: no session for the source, dropped | 46.3, 46.1 | 43.1, 43.2 |
+
+The drop path runs no new code and moved 3 clocks between the builds,
+which is what a rebuild's layout does on this rig; the forward paths
+moved the same way by more. The test costs nothing the rig can
+separate from that, and nothing is claimed as a gain.

@@ -1447,6 +1447,7 @@ bng_ipoe_init (vlib_main_t *vm)
    * says. */
   pm->qos = bng_qos_get_main ();
   pm->punt_dhcp_next = ~0;
+  pm->punt_dhcp6_next = ~0;
   pm->group_by_name = hash_create_string (0, sizeof (uword));
   bng_ipoe_bfd_init (vm);
   vlib_log_notice (pm->log_class, "ready: up to %u sessions, qos %s",
@@ -1480,6 +1481,11 @@ bng_ipoe_main_loop_enter (vlib_main_t *vm)
     vlib_log_warn (pm->log_class,
 		   "bng_punt is not loaded: a DHCPv4 message to a server "
 		   "that is not this node is forwarded to it");
+  /* The same for a session's DHCPv6 message (bng_ipoe_input6.c). */
+  n = vlib_get_node_by_name (vm, (u8 *) "bng-punt-dhcp6");
+  if (n)
+    pm->punt_dhcp6_next =
+      vlib_node_add_next (vm, bng_ipoe_input6_node.index, n->index);
   return 0;
 }
 
