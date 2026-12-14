@@ -695,6 +695,9 @@ cli bng_ipoe group g2 active
 sleep 0.3
 inject sta=3 my=900 your=1003 $G3
 check "an activation first makes it the group's session, resumed with no diagnostic" "bfd Up diag 0, remote Up diag 0, discriminator 1003 remote 900" "$(sess 10.1.1.12)"
+# Gone before the binapi cases listen for events: left Up it would time
+# out among them.
+cli bng_ipoe session del interface pg0 client-ip 10.1.1.12
 
 echo "===== the binapi (bng_ipoe.api 1.11)"
 cat > /tmp/bfdapi.py <<'EOF'
