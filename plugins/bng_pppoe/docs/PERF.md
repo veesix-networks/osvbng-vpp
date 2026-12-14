@@ -145,3 +145,32 @@ Every row is inside the budget. The absolute figures are higher than
 October's on both builds, main included, so the box and the toolchain
 moved, not this path. The bridged path itself is measured in
 bng_l2tp's PERF.md.
+
+## A bridged session counts its IP only
+
+Measured 2026-12-14 with `l2tp-baseline.sh`, main and the change back
+to back on the same box, main measured again after the change to rule
+out the order of the runs. A bridged frame that is not IP is no longer
+counted as a packet, so the bridge branch of the input node counts
+under a test and the encap passes the test's result as the packet
+count.
+
+The counter of the bridge branch is a function of its own,
+`count_bridged`, kept out of line. Written in the branch, either as
+`ip_len != 0` for the packet count or under `if (ip_len)`, it moved
+the terminated IPv4 decap, which never runs it, from 46.7 to 56.8 and
+53.3 clocks: the branch is cold, but its code changed how the whole
+node was laid out. Out of line, the node's hot rows are where they
+were.
+
+| scenario (saturated, clk/pkt) | main | counter in the branch | counter out of line |
+| - | - | - | - |
+| pppoe-decap4: bng-pppoe-input, a terminated session | 46.7 | 56.8 | 44.5 |
+| pppoe-decap6: bng-pppoe-input, a terminated session | 58.4 | 58.7 | 58.2 |
+| bridge-up, checksum off: bng-pppoe-input | 52.1 | 52.8 | 52.9 |
+| bridge-up, checksum node: bng-pppoe-input | 52.1 | 52.3 | 52.6 |
+| bridge-down: bng-pppoe-bridge-encap | 38.2 | 35.3 | 35.3 |
+
+Each figure is the mean of the runs taken (two to five); a row's runs
+differ by under half a clock except bridge-up, whose runs on main
+alone span 50.7 to 54.0, so its three columns are one figure.

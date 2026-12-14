@@ -278,6 +278,20 @@ make_echo_reply (vlib_buffer_t *b, bng_lcp_echo_t *echo, u32 tx_magic,
   b->flags |= VNET_BUFFER_F_LOCALLY_ORIGINATED;
 }
 
+/*
+ * Out of line on purpose: inlined into the bridge branch, the counter's
+ * code moved the terminated IPv4 decap from 47 to 57 clocks a packet
+ * (docs/PERF.md), a path that never runs it.
+ */
+static __clib_noinline void
+count_bridged (bng_pppoe_main_t *pm, clib_thread_index_t thread_index,
+	       u32 session_index, int is_ip6, u32 ip_len)
+{
+  vlib_increment_combined_counter (is_ip6 ? &pm->rx6_counters :
+					    &pm->rx_counters,
+				   thread_index, session_index, 1, ip_len);
+}
+
 VLIB_NODE_FN (bng_pppoe_input_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
@@ -375,8 +389,12 @@ VLIB_NODE_FN (bng_pppoe_input_node)
 	   * the IP the frame carries and on the session's owner (point
 	   * 14): a frame that is not IP is never metered, so the
 	   * subscriber's LCP is not dropped by its own rate. The session
-	   * is counted as the PPPoE session it is, a frame that is not
-	   * IP as a packet with no IP octets.
+	   * is counted as the PPPoE session it is, by the IP it carries:
+	   * a frame that is not IP is neither a packet nor octets of it,
+	   * as the LCP and NCP of a terminated session are not. Counted
+	   * as a packet with no octets, a subscriber that negotiated and
+	   * sent nothing was accounted five packets and no octets
+	   * (osvbng #664's capture).
 	   */
 	  if (PREDICT_FALSE (sess0 && (sess0->flags & BNG_PPPOE_F_BRIDGE)))
 	    {
@@ -423,10 +441,9 @@ VLIB_NODE_FN (bng_pppoe_input_node)
 	      b0->current_length = len0;
 	      bng_bridge_handle (b0) = sess0->bridge;
 	      bng_bridge_owner (b0) = sess0->owner;
-	      vlib_increment_combined_counter (is_ip60 ? &pm->rx6_counters :
-							 &pm->rx_counters,
-					       thread_index, session_index0, 1,
-					       ip_len0);
+	      if (ip_len0)
+		count_bridged (pm, thread_index, session_index0, is_ip60,
+			       ip_len0);
 	      next0 = bridge_next;
 	      action0 = ACTION_BRIDGED;
 	      error0 = BNG_PPPOE_INPUT_ERROR_BRIDGED;

@@ -151,8 +151,12 @@ scheduler.
 A frame that is not IP is never metered and is queued in the
 scheduler's best effort class, so the LNS's LCP and NCP frames are not
 dropped by the subscriber's rate and stay in order with its data. The
-session is counted as the PPPoE session it is: IP octets by family, a
-frame that is not IP as a packet with none.
+session is counted as the PPPoE session it is, by the IP it carries:
+packets and octets by family, and a frame that is not IP as neither,
+as the LCP and NCP of a terminated session are not counted. Counted
+as a packet with no octets, which this plugin did until 2026-12-14, a
+subscriber that negotiated and sent nothing was accounted five
+packets and no octets.
 
 A group leaving backup still announces a handed-off session with an
 Echo-Request (ADR 0035): it is the one frame that moves the group's

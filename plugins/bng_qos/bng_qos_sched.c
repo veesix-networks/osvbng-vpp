@@ -597,8 +597,13 @@ sched_serve (bng_qos_main_t *qm, dequeue_ctx_t *c, bng_qos_sched_t *s,
 	}
       s->counters[class].dequeued_packets += 1;
       s->counters[class].dequeued_bytes += m->ip_len;
+      /* The session's own counter is of the IP it was sent: a frame
+       * with none (a bridged session's LCP or NCP, queued in the best
+       * effort class) is a packet of the scheduler's above and not of
+       * the session's (bng_pppoe_input.c). */
       vlib_increment_combined_counter (s->tx[m->is_ip6], c->thread_index,
-				       s->counter_index, 1, m->ip_len);
+				       s->counter_index, m->ip_len != 0,
+				       m->ip_len);
       if (PREDICT_FALSE ((c->node->flags & VLIB_NODE_FLAG_TRACE) &&
 			 (b->flags & VLIB_BUFFER_IS_TRACED)))
 	{
