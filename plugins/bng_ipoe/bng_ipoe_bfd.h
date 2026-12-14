@@ -52,6 +52,7 @@
 #define BNG_BFD_DIAG_NONE	   0
 #define BNG_BFD_DIAG_DETECT_EXPIRED 1
 #define BNG_BFD_DIAG_NEIGHBOR_DOWN 3
+#define BNG_BFD_DIAG_FWD_RESET	   4
 #define BNG_BFD_DIAG_ADMIN_DOWN	   7
 
 /* The second byte of the packet (rfc5880 4.1): Sta, then P F C A D M. */
@@ -288,6 +289,9 @@ typedef struct
 {
   u8 enabled;
   u8 detect_mult;
+  /* The session is put back after the forwarding plane was reset
+   * (rfc5880 6.8.15); read only when the add makes the BFD session. */
+  u8 forwarding_reset;
   u32 local_discr;
   ip4_address_t local_ip4;
   u32 desired_min_tx_ms;

@@ -98,6 +98,7 @@ vl_api_bng_ipoe_session_add_t_handler (vl_api_bng_ipoe_session_add_t *mp)
   a.bfd.desired_min_tx_ms = ntohl (mp->bfd_desired_min_tx_ms);
   a.bfd.required_min_rx_ms = ntohl (mp->bfd_required_min_rx_ms);
   a.bfd.detect_mult = mp->bfd_detect_mult;
+  a.bfd.forwarding_reset = mp->bfd_forwarding_reset;
 
   rv = bng_ipoe_session_add (&a, &index);
   vec_free (a.framed_routes);

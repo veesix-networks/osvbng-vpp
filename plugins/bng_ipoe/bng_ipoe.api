@@ -19,9 +19,13 @@
  * Passive end: the plugin answers a gateway that speaks first, reports
  * every change of the session's state as an event and shows the state
  * in the dump. What a Down means is the control plane's to decide.
+ *
+ * From 1.11 the add can say that the session is put back after this
+ * instance's forwarding state was lost, and its BFD session then
+ * starts with Diag 4 (rfc5880 6.8.15).
  */
 
-option version = "1.10.0";
+option version = "1.11.0";
 import "vnet/interface_types.api";
 import "vnet/ethernet/ethernet_types.api";
 import "vnet/ip/ip_types.api";
@@ -233,6 +237,15 @@ define bng_ipoe_capabilities_get_reply
     @param bfd_required_min_rx_ms - (1.10) bfd.RequiredMinRxInterval in
            milliseconds, at least 1000
     @param bfd_detect_mult - (1.10) bfd.DetectMult, nonzero
+    @param bfd_forwarding_reset - (1.11) the session was programmed
+           before and is put back after the forwarding plane was reset
+           (a restart of this instance): the BFD session this add makes
+           starts Down with bfd.LocalDiag 4, Forwarding Plane Reset
+           (rfc5880 6.8.15), which its first packets to the subscriber
+           carry until the session is Up again. Read only by the add
+           that makes the BFD session; on a session that holds one it
+           changes nothing, so a re-add stays an upsert. Which adds
+           follow a reset is the control plane's to know
 */
 define bng_ipoe_session_add
 {
@@ -261,6 +274,7 @@ define bng_ipoe_session_add
   u32 bfd_desired_min_tx_ms;
   u32 bfd_required_min_rx_ms;
   u8 bfd_detect_mult;
+  bool bfd_forwarding_reset;
   u8 n_framed_routes;
   vl_api_prefix_t framed_routes[n_framed_routes];
 };
