@@ -216,7 +216,7 @@ f() { echo "${1:$(($2 * 2)):$(($3 * 2))}"; } # hex offset octets
 
 # The newest punt of every ring, read from bng_punt's region as a
 # driver reads it (bng_punt_shared.h: the header's geometry, a ring's
-# head, a 24 octet descriptor, its data slot), with the sender in front
+# head, a 32 octet descriptor, its data slot), with the sender in front
 # of an L2TP control message. Nothing consumes the region on this rig,
 # so the newest is the one before the head.
 SHM=/dev/shm/osvbng-punt
@@ -229,7 +229,7 @@ last_punts() {
     ring=$((ring0 + r * stride))
     head=$(shm u8 "$ring")
     [ "$head" -gt 0 ] || continue
-    d=$((ring + 64 + ((head - 1) & (size - 1)) * 24))
+    d=$((ring + 64 + ((head - 1) & (size - 1)) * 32))
     off=$(shm u4 "$d"); len=$(shm u2 $((d + 8)))
     echo "    ring $r: protocol $(shm u1 $((d + 10))) kind $(shm u1 $((d + 11))) handle $(shm u4 $((d + 12))) length $len"
     x=$(od -An -tx1 -v -j"$off" -N32 "$SHM" | tr -d ' \n')
