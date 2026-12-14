@@ -166,11 +166,11 @@ were.
 | scenario (saturated, clk/pkt) | main | counter in the branch | counter out of line |
 | - | - | - | - |
 | pppoe-decap4: bng-pppoe-input, a terminated session | 46.7 | 56.8 | 44.5 |
-| pppoe-decap6: bng-pppoe-input, a terminated session | 58.2 | 58.8 | 58.2 |
-| bridge-up, checksum off: bng-pppoe-input | 52.1 | 51.6 | 52.9 |
-| bridge-up, checksum node: bng-pppoe-input | 52.1 | 50.9 | 52.6 |
+| pppoe-decap6: bng-pppoe-input, a terminated session | 58.4 | 58.7 | 58.2 |
+| bridge-up, checksum off: bng-pppoe-input | 52.1 | 52.8 | 52.9 |
+| bridge-up, checksum node: bng-pppoe-input | 52.1 | 52.3 | 52.6 |
 | bridge-down: bng-pppoe-bridge-encap | 38.2 | 35.3 | 35.3 |
 
-Each figure is the mean of the runs taken (two to four); a row's runs
+Each figure is the mean of the runs taken (two to five); a row's runs
 differ by under half a clock except bridge-up, whose runs on main
 alone span 50.7 to 54.0, so its three columns are one figure.
