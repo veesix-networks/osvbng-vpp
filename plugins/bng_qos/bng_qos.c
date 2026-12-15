@@ -16,6 +16,7 @@
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
 #include <vnet/interface/rx_queue_funcs.h>
+#include <vnet/bonding/node.h>
 #include <vlib/threads.h>
 
 #include <bng_qos/bng_qos.h>
@@ -229,9 +230,8 @@ bng_qos_policer_counters (u32 index, vlib_counter_t c[NUM_POLICE_RESULTS])
     }
 }
 
-/* Whether worker thread ti serves an RX queue of hw on hw's node. */
 static int
-serves_port (vnet_main_t *vnm, const vnet_hw_interface_t *hw, u32 ti)
+serves_queues (vnet_main_t *vnm, const vnet_hw_interface_t *hw, u32 ti)
 {
   u32 *qi;
   vec_foreach (qi, hw->rx_queue_indices)
@@ -243,6 +243,38 @@ serves_port (vnet_main_t *vnm, const vnet_hw_interface_t *hw, u32 ti)
   return 0;
 }
 
+/* Whether worker thread ti serves an RX queue of hw. A bond has no
+ * queues of its own: its frames arrive on its members', so a worker
+ * serves the bond when it serves one of them (osvbng ADR 0111 point
+ * 9). Without this every owner on a bonded port fell to the second
+ * candidate set, any worker of the node, and paid a handoff a worker
+ * of the port would not. */
+static int
+serves_port (vnet_main_t *vnm, const vnet_hw_interface_t *hw, u32 ti)
+{
+  bond_if_t *bif = bond_get_bond_if_by_sw_if_index (hw->sw_if_index);
+  u32 *member;
+
+  if (!bif)
+    return serves_queues (vnm, hw, ti);
+  vec_foreach (member, bif->members)
+    if (serves_queues (vnm, vnet_get_sup_hw_interface (vnm, *member), ti))
+      return 1;
+  return 0;
+}
+
+/* The NUMA node of the port: a bond is no device and has none of its
+ * own, so its first member's stands for it. */
+static u8
+port_numa (vnet_main_t *vnm, const vnet_hw_interface_t *hw)
+{
+  bond_if_t *bif = bond_get_bond_if_by_sw_if_index (hw->sw_if_index);
+
+  if (bif && vec_len (bif->members))
+    return vnet_get_sup_hw_interface (vnm, bif->members[0])->numa_node;
+  return hw->numa_node;
+}
+
 static u16
 bng_qos_owner (u32 sw_if_index, u32 seed)
 {
@@ -251,6 +283,7 @@ bng_qos_owner (u32 sw_if_index, u32 seed)
   const vnet_hw_interface_t *hw;
   u32 n_workers = vlib_num_workers ();
   u32 n, k, ti;
+  u8 numa;
 
   if (n_workers == 0)
     return 0;
@@ -260,6 +293,7 @@ bng_qos_owner (u32 sw_if_index, u32 seed)
   if (sw_if_index == BNG_QOS_NO_CIRCUIT)
     return 1 + seed % n_workers;
   hw = vnet_get_sup_hw_interface (vnm, sw_if_index);
+  numa = port_numa (vnm, hw);
   /* Three candidate sets, the first that is not empty; a pass counts
    * and a pass picks, so nothing is allocated. */
   for (int set = 0; set < 3; set++)
@@ -267,7 +301,7 @@ bng_qos_owner (u32 sw_if_index, u32 seed)
       n = 0;
       for (ti = 1; ti <= n_workers; ti++)
 	{
-	  int on_node = vlib_get_main_by_index (ti)->numa_node == hw->numa_node;
+	  int on_node = vlib_get_main_by_index (ti)->numa_node == numa;
 	  if (set == 0 ? (on_node && serves_port (vnm, hw, ti)) :
 	      set == 1 ? on_node :
 			 1)
@@ -278,7 +312,7 @@ bng_qos_owner (u32 sw_if_index, u32 seed)
       k = seed % n;
       for (ti = 1; ti <= n_workers; ti++)
 	{
-	  int on_node = vlib_get_main_by_index (ti)->numa_node == hw->numa_node;
+	  int on_node = vlib_get_main_by_index (ti)->numa_node == numa;
 	  if (set == 0 ? (on_node && serves_port (vnm, hw, ti)) :
 	      set == 1 ? on_node :
 			 1)
