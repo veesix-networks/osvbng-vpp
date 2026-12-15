@@ -33,7 +33,9 @@ members; the node itself is unchanged, and so are its rows.
 | other | 11.5 | 11.5 |
 | backup | 39.1 | 39.0 |
 | up-bond: the up scenario into a member of a two-member bond | - | 50.8, and bond-input 10.4 before it |
+| down-bond: that line's frames back, out of the bond | - | 53.1, and the bond's transmit node 10.4 after it |
 
 The absolute figures are higher than December 7th's on both builds,
-so the box moved, not the node. `bond-input` is VPP's and is what
-any frame pays to arrive on a bond.
+so the box moved, not the node. `bond-input` and the bond's
+transmit node are VPP's: about ten clocks each way is what any frame
+pays to cross a bond, whatever is on it.
