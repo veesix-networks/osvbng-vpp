@@ -45,6 +45,14 @@ A VXLAN tunnel reaches the node the same way: osvbng-vpp's vxlan patch
 starts the device-input arc on the tunnel's frames when a feature is
 enabled on it (patch 0009, `vxlan-device-input`).
 
+A bond is not a device: its members receive, and `bond-input` on each
+member's arc gives the frame the bond's index. So a line or an arming
+on a bond enables the feature on every member, behind `bond-input`,
+and the node finds the bond's lines by the index the frame then
+carries (osvbng ADR 0111 point 9). The members are the bond's when its
+first user arrives; a control plane that changes them under an armed
+line arms it again.
+
 ## Context and state
 
 - Context A (main thread): line, arming and group adds and deletes,

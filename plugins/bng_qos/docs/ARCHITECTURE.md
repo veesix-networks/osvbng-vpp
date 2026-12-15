@@ -69,7 +69,9 @@ shared with every per-subscriber stateful service that follows: the
 candidates are the workers that serve an RX queue of the hardware
 interface under the access circuit on that port's NUMA node; none,
 every worker on the node; none, every worker; no workers, the main
-thread. The pick is the candidate at the seed modulo their count,
+thread. A bond has no queues and no NUMA node of its own, so its
+members' queues and its first member's node stand for it (osvbng ADR
+0111 point 9). The pick is the candidate at the seed modulo their count,
 ascending by thread index: the seed is `bng_qos_owner_seed` of the
 session's table and IPv4 address when it has one (osvbng ADR 0062 point
 5, so the cgnat plugin's mapping of that address, seeded the same way,
