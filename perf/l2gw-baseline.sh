@@ -20,6 +20,8 @@
 #                (XOR, so no partner is needed): the frames enter pg2,
 #                bond-input gives them the bond's index and the node
 #                finds the bond's line (osvbng ADR 0111 point 9)
+#   down-bond    that line's frames into pg1 (201.1): the way back, out
+#                of the bond, with the bond's transmit node beside it
 #
 # Release build only; a debug number is worse than none.
 
@@ -124,6 +126,8 @@ cli set interface state BondEthernet0 up
 cli bng_l2gw line BondEthernet0 outer 100 inner 10 handoff pg1 handoff-outer 201 handoff-inner 1 group g1
 cli show bond details
 measure up-bond pg2 "$UP" 50000 bond-input bng-l2gw-input
+DOWN_BOND=$(printf '020000000002020000000009%04x%04x%04x%04x0800%s' 0x8100 201 0x8100 1 "$PAYLOAD")
+measure down-bond pg1 "$DOWN_BOND" 50000 bng-l2gw-input BondEthernet0-tx
 cli bng_l2gw group g1 backup
 measure backup pg0 "$UP" 50000 bng-l2gw-input
 
