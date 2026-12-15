@@ -13,11 +13,40 @@
 #include <vnet/vnet.h>
 #include <vnet/plugin/plugin.h>
 #include <vnet/feature/feature.h>
+#include <vnet/bonding/node.h>
 #include <vpp/app/version.h>
 
 #include <bng_l2gw/bng_l2gw.h>
 
 bng_l2gw_main_t bng_l2gw_main;
+
+/*
+ * The feature on an interface, or on what receives for it. No device
+ * receives as a bond: its members do, and bond-input on each member's
+ * arc rewrites the receive interface to the bond's and passes the
+ * frame on down that arc (vnet/bonding/node.c). So for a bond the
+ * feature goes on every member, behind bond-input, and the node sees
+ * the bond's index and finds its lines as on any interface (osvbng
+ * ADR 0111 point 9). The members are those the bond has when its
+ * first user arrives and when its last leaves; a control plane that
+ * changes a bond's members under an armed line re-arms it.
+ */
+static void
+bng_l2gw_feature (u32 sw_if_index, int is_enable)
+{
+  bond_if_t *bif = bond_get_bond_if_by_sw_if_index (sw_if_index);
+  u32 *member;
+
+  if (!bif)
+    {
+      vnet_feature_enable_disable ("device-input", "bng-l2gw-input",
+				   sw_if_index, is_enable, 0, 0);
+      return;
+    }
+  vec_foreach (member, bif->members)
+    vnet_feature_enable_disable ("device-input", "bng-l2gw-input", *member,
+				 is_enable, 0, 0);
+}
 
 /* The interface's users: the feature is on while any line or arming
  * names it, so an interface no line names pays nothing. */
@@ -30,11 +59,9 @@ bng_l2gw_use (u32 sw_if_index, int delta)
   u32 after = before + delta;
   gm->users_by_sw_if_index[sw_if_index] = after;
   if (before == 0 && after > 0)
-    vnet_feature_enable_disable ("device-input", "bng-l2gw-input",
-				 sw_if_index, 1, 0, 0);
+    bng_l2gw_feature (sw_if_index, 1);
   else if (before > 0 && after == 0)
-    vnet_feature_enable_disable ("device-input", "bng-l2gw-input",
-				 sw_if_index, 0, 0, 0);
+    bng_l2gw_feature (sw_if_index, 0);
 }
 
 static int

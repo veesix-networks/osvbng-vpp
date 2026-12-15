@@ -341,5 +341,8 @@ VLIB_REGISTER_NODE (bng_l2gw_input_node) = {
 VNET_FEATURE_INIT (bng_l2gw_input_feature, static) = {
   .arc_name = "device-input",
   .node_name = "bng-l2gw-input",
+  /* Behind bond-input on a bond's member, so the frame carries the
+   * bond's index by the time its line is looked up. */
+  .runs_after = VNET_FEATURES ("bond-input"),
   .runs_before = VNET_FEATURES ("ethernet-input"),
 };
