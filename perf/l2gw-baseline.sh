@@ -16,6 +16,10 @@
 #                (dropped here, no bng_punt), then the hold's drop
 #   other        untagged frames on pg0 with the feature on: what the
 #                node costs a frame no line or arming claims
+#   up-bond      the up scenario with the access a bond of pg2 and pg3
+#                (XOR, so no partner is needed): the frames enter pg2,
+#                bond-input gives them the bond's index and the node
+#                finds the bond's line (osvbng ADR 0111 point 9)
 #
 # Release build only; a debug number is worse than none.
 
@@ -109,6 +113,17 @@ measure down pg1 "$DOWN" 50000 bng-l2gw-input
 measure transparent pg0 "$TRANSPARENT" 50000 bng-l2gw-input
 measure held pg0 "$HELD" 50000 bng-l2gw-input
 measure other pg0 "$OTHER" 50000 bng-l2gw-input ethernet-input
+cli create packet-generator interface pg2
+cli create packet-generator interface pg3
+cli create bond mode xor load-balance l2
+cli bond add BondEthernet0 pg2
+cli bond add BondEthernet0 pg3
+cli set interface state pg2 up
+cli set interface state pg3 up
+cli set interface state BondEthernet0 up
+cli bng_l2gw line BondEthernet0 outer 100 inner 10 handoff pg1 handoff-outer 201 handoff-inner 1 group g1
+cli show bond details
+measure up-bond pg2 "$UP" 50000 bond-input bng-l2gw-input
 cli bng_l2gw group g1 backup
 measure backup pg0 "$UP" 50000 bng-l2gw-input
 
