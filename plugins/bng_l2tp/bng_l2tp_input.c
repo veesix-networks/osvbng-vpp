@@ -845,7 +845,23 @@ bng_l2tp_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	   * The redirect filter (osvbng ADR 0080 point 1). Nothing here
 	   * reads past the tunnel id: whether the rest of a control
 	   * header is well formed is the control plane's to judge.
+	   *
+	   * What it is handed is the datagram and nothing behind it. A
+	   * card pads a frame under 60 octets, and a ZLB is 54: the
+	   * control plane holds a message to its own Length (rfc2661
+	   * 3.1) and discarded every padded acknowledgement, so a tunnel
+	   * stood still as soon as its peer had only ZLBs to
+	   * acknowledge with (osvbng #715). The UDP length says where
+	   * the datagram ends; one longer than what arrived never
+	   * reaches this node.
 	   */
+	  {
+	    u32 dgram0 = clib_net_to_host_u16 (udp0->length);
+	    if (PREDICT_TRUE (dgram0 >= sizeof (*udp0)) &&
+		dgram0 - sizeof (*udp0) < len0 &&
+		!(b0->flags & VLIB_BUFFER_NEXT_PRESENT))
+	      b0->current_length = dgram0 - sizeof (*udp0);
+	  }
 	  if (PREDICT_TRUE (tid0 != 0))
 	    {
 	      bng_l2tp_make_key (&kv0, &local0, vnet_buffer (b0)->ip.fib_index,
