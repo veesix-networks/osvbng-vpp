@@ -19,6 +19,7 @@ ensure_builder
 
 run_build \
   -e VPP_TAG="$TAG" \
+  -e VPP_CORE="$(core_id)" \
   -e VPP_DEV_BUILD="${VPP_DEV_BUILD:-release}" \
   -e VPP_DEV_TARGET="${VPP_DEV_TARGET:-}" \
   -v "$WORK_VOL":/work \

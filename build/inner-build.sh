@@ -18,7 +18,14 @@ if [ ! -d vpp/.git ]; then
   git clone https://github.com/FDio/vpp.git vpp
 fi
 cd vpp
-git fetch --tags --force origin
+# A release tag of VPP's never moves, so a tree that has it needs
+# nothing from the network: fetching on every build made a rebuild of
+# an unchanged pin fail whenever the build container could not reach
+# GitHub. A tag the tree lacks (a pin moved to a new release) is
+# fetched as before.
+if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+  git fetch --tags --force origin
+fi
 git checkout -f "$TAG"
 git clean -fdx
 
@@ -69,6 +76,17 @@ if [ -n "${OSVBNG_REVISION:-}" ]; then
   rm -rf "$repack"
 else
   cp build-root/*.deb /out/
+fi
+
+# The core this tree and these debs were built from (builder.sh
+# core_id), written only once the build succeeded: in the tree for
+# inner-dev.sh to check before it builds plugins against it, and beside
+# the debs for whoever installs them to compare with the plugins it
+# loads. The clean at the top removes the tree's copy, so a failed
+# build leaves none.
+if [ -n "${VPP_CORE:-}" ]; then
+  echo "$VPP_CORE" >.osvbng-core
+  echo "$VPP_CORE" >/out/vpp-core
 fi
 echo "== artifacts:"
 ls -la /out/

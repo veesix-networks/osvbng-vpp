@@ -25,6 +25,17 @@ build_revision() {
   TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M --format=%cd.%h -- patches plugins build 2>/dev/null || true
 }
 
+# Names VPP's own tree as the plugins see it: the tag and the patch
+# queue, nothing else. A plugin built against one core and loaded into
+# a VPP of another can fail in ways no error names, so the release
+# build records it beside the tree and the debs, and the dev loop,
+# which never re-applies patches, refuses to build against a tree
+# whose core has since changed. The plugins are not part of it:
+# rebuilding them is the dev loop's whole job.
+core_id() {
+  { echo "$TAG"; cat patches/*.patch 2>/dev/null; } | sha256sum | cut -c1-16
+}
+
 ensure_builder() {
   if ! docker image inspect "$IMG" >/dev/null 2>&1; then
     docker build -t "$IMG" --build-arg VPP_TAG="$TAG" \

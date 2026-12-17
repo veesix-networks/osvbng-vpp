@@ -31,6 +31,16 @@ if [ ! -d /work/vpp/.git ]; then
 fi
 cd /work/vpp
 
+# This loop never re-applies the patch queue, so a tree built before a
+# patch or the tag changed would compile the plugins against the old
+# core and nothing would say so. A tree with no record predates the
+# record and is refused the same way: one release build writes it.
+built=$(cat .osvbng-core 2>/dev/null || echo "unknown")
+if [ "$built" != "${VPP_CORE:-}" ]; then
+  echo "the tree's VPP core ($built) is not this checkout's (${VPP_CORE:-none}): the tag or the patch queue changed, run make vpp-build" >&2
+  exit 1
+fi
+
 # The builder image bakes the build dependencies at the pinned tag, so
 # the stamp VPP's build targets expect is a statement of fact here, not
 # an apt run.
