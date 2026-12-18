@@ -63,3 +63,11 @@ and the run fails on any. `WORKERS=2` runs the same cases with the
 receiving nodes on a worker and the state machine on the main thread.
 `ipoe-bfd-baseline.sh` is the measurement beside it: 10,000 sessions
 Up at one second (`SESSIONS_MANY` for another count).
+
+## A card that steers
+
+`bng_pppoe steering software` stops bng_pppoe asking the cards for the
+rules that steer a session to its owner's queue, so a port with no
+rule yet spreads its sessions at receive instead: how the software
+path is measured on a card that takes the rules. `bng_pppoe steering
+card` is the default.

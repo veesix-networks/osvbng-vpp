@@ -755,7 +755,21 @@ bng_pppoe_session_add (bng_pppoe_session_args_t *a, u32 *session_index)
 	  if (want.owner != sess->owner && want.scheduler == had_sched)
 	    bng_qos_sched_move_of (pm->qos, want.scheduler, want.owner);
 	}
-      session_change (index, &want, a);
+      {
+	int moved = want.owner != sess->owner;
+	/* The card's rule follows the owner; until it does a frame
+	 * arrives off its owner and is handed to it. */
+	if (moved)
+	  bng_pppoe_steer_del (sess);
+	session_change (index, &want, a);
+	if (moved)
+	  {
+	    /* The entry names the owner to bng-pppoe-spread. */
+	    kv.value = bng_pppoe_entry (index, sess->owner);
+	    clib_bihash_add_del_8_8 (&pm->session_table, &kv, 1);
+	    bng_pppoe_steer_add (sess);
+	  }
+      }
       *session_index = index;
       return 0;
     }
@@ -823,11 +837,12 @@ bng_pppoe_session_add (bng_pppoe_session_args_t *a, u32 *session_index)
   vlib_zero_combined_counter (&pm->rx6_counters, index);
   vlib_zero_combined_counter (&pm->tx6_counters, index);
 
-  kv.value = index;
+  kv.value = bng_pppoe_entry (index, sess->owner);
   clib_bihash_add_del_8_8 (&pm->session_table, &kv, 1);
   host_route (sess, index, 1);
   routes6 (sess, index, 1);
   framed_routes (sess, index, 1);
+  bng_pppoe_steer_add (sess);
 
   /* The first Echo-Request leaves one interval after the install. */
   if (sess->flags & BNG_PPPOE_F_ECHO)
@@ -864,6 +879,7 @@ bng_pppoe_session_del (u16 session_id, const u8 *client_mac)
   /* No new lookups find it, then the route, then the entry. */
   kv.key = bng_pppoe_make_key (client_mac, clib_host_to_net_u16 (session_id));
   clib_bihash_add_del_8_8 (&pm->session_table, &kv, 0);
+  bng_pppoe_steer_del (sess);
   framed_routes (sess, index, 0);
   framed_store (index, NULL);
   host_route (sess, index, 0);
@@ -1017,7 +1033,8 @@ format_bng_pppoe_session (u8 *s, va_list *args)
 	      rx.packets, rx.bytes, tx.packets, tx.bytes);
   s = format (s, "\n    rx6 %lu packets %lu bytes, tx6 %lu packets %lu bytes",
 	      rx6.packets, rx6.bytes, tx6.packets, tx6.bytes);
-  s = format (s, "\n    owner thread %u", sess->owner);
+  s = format (s, "\n    owner thread %u, %U", sess->owner, format_bng_pppoe_steer,
+	      sess);
   for (int d = 0; d < 2; d++)
     {
       const bng_qos_policer_cfg_t *c =
@@ -1372,6 +1389,8 @@ bng_pppoe_main_loop_enter (vlib_main_t *vm)
   pm->fq_encap6 = vlib_frame_queue_main_init (bng_pppoe_encap6_node.index, 0);
   pm->fq_bridge =
     vlib_frame_queue_main_init (bng_pppoe_bridge_encap_node.index, 0);
+  pm->fq_spread =
+    vlib_frame_queue_main_init (bng_pppoe_spread_handoff_node.index, 0);
   vlib_log_notice (pm->log_class, "ready: up to %u sessions, qos %s, l2tp %s",
 		   pm->max_sessions, pm->qos ? "loaded" : "absent",
 		   n ? "loaded" : "absent");

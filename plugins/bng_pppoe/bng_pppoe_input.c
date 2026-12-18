@@ -278,6 +278,16 @@ make_echo_reply (vlib_buffer_t *b, bng_lcp_echo_t *echo, u32 tx_magic,
   b->flags |= VNET_BUFFER_F_LOCALLY_ORIGINATED;
 }
 
+/* A session's owner is another worker. Owner 0 is the main thread's:
+ * nothing chose one (no workers, or bng_qos absent), and the session is
+ * worked where its frames arrive. Reads the line the lookup loaded. */
+static_always_inline int
+bng_pppoe_off_owner (const bng_pppoe_session_t *sess,
+		     clib_thread_index_t thread_index)
+{
+  return sess->owner != thread_index && sess->owner != 0;
+}
+
 /*
  * Out of line on purpose: inlined into the bridge branch, the counter's
  * code moved the terminated IPv4 decap from 47 to 57 clocks a packet
@@ -416,23 +426,23 @@ VLIB_NODE_FN (bng_pppoe_input_node)
 		  ip_len0 = len0 - hdr0;
 		  is_ip60 = 1;
 		}
-	      if (ip_len0 && sess0->policer[BNG_QOS_UP] != BNG_QOS_NO_POLICER)
+	      /* The IP a bridged session carries is its owner's to work
+	       * as a terminated session's is (ADR 0119). */
+	      if (ip_len0 && bng_pppoe_off_owner (sess0, thread_index))
 		{
-		  if (PREDICT_FALSE (sess0->owner != thread_index))
-		    {
-		      owner0 = sess0->owner;
-		      action0 = ACTION_HANDOFF;
-		      error0 = BNG_PPPOE_INPUT_ERROR_HANDOFF;
-		      goto done;
-		    }
-		  if (bng_qos_police (pm->qos, sess0->policer[BNG_QOS_UP],
-				      ppp0 + hdr0, ip_len0, time0, is_ip60,
-				      thread_index) == BNG_QOS_VERDICT_DROP)
-		    {
-		      action0 = ACTION_POLICED;
-		      error0 = BNG_PPPOE_INPUT_ERROR_POLICED;
-		      goto done;
-		    }
+		  owner0 = sess0->owner;
+		  action0 = ACTION_HANDOFF;
+		  error0 = BNG_PPPOE_INPUT_ERROR_HANDOFF;
+		  goto done;
+		}
+	      if (ip_len0 && sess0->policer[BNG_QOS_UP] != BNG_QOS_NO_POLICER &&
+		  bng_qos_police (pm->qos, sess0->policer[BNG_QOS_UP],
+				  ppp0 + hdr0, ip_len0, time0, is_ip60,
+				  thread_index) == BNG_QOS_VERDICT_DROP)
+		{
+		  action0 = ACTION_POLICED;
+		  error0 = BNG_PPPOE_INPUT_ERROR_POLICED;
+		  goto done;
 		}
 	      /* Past VER, TYPE, CODE, SESSION_ID and LENGTH, to the PPP
 	       * protocol field; padding behind LENGTH is left off. */
@@ -493,30 +503,31 @@ VLIB_NODE_FN (bng_pppoe_input_node)
 		      bng_tcp_mss_clamp (tcp0, sess0->mss4))
 		    counts[BNG_PPPOE_INPUT_ERROR_MSS_CLAMPED]++;
 		}
-	      /* The upstream policer (ADR 0060 point 2; TR-459 Table 5: QoS
-	       * after decapsulation): on the session's owner the IP packet
-	       * is metered here, before the buffer moves; off it the frame
-	       * goes to the owner's copy of this node by the frame queue,
-	       * where it is looked up and checked again (ADR 0060 point
-	       * 3). A session without a policer pays the compare of a
-	       * field already loaded. */
-	      if (sess0->policer[BNG_QOS_UP] != BNG_QOS_NO_POLICER)
+	      /* A session's IP is worked on its owner (ADR 0119): no card
+	       * hashes inside PPPoE, so a port's sessions all arrive on
+	       * one queue, and off the owner the frame goes to the
+	       * owner's copy of this node by the frame queue, where it is
+	       * looked up and checked again (ADR 0060 point 3). The
+	       * workers then share the upstream as the owners share the
+	       * sessions. */
+	      if (bng_pppoe_off_owner (sess0, thread_index))
 		{
-		  if (PREDICT_FALSE (sess0->owner != thread_index))
-		    {
-		      owner0 = sess0->owner;
-		      action0 = ACTION_HANDOFF;
-		      error0 = BNG_PPPOE_INPUT_ERROR_HANDOFF;
-		      goto done;
-		    }
-		  if (bng_qos_police (pm->qos, sess0->policer[BNG_QOS_UP], ip0,
-				      len0 - 2, time0, 0, thread_index) ==
-		      BNG_QOS_VERDICT_DROP)
-		    {
-		      action0 = ACTION_POLICED;
-		      error0 = BNG_PPPOE_INPUT_ERROR_POLICED;
-		      goto done;
-		    }
+		  owner0 = sess0->owner;
+		  action0 = ACTION_HANDOFF;
+		  error0 = BNG_PPPOE_INPUT_ERROR_HANDOFF;
+		  goto done;
+		}
+	      /* The upstream policer (ADR 0060 point 2; TR-459 Table 5: QoS
+	       * after decapsulation): the IP packet is metered here, on
+	       * the owner, before the buffer moves. */
+	      if (sess0->policer[BNG_QOS_UP] != BNG_QOS_NO_POLICER &&
+		  bng_qos_police (pm->qos, sess0->policer[BNG_QOS_UP], ip0,
+				  len0 - 2, time0, 0, thread_index) ==
+		    BNG_QOS_VERDICT_DROP)
+		{
+		  action0 = ACTION_POLICED;
+		  error0 = BNG_PPPOE_INPUT_ERROR_POLICED;
+		  goto done;
 		}
 	      vlib_buffer_advance (b0, sizeof (*h0));
 	      b0->current_length = len0 - 2;
@@ -621,27 +632,25 @@ VLIB_NODE_FN (bng_pppoe_input_node)
 		  else if (PREDICT_FALSE (ip6_ext_hdr (ip60->protocol)))
 		    counts[BNG_PPPOE_INPUT_ERROR_MSS_EXT_HDR]++;
 		}
-	      /* The upstream policer on the owner, the handoff off it
+	      /* The handoff to the owner and the upstream policer on it
 	       * (the IPv4 branch says why). The link-scoped and DAD
 	       * frames that reach decap6 are a session's and are metered
 	       * like the rest of its IP. */
-	      if (sess0->policer[BNG_QOS_UP] != BNG_QOS_NO_POLICER)
+	      if (bng_pppoe_off_owner (sess0, thread_index))
 		{
-		  if (PREDICT_FALSE (sess0->owner != thread_index))
-		    {
-		      owner0 = sess0->owner;
-		      action0 = ACTION_HANDOFF;
-		      error0 = BNG_PPPOE_INPUT_ERROR_HANDOFF;
-		      goto done;
-		    }
-		  if (bng_qos_police (pm->qos, sess0->policer[BNG_QOS_UP], ip60,
-				      len0 - 2, time0, 1, thread_index) ==
-		      BNG_QOS_VERDICT_DROP)
-		    {
-		      action0 = ACTION_POLICED;
-		      error0 = BNG_PPPOE_INPUT_ERROR_POLICED;
-		      goto done;
-		    }
+		  owner0 = sess0->owner;
+		  action0 = ACTION_HANDOFF;
+		  error0 = BNG_PPPOE_INPUT_ERROR_HANDOFF;
+		  goto done;
+		}
+	      if (sess0->policer[BNG_QOS_UP] != BNG_QOS_NO_POLICER &&
+		  bng_qos_police (pm->qos, sess0->policer[BNG_QOS_UP], ip60,
+				  len0 - 2, time0, 1, thread_index) ==
+		    BNG_QOS_VERDICT_DROP)
+		{
+		  action0 = ACTION_POLICED;
+		  error0 = BNG_PPPOE_INPUT_ERROR_POLICED;
+		  goto done;
 		}
 	      vlib_buffer_advance (b0, sizeof (*h0));
 	      b0->current_length = len0 - 2;

@@ -174,3 +174,53 @@ were.
 Each figure is the mean of the runs taken (two to five); a row's runs
 differ by under half a clock except bridge-up, whose runs on main
 alone span 50.7 to 54.0, so its three columns are one figure.
+
+## A session's frames reach its owner (osvbng ADR 0119)
+
+Measured 2026-12-18 on the lab's load rig, not on the Clocks/Packet
+rig: deploy/box on both ports of a ConnectX-5 Ex, eight workers, a
+thousand PPPoE sessions under the mix of packet sizes each way for a
+minute, BNG Blaster the generator (osvbng tests/67-load-steady's
+case, by hand). Upstream of every session arrives on one queue of the
+access port unless the card steers it.
+
+| What brings a frame to its owner | 10 Gb/s each way | 15 Gb/s | 20 Gb/s |
+| --- | --- | --- | --- |
+| nothing (before): one worker carries the upstream | nothing lost | 18.1 % of upstream lost | - |
+| the hand-off in bng-pppoe-input alone | nothing lost | 2.8 % of upstream lost | - |
+| the spread at receive (`bng_pppoe steering software`) | nothing lost | nothing lost | 14.1 % of upstream lost |
+| the card's rules | - | nothing lost | upstream whole; the generator did not count the downstream |
+
+On the worker polling the queue, with the spread: dpdk-input 175
+clocks a packet, bng-pppoe-spread 100. The spread's cost is the
+packet's first line, which nothing before it reads, and the enqueue;
+prefetching the session table's bucket in a first pass moved it from
+100 to 99 and was not kept. A rule costs the ConnectX-5 270
+microseconds to install and 190 to remove. Asked under the barrier, a
+thousand sessions leaving together delayed other sessions' frames by
+up to 16 ms and a flow lost up to 24 frames; asked by the process,
+the largest delay of the run was 0.65 ms and no flow lost a frame.
+
+## Where the data path's code starts
+
+Measured 2026-12-18 with `PERF_SCENARIO=pppoe-baseline.sh make
+vpp-perf` on a lab node, two runs a column, saturated, clocks a
+packet. The change of ADR 0119 adds one compare of a loaded field to
+bng-pppoe-input's IP paths and nothing to the encap nodes, yet the
+first build of it showed bng-pppoe-encap4 at 31.7 where main had
+27.9. Main with nothing changed but the order of its sources in
+CMakeLists.txt showed 31.3: the node's cost depended on what the
+linker had put ahead of it. The data path's sources are now compiled
+with `-falign-functions=64 -falign-loops=32`.
+
+| scenario | main | main, sources reordered | ADR 0119, unaligned | functions aligned | functions and loops aligned |
+| --- | --- | --- | --- | --- | --- |
+| decap: bng-pppoe-input | 45.0 | 44.7 | 46.2 | 42.7 | 44.2 |
+| spoofed: bng-pppoe-input | 50.4 | 50.4 | 50.9 | 51.8 | 52.4 |
+| syn: bng-pppoe-input | 60.7 | 60.6 | 61.2 | 59.5 | 61.8 |
+| encap: bng-pppoe-encap4 | 27.9 | 31.3 | 31.7 | 30.9 | 28.9 |
+
+The last column is what is built: the two forwarding paths together
+cost 73.1 where main's cost 72.9, and neither moves with the link
+order by more than a clock. The source check's drop path is two
+clocks dearer for it.
