@@ -33,6 +33,14 @@ review bar; both govern every plugin PR.
   plugin repo without the
   review bar and the guide, and never the four external GPL
   contributions named in osvbng's CLAUDE.md.
+- Find the root cause; never tune past a symptom (osvbng's CLAUDE.md,
+  rule 14). A timer, a retry, a wider tolerance or a sleep is never
+  the answer to behaviour that is not understood: when something is
+  slow, flaps or passes only some of the time, find the event that
+  caused it from timestamped evidence of the component that did it,
+  down to the line of code or the protocol rule, and remove that
+  cause. An unstable test is a defect report about the product until
+  proven otherwise. What is not yet understood is said so.
 
 ## Build
 
