@@ -1,0 +1,98 @@
+Problem: lcp_kernel_resync (patch 0011) starts the listener's synchronization by the path a socket error takes, and that path waits: sync_attempt_delay_ms (2 s) before the dumps, to wait out the notification storm that caused the error, and sync_batch_delay_ms (20 ms) after every batch of dump replies, at least once for each of the four kinds. A requested synchronization follows no storm. An agent asks for it once it has put the pairs and tables back after a restart, and until it has run every route the kernel kept is missing from the FIB: on a provider edge the VRFs' labels, so labelled traffic for the VRF is dropped for those two seconds and more by a wait nothing needs. Measured on osvbng's tests/25-l3vpn: the request at restore, the first dump 2.0 s later.
+Fix: the request marks the next synchronization as asked for. That one starts when the process node runs, and between its batches it yields to the main thread and reads on. A socket error during it is retried by the error's own path, waits included; a request that arrives while an error's synchronization is running starts it again, since that one began before whatever the requester had put back.
+Upstream: not submitted; goes with patch 0011.
+Upstream-Status: local-only
+
+diff --git a/src/plugins/linux-cp/lcp_nl.c b/src/plugins/linux-cp/lcp_nl.c
+index 5683cea..87cb5c1 100644
+--- a/src/plugins/linux-cp/lcp_nl.c
++++ b/src/plugins/linux-cp/lcp_nl.c
+@@ -63,6 +63,12 @@ typedef struct nl_main
+ 
+   nl_status_t nl_status;
+ 
++  /* The next synchronization was asked for (lcp_kernel_resync), not
++   * caused by a socket error: it starts at once and yields between
++   * its batches instead of waiting.
++   */
++  u8 sync_requested;
++
+   struct nl_sock *sk_route;
+   struct nl_sock *sk_route_sync[NL_SOCK_TYPES_N];
+   vlib_log_class_t nl_logger;
+@@ -545,6 +551,7 @@ nl_route_process (vlib_main_t *vm, vlib_node_runtime_t *node,
+   f64 wait_time = DAY_F64;
+   int n_msgs;
+   int is_done;
++  u8 requested;
+ 
+   while (1)
+     {
+@@ -592,11 +599,19 @@ nl_route_process (vlib_main_t *vm, vlib_node_runtime_t *node,
+ 
+ 	  /* Wait some time before next synchronization attempt. Allows to
+ 	   * reduce the number of failed attempts that stall the main thread by
+-	   * waiting out the notification storm
++	   * waiting out the notification storm. A synchronization that was
++	   * asked for follows no storm and no failed attempt: whoever asked
++	   * has just put the pairs and tables back after a restart and the
++	   * routes it reads are missing until it has run, so it starts now.
+ 	   */
+-	  NL_INFO ("Wait before next synchronization attempt for %ums",
+-		   nm->sync_attempt_delay_ms);
+-	  vlib_process_suspend (vm, nm->sync_attempt_delay_ms * 1e-3);
++	  requested = nm->sync_requested;
++	  nm->sync_requested = 0;
++	  if (!requested)
++	    {
++	      NL_INFO ("Wait before next synchronization attempt for %ums",
++		       nm->sync_attempt_delay_ms);
++	      vlib_process_suspend (vm, nm->sync_attempt_delay_ms * 1e-3);
++	    }
+ 
+ 	  /* Open netlink synchronization socket, one for every data type of
+ 	   * interest: link, address, neighbor, and route. That is needed to
+@@ -652,10 +667,14 @@ nl_route_process (vlib_main_t *vm, vlib_node_runtime_t *node,
+        * error event is expected because read event is suppressed.            \
+        * Allows not to stall the main thread and detect errors on the         \
+        * notification socket that will make synchronization                   \
+-       * incomplete                                                           \
++       * incomplete. One that was asked for gives the main thread its         \
++       * turn and reads on: the pause between batches paces a storm.          \
+        */                                                                     \
+-      vlib_process_wait_for_event_or_clock (vm,                               \
+-					    nm->sync_batch_delay_ms * 1e-3);  \
++      if (requested)                                                          \
++	vlib_process_yield (vm);                                              \
++      else                                                                    \
++	vlib_process_wait_for_event_or_clock (                                \
++	  vm, nm->sync_batch_delay_ms * 1e-3);                                \
+       event_type = vlib_process_get_events (vm, &event_data);                 \
+       vec_reset_length (event_data);                                          \
+                                                                               \
+@@ -1027,18 +1046,22 @@ lcp_nl_close_sync_socket (nl_sock_type_t sock_type)
+ /*
+  * A synchronization asked for from outside (lcp_kernel_resync): the
+  * path a socket error takes, so the process node closes the
+- * notification socket, dumps every kind and opens it again. With no
+- * socket open there is no pair and nothing to mirror.
++ * notification socket, dumps every kind and opens it again, without
++ * the waits that path has for a notification storm. With no socket
++ * open there is no pair and nothing to mirror, unless a
++ * synchronization has it closed: that one began before the request
++ * and is started again by it.
+  */
+ static void
+ lcp_nl_kernel_resync (void)
+ {
+   nl_main_t *nm = &nl_main;
+ 
+-  if (!nm->sk_route)
++  if (!nm->sk_route && nm->nl_status != NL_STATUS_SYNC)
+     return;
+ 
+   NL_INFO ("Synchronization requested");
++  nm->sync_requested = 1;
+   vlib_process_signal_event (vlib_get_main (), nl_route_process_node.index,
+ 			     NL_EVENT_ERR, 0);
+ }
