@@ -1,0 +1,87 @@
+Problem: a virtio NIC whose host gives it an MTU (QEMU's host_mtu, a cloud's virtio-net) never initialises: the port stays in pmd-init-fail. dpdk_device_setup sizes the frame from max_rx_pktlen alone (9728 for virtio) and sets the device's MTU from it, while such a device reports the host's MTU as its max_mtu and refuses anything above. Measured in a KVM guest on this queue: host_mtu=1500 fails with and without no-multi-seg ("MTU (8996) > device max MTU (1500)", rte_eth_dev_configure -22); host_mtu=9000 fails with no-multi-seg alone (rte_eth_rx_queue_setup -22), because the driver frame overhead is guessed. VPP reads the overhead as max_rx_pktlen less max_mtu, which for a given MTU is thousands, so it falls back to 26 (Ethernet, two VLAN tags, CRC); the virtio PMD counts 30 (Ethernet, one tag, its own 12 byte header), and a single-segment frame sized with 26 asks for an MTU 4 bytes past the buffer.
+Fix: the supported frame size is bounded by max_mtu plus the driver's overhead when the device reports a real limit (not 0, not UINT16_MAX). Where max_mtu is derived from max_rx_pktlen, as on every other device, the bound is max_rx_pktlen itself and nothing changes. A driver entry may name its frame overhead (frame_overhead in dpdk_driver_t), used where the difference says nothing; net_virtio's is 30.
+Upstream: not submitted. Prior art: VyOS fixes the same two failures (vyos-vpp-patches, T9798 and T9828, Nataliia Solomko, 2026); written from the defect as reproduced here, with the bound on the driver's overhead alone so that no other device's frame size moves. To be proposed on gerrit against master, which has the same code.
+Upstream-Status: local-only
+
+diff --git a/src/plugins/dpdk/device/common.c b/src/plugins/dpdk/device/common.c
+index 85da408..cec935f 100644
+--- a/src/plugins/dpdk/device/common.c
++++ b/src/plugins/dpdk/device/common.c
+@@ -227,6 +227,29 @@ dpdk_device_setup (dpdk_device_t *xd)
+   else
+     xd->max_supported_frame_size = dev_info.max_rx_pktlen;
+ 
++  /* max_rx_pktlen is what the device can receive, max_mtu what it may
++   * be set to, and a device can be given less of the second than the
++   * first allows (virtio under a host MTU). A frame sized from the
++   * first alone asks for an MTU the device refuses, and the port never
++   * configures. The bound is max_mtu plus the driver's overhead, the
++   * frame whose MTU is max_mtu: where the two figures agree, as on
++   * every device that derives one from the other, it is max_rx_pktlen
++   * itself and changes nothing. UINT16_MAX is a PMD's "no limit" and 0
++   * one that reports none. */
++  if (dev_info.max_mtu != 0 && dev_info.max_mtu != UINT16_MAX)
++    {
++      u32 limit = dev_info.max_mtu + xd->driver_frame_overhead;
++
++      if (limit < xd->max_supported_frame_size)
++	{
++	  dpdk_log_notice ("[%u] frame size %u limited to %u by the device's "
++			   "max MTU %u",
++			   xd->port_id, xd->max_supported_frame_size, limit,
++			   dev_info.max_mtu);
++	  xd->max_supported_frame_size = limit;
++	}
++    }
++
+   max_frame_size = clib_min (xd->max_supported_frame_size,
+ 			     ethernet_main.default_mtu + hi->frame_overhead);
+ 
+diff --git a/src/plugins/dpdk/device/dpdk.h b/src/plugins/dpdk/device/dpdk.h
+index 43008b4..5eb9f88 100644
+--- a/src/plugins/dpdk/device/dpdk.h
++++ b/src/plugins/dpdk/device/dpdk.h
+@@ -131,6 +131,10 @@ typedef struct
+   u32 use_intel_phdr_cksum : 1;
+   u32 int_unmaskable : 1;
+   u32 need_tx_prepare : 1;
++  /* What the PMD adds to an MTU to size a frame, for a device whose
++   * max_rx_pktlen less max_mtu does not say it (a max_mtu the device
++   * was given rather than one derived from the frame). 0 is unknown. */
++  u8 frame_overhead;
+ } dpdk_driver_t;
+ 
+ dpdk_driver_t *dpdk_driver_find (const char *name, const char **desc);
+diff --git a/src/plugins/dpdk/device/driver.c b/src/plugins/dpdk/device/driver.c
+index 29611c7..333a447 100644
+--- a/src/plugins/dpdk/device/driver.c
++++ b/src/plugins/dpdk/device/driver.c
+@@ -132,6 +132,10 @@ static dpdk_driver_t dpdk_drivers[] = {
+     .n_tx_desc = 256,
+     .mq_mode_none = 1,
+     .enable_rxq_int = 1,
++    /* virtio_ethdev.c sizes a frame as the MTU plus the Ethernet
++     * header, one VLAN tag and its own 12 byte header (mergeable RX
++     * buffers or VIRTIO 1). */
++    .frame_overhead = 30,
+   },
+   {
+     .drivers = DPDK_DRIVERS ({ "net_gve", "Google vNIC" }),
+diff --git a/src/plugins/dpdk/device/init.c b/src/plugins/dpdk/device/init.c
+index a3fc275..b31223a 100644
+--- a/src/plugins/dpdk/device/init.c
++++ b/src/plugins/dpdk/device/init.c
+@@ -603,6 +603,13 @@ dpdk_lib_init (dpdk_main_t * dm)
+       /* attempt to protect from bogus value provided by pmd */
+       if (q < (2 * xd->driver_frame_overhead) && q > 0 && di.max_mtu != UINT16_MAX)
+ 	xd->driver_frame_overhead = q;
++      /* A virtio device given an MTU by its host reports that as
++       * max_mtu, so the difference is thousands and says nothing: the
++       * driver's own figure stands in for the guess above, which is 4
++       * short for virtio and sizes a single-segment frame past the
++       * buffer. */
++      else if (dr && dr->frame_overhead)
++	xd->driver_frame_overhead = dr->frame_overhead;
+       dpdk_log_debug ("[%u] min_mtu: %u, max_mtu: %u, min_rx_bufsize: %u, "
+ 		      "max_rx_pktlen: %u, max_lro_pkt_size: %u",
+ 		      xd->port_id, di.min_mtu, di.max_mtu, di.min_rx_bufsize, di.max_rx_pktlen,
