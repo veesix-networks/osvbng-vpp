@@ -41,6 +41,14 @@ review bar; both govern every plugin PR.
   down to the line of code or the protocol rule, and remove that
   cause. An unstable test is a defect report about the product until
   proven otherwise. What is not yet understood is said so.
+- Timers are the operator's (osvbng's CLAUDE.md, rule 15). The product
+  never times failover or the subscriber dataplane with a timer of its
+  own: the only timers on a failover or recovery path are the protocol
+  timers the operator configured, and everything the product does
+  there is started by the event that makes it possible. No hold time,
+  settle delay, backoff, debounce or poll interval chosen in code
+  decides when something recovers; where an event is missing, the
+  work is to get the event. Tuning a timer is never a fix.
 
 ## Build
 
