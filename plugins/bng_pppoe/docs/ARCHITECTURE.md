@@ -73,6 +73,9 @@ timer handle and the one flag the workers write.
 | `bng-pppoe-encap4` | internal | ip4-lookup through the DPO, and its own frame queue | TTL, checksum and MRU (ICMP with DF, ip4-frag without), the downstream policer on the owner, then the rewrite with the PPPoE LENGTH written |
 | `bng-pppoe-encap6` | internal | ip6-lookup through the DPO, and its own frame queue | hop limit, MRU (ICMPv6 Packet Too Big, never a fragment), the downstream policer on the owner, then the rewrite with the PPP protocol patched to 0x0057 and the PPPoE LENGTH written |
 | `bng-pppoe-bridge-encap` | internal | `bng-l2tp-input4` and `bng-l2tp-input6` by next-arc, and its own frame queue | a handed-off session's downstream: the MRU, the policer and the scheduler on the owner, then the rewrite up to the PPPoE LENGTH in front of the PPP frame as it came |
+| `bng-pppoe-spread` | internal | the receive arc (`device-input`) of a port whose card steers nothing, ahead of ethernet-input | reads the Ethernet header, up to two tags and the PPPoE session id, finds the session's owner in the session table's entry and hands the frame to it; everything else goes on along the arc |
+| `bng-pppoe-spread-handoff` | internal | the spread's frame queue, on the owner | resumes the arc the frame was taken off |
+| `bng-pppoe-steer-process` | process | an event a session add or delete | asks a port's card for the rule that steers a client MAC to its owner's queue, and gives it back, off the barrier |
 | `bng-pppoe-echo-process` | process | the clock, once a second | the timer wheel: generates Echo-Requests, counts misses, raises the event |
 
 The input node reads the client MAC through `l2_hdr_offset`, never by
@@ -244,6 +247,47 @@ the mark on a group that is not marked announces nothing, so a control
 plane may re-apply the mark freely. `show bng_pppoe sessions` counts
 the activation echoes sent.
 
+## A session's frames reach its owner (osvbng ADR 0119)
+
+No card hashes inside PPPoE, so a port's PPPoE sessions all arrive on
+one receive queue and, left there, one worker carries the port's whole
+upstream. Every session has an owner worker (bng_qos chooses it at the
+add, from the session's table and address), and three things bring a
+session's frames to it, each a backstop for the one before:
+
+- **The card** (`bng_pppoe_steer.c`). A card with flow rules takes one
+  that matches a source MAC and names a queue. Each session asks for
+  the rule that sends its client's MAC to the queue its owner polls,
+  through VPP's flow API, so nothing here knows a card by name. The
+  frames then arrive on the owner and no worker receives for another.
+  A rule is a client MAC's on a port: two sessions of one MAC there
+  share the first one's. Installing or removing a rule takes a card
+  some 0.2 ms, so the session handlers, which hold the barrier, only
+  queue the request and a process asks the card with the workers
+  running; a session forwards by the next path until its rule is in.
+- **The spread at receive** (`bng_pppoe_spread.c`). The first time a
+  port's card refuses a rule (or a port is an aggregate, which has no
+  card of its own), the port is remembered and never asked again, and
+  `bng-pppoe-spread` joins its receive arc, or its members'. The worker
+  polling the queue then pays the receive, that node and the hand-off
+  for a frame, and the owner pays the rest. The session table's entry
+  carries the owner in its high half, so the node reads no session
+  line.
+- **The hand-off in `bng-pppoe-input`**. A session's IP that arrives
+  off its owner is handed to it on the node's own frame queue, as a
+  policed session's always was: a session whose rule is not in the
+  card yet, an owner that polls no queue of the port, a rule naming
+  the queue of an owner that has since moved.
+
+Whichever path, every frame of a session is worked by one worker, a
+hand-off never waits (a frame the owner's queue has no room for is
+dropped and counted by the node that held it) and a handed-off frame
+is never handed on again. `show bng_pppoe steering` says what the
+cards hold, what a rule costs and which ports spread in software; a
+session's line says which queue it is steered to. `bng_pppoe steering
+software` stops asking the cards, for measuring the spread on a card
+that steers.
+
 ## Policing (ADR 0060, api 1.6)
 
 The shape is bng_ipoe's (its ARCHITECTURE.md, "Policing"): a policer
@@ -284,7 +328,10 @@ data path never touches the echo line. Per-session counters are
 combined counters per thread, summed on dump and in the CLI; they are
 what the session statistics report will read. A policed session's
 buckets and a shaped session's queues are written by its owner thread
-alone (bng_qos's affinity statement).
+alone (bng_qos's affinity statement). The cards' rules and the
+requests for them are the main thread's alone; the steer process asks
+a card outside the barrier, which no worker's state depends on, and
+takes the barrier once a port to add the spread to its receive arc.
 
 ## Known limits
 

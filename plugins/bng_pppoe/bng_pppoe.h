@@ -223,6 +223,26 @@ typedef struct
   u32 client_pid;
 } bng_pppoe_event_client_t;
 
+/* A client MAC on a port and the card's rule for it, if the card gave
+ * one: its frames to one receive queue, held by every session of that
+ * MAC there. The key is the port's hardware index over the MAC. */
+typedef struct
+{
+  u64 key;
+  u32 flow_index; /* ~0 while the card holds no rule */
+  u32 queue;
+  u32 refs;
+} bng_pppoe_steer_t;
+
+/* What a session add or delete wants of the card, served in order off
+ * the barrier (bng_pppoe_steer.c). */
+typedef struct
+{
+  u64 key;
+  u16 owner;
+  u8 is_add;
+} bng_pppoe_steer_request_t;
+
 typedef struct
 {
   bng_pppoe_session_t *sessions; /* pool, main thread writes under the barrier */
@@ -299,6 +319,29 @@ typedef struct
   vlib_log_class_t log_class;
   vlib_main_t *vlib_main;
   vnet_main_t *vnet_main;
+
+  /*
+   * The cards' rules that steer a session's frames to its owner's
+   * queue (bng_pppoe_steer.c; osvbng ADR 0119): a pool, found by port
+   * and client MAC, the requests not yet put to a card, and the ports
+   * whose card refused one. Main thread only.
+   */
+  bng_pppoe_steer_t *steers;
+  uword *steer_by_mac;
+  bng_pppoe_steer_request_t *steer_requests;
+  clib_bitmap_t *steer_refused;
+  u64 steer_failed;
+  u64 steer_adds;
+  u64 steer_dels;
+  f64 steer_add_seconds;
+  f64 steer_del_seconds;
+  u8 steer_software; /* no card is asked (bng_pppoe steering software) */
+
+  /* The ports whose receive arc runs bng-pppoe-spread
+   * (bng_pppoe_spread.c), by sw_if_index, and the frame queue of its
+   * hand-off. */
+  clib_bitmap_t *spread_enabled;
+  u32 fq_spread;
 } bng_pppoe_main_t;
 
 extern bng_pppoe_main_t bng_pppoe_main;
@@ -366,6 +409,17 @@ int bng_pppoe_group_announce (const u8 *name);
 u16 bng_pppoe_group_index (const u8 *name);
 /* The name of a group index, "" for NO_GROUP. */
 const u8 *bng_pppoe_group_name (u16 group);
+/* The card's rule for a session's frames (bng_pppoe_steer.c): asked for
+ * once the session's line is written, given back before it goes. */
+void bng_pppoe_steer_add (const bng_pppoe_session_t *sess);
+void bng_pppoe_steer_del (const bng_pppoe_session_t *sess);
+extern vlib_node_registration_t bng_pppoe_steer_process_node;
+/* The software spread at receive for a port whose card steers nothing
+ * (bng_pppoe_spread.c). Off the barrier: it takes it. */
+void bng_pppoe_spread_enable (u32 hw_if_index);
+extern vlib_node_registration_t bng_pppoe_spread_handoff_node;
+format_function_t format_bng_pppoe_steer;
+
 void bng_pppoe_send_keepalive_event (u32 session_index);
 void bng_pppoe_echo_tick (vlib_main_t *vm, u32 *expired);
 
@@ -380,6 +434,22 @@ bng_pppoe_make_key (const u8 *mac, u16 session_id_net)
   u64 k = 0;
   clib_memcpy_fast (&k, mac, 6);
   return k | ((u64) session_id_net << 48);
+}
+
+/* A session table entry's value: the session's index in the low half,
+ * which every lookup reads, and its owner in the high half, which
+ * bng-pppoe-spread reads so that it touches no session line. Written
+ * at the add and again when the owner moves. */
+static_always_inline u64
+bng_pppoe_entry (u32 session_index, u16 owner)
+{
+  return session_index | ((u64) owner << 32);
+}
+
+static_always_inline u16
+bng_pppoe_entry_owner (u64 value)
+{
+  return value >> 32;
 }
 
 static_always_inline int
