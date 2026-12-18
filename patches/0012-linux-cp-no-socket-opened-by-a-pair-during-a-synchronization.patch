@@ -1,0 +1,25 @@
+Problem: lcp_nl_pair_add_cb opens the notification socket whenever none is open. A synchronization (after a socket error, or asked for with lcp_kernel_resync, patch 0011) closes the socket, suspends for sync_attempt_delay_ms (2 s) and then opens it again itself before its dumps. A pair added in that window opens a socket of its own; the synchronization's lcp_nl_open_socket then allocates another over it, moves the poll file to the new descriptor and never closes the first, which stays in the poll set, subscribed to every routing group and read by nobody. From its first notification it is readable for ever and the main thread spins on it: measured on osvbng's tests/12 lab, a loopback paired 145 ms after a requested synchronization left the netlink file's read count at 552,294 and rising by about 8,500 a second, against 23 on the member beside it.
+Fix: lcp_nl_pair_add_cb returns while a synchronization holds the socket closed. The synchronization opens the socket and dumps the links, addresses, neighbours and routes afterwards, the new pair's among them, so nothing is missed.
+Upstream: not submitted. Found 2026-12-18 while checking VyOS's T9481 fix against this tree: theirs is for a tree whose callback drains instead (a drain on the closed socket signals an error that aborts the synchronization), which this tree cannot reach. To be proposed on gerrit against master.
+Upstream-Status: local-only
+
+diff --git a/src/plugins/linux-cp/lcp_nl.c b/src/plugins/linux-cp/lcp_nl.c
+index 79fa763..5683cea 100644
+--- a/src/plugins/linux-cp/lcp_nl.c
++++ b/src/plugins/linux-cp/lcp_nl.c
+@@ -748,6 +748,15 @@ lcp_nl_pair_add_cb (lcp_itf_pair_t *pair)
+ {
+   nl_main_t *nm = &nl_main;
+ 
++  /* A synchronization has closed the socket and opens it again itself,
++   * before its dumps, which read this pair with everything else. A
++   * socket opened here in between is overwritten by that one and never
++   * closed: it stays in the poll set under the same file, readable for
++   * ever since nothing reads it, and the main thread spins on it.
++   */
++  if (!nm->sk_route && nm->nl_status == NL_STATUS_SYNC)
++    return;
++
+   if (!nm->sk_route)
+     {
+       NL_INFO ("pair_add_cb: Opening netlink socket, LCP pairs %u", lcp_itf_num_pairs ());

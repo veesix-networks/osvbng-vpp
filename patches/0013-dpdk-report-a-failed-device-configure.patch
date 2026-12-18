@@ -1,0 +1,18 @@
+Problem: dpdk_device_setup keeps the return value of rte_eth_dev_configure only to retry without the RX queue interrupt, then drops it. A device the PMD refuses to configure (an MTU above the NIC's limit, an offload it cannot take) shows up as the queue setup errors that follow, which name the queues and hide the cause.
+Fix: a configuration that still fails after the retry is recorded with dpdk_device_error, as the queue setups' failures are, so `show hardware-interfaces` names rte_eth_dev_configure and its errno first.
+Upstream: not submitted. Prior art: VyOS reports the same failure the same way (vyos-vpp-patches, T9798, Nataliia Solomko, 2026); written from the defect, the only shape the function's own idiom allows. To be proposed on gerrit against master, which has the same code.
+Upstream-Status: local-only
+
+diff --git a/src/plugins/dpdk/device/common.c b/src/plugins/dpdk/device/common.c
+index 29bfdea..85da408 100644
+--- a/src/plugins/dpdk/device/common.c
++++ b/src/plugins/dpdk/device/common.c
+@@ -240,6 +240,8 @@ retry:
+       conf.intr_conf.rxq = 0;
+       goto retry;
+     }
++  if (rv < 0)
++    dpdk_device_error (xd, "rte_eth_dev_configure", rv);
+ 
+   hi->max_frame_size = 0;
+   vnet_hw_interface_set_max_frame_size (vnm, xd->hw_if_index, max_frame_size);
