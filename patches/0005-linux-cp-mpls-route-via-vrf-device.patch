@@ -1,10 +1,10 @@
 Problem: a kernel route whose next hop is a VRF device is the kernel's "look up in the device's table", resolved by a second lookup per packet, and FRR installs two kinds of route that way. The per-VRF label of a BGP/MPLS IP VPN (rfc4364 section 5): "80 dev cust proto bgp" for a VRF cust exporting to the VPN family, one label per address family in the same shape ("81 dev cust" for the IPv6 family), the kernel popping the label and reading the payload's family from its version nibble. And a route leaked between VRFs or between a VRF and the default table through the VPN RIB (rfc4364 section 4.3.6; FRR's "VRF Route Leaking"): "192.168.123.0/24 dev cust proto bgp" in the default table for a prefix of VRF cust, bgpd rewriting the next hop interface of a leaked network or redistributed route to the source VRF's device "to let the kernel decide with double lookup" (bgp_mplsvpn.c vpn_leak_to_vrf_update_onevrf). lcp_router_route_path_parse keeps a path only when the next hop's ifindex resolves to a paired interface or a sub-interface the plugin made, so both reach VPP with no path and are dropped ("no paths for route"): a labelled packet arriving from the core for the VRF is dropped by mpls-lookup, and a packet in the default table for a leaked VRF prefix is dropped by ip4-lookup. A PE whose VRF routes are mirrored by linux-cp forwards toward the core and never from it, and leaks nothing. The label route carries no payload family either: a VPP label carries one payload protocol, so a per-family lookup would forward one family and drop the other.
-Fix: VRF links are recorded by ifindex with their table id from the link messages linux-cp receives (rtnl_link_is_vrf, rtnl_link_vrf_get_tableid), a link it never heard of (a VRF device made before the first pair opened the netlink socket) asked of the kernel once when a route names it (rtnl_link_get_kernel on a socket in the plugin's namespace), a device found to be no VRF remembered as such so the next route via it costs no exchange. A label route via a VRF device becomes the end-of-stack entry alone, on an exclusive path carrying a DPO of the plugin's own (lcp_mpls_vrf.c): its node reads the version nibble of the popped packet and hands it to VPP's own ip4 or ip6 pipe-mode disposition over a lookup in the VRF's table of that family (lcp_router_table_k2f, the mapping the IP routes already use), a drop where the VRF has no table of a family, a drop with its own counter for a payload that is neither (rfc3032 section 2.2: a label may be shared by protocols the network layer header tells apart; an unidentifiable payload is discarded). An IP route via a VRF device becomes a FIB_ROUTE_PATH_DEAG path into the VRF's table of the route's own family, the second lookup the kernel does made VPP's "via ip4-lookup-in-table", added and removed with the route as any path is. Nothing of VPP core changes.
-Upstream: not submitted: found 2026-11-14 building osvbng's L3VPN suite against FRR 10.7.1, the IPv6 half added 2026-11-15, the leaked IP route 2026-11-16; to be proposed on gerrit against master, which carries the same code.
+Fix: VRF links are recorded by ifindex with their table id from the link messages linux-cp receives (rtnl_link_is_vrf, rtnl_link_vrf_get_tableid), a link it never heard of (a VRF device made before the first pair opened the netlink socket) asked of the kernel once when a route names it (rtnl_link_get_kernel on a socket in the plugin's namespace), a device found to be no VRF remembered as such so the next route via it costs no exchange. A label route via a VRF device becomes the end-of-stack entry alone, on an exclusive path carrying a DPO of the plugin's own (lcp_mpls_vrf.c): its node reads the version nibble of the popped packet and hands it to VPP's own ip4 or ip6 pipe-mode disposition over a lookup in the VRF's table of that family (lcp_router_table_k2f, the mapping the IP routes already use), a drop where the VRF has no table of a family, a drop with its own counter for a payload that is neither (rfc3032 section 2.2: a label may be shared by protocols the network layer header tells apart; an unidentifiable payload is discarded). An IP route via a VRF device becomes a FIB_ROUTE_PATH_DEAG path into the VRF's table of the route's own family, the second lookup the kernel does made VPP's "via ip4-lookup-in-table", added and removed with the route as any path is. A next hop with no output device (libnl keeps one for a route carrying next hop attributes without a device, a blackhole with a realm among them) is never asked of the kernel: rtnl_link_get_kernel aborts the process on an ifindex of 0 with no name, and such a route crashed VPP when it was written (found 2026-12-18). Nothing of VPP core changes.
+Upstream: not submitted: found 2026-11-14 building osvbng's L3VPN suite against FRR 10.7.1, the IPv6 half added 2026-11-15, the leaked IP route 2026-11-16, the next hop without a device 2026-12-18; to be proposed on gerrit against master, which carries the same code.
 Upstream-Status: local-only
 
 diff --git a/src/plugins/linux-cp/CMakeLists.txt b/src/plugins/linux-cp/CMakeLists.txt
-index c891689b4..756dcf55c 100644
+index c891689..756dcf5 100644
 --- a/src/plugins/linux-cp/CMakeLists.txt
 +++ b/src/plugins/linux-cp/CMakeLists.txt
 @@ -71,6 +71,7 @@ add_vpp_plugin(linux_cp_unittest
@@ -17,7 +17,7 @@ index c891689b4..756dcf55c 100644
    LINK_LIBRARIES
 diff --git a/src/plugins/linux-cp/lcp_mpls_vrf.c b/src/plugins/linux-cp/lcp_mpls_vrf.c
 new file mode 100644
-index 000000000..231d8aa21
+index 0000000..231d8aa
 --- /dev/null
 +++ b/src/plugins/linux-cp/lcp_mpls_vrf.c
 @@ -0,0 +1,380 @@
@@ -403,7 +403,7 @@ index 000000000..231d8aa21
 +#endif /* CLIB_MARCH_VARIANT */
 diff --git a/src/plugins/linux-cp/lcp_mpls_vrf.h b/src/plugins/linux-cp/lcp_mpls_vrf.h
 new file mode 100644
-index 000000000..11375b6cf
+index 0000000..11375b6
 --- /dev/null
 +++ b/src/plugins/linux-cp/lcp_mpls_vrf.h
 @@ -0,0 +1,21 @@
@@ -429,7 +429,7 @@ index 000000000..11375b6cf
 +
 +#endif
 diff --git a/src/plugins/linux-cp/lcp_router.c b/src/plugins/linux-cp/lcp_router.c
-index a2bd4c977..b78623ffe 100644
+index a2bd4c9..74e3561 100644
 --- a/src/plugins/linux-cp/lcp_router.c
 +++ b/src/plugins/linux-cp/lcp_router.c
 @@ -4,12 +4,15 @@
@@ -509,7 +509,7 @@ index a2bd4c977..b78623ffe 100644
    else
      LCP_ROUTER_INFO ("ignore link add: %s - %s", rtnl_link_get_type (rl),
  		     rtnl_link_get_name (rl));
-@@ -1094,6 +1130,73 @@ lcp_router_mpls_nladdr_to_path (fib_route_path_t *path, struct nl_addr *addr)
+@@ -1094,6 +1130,82 @@ lcp_router_mpls_nladdr_to_path (fib_route_path_t *path, struct nl_addr *addr)
    return label_count;
  }
  
@@ -527,6 +527,15 @@ index a2bd4c977..b78623ffe 100644
 +  struct nl_sock *sk;
 +  struct rtnl_link *rl = NULL;
 +  int dest_ns_fd, curr_ns_fd = -1, err;
++
++  /*
++   * A next hop with no output device is no VRF device: libnl keeps one
++   * for a route that carries next hop attributes without a device, a
++   * blackhole with a realm among them, and rtnl_link_get_kernel aborts
++   * the process on an ifindex of 0 with no name.
++   */
++  if (0 == ifindex)
++    return -1;
 +
 +  sk = nl_socket_alloc ();
 +  if (!sk)
@@ -583,7 +592,7 @@ index a2bd4c977..b78623ffe 100644
  typedef struct lcp_router_route_path_parse_t_
  {
    fib_route_path_t *paths;
-@@ -1101,6 +1204,12 @@ typedef struct lcp_router_route_path_parse_t_
+@@ -1101,6 +1213,12 @@ typedef struct lcp_router_route_path_parse_t_
    bool is_mcast;
    fib_route_path_flags_t type_flags;
    u8 preference;
@@ -596,7 +605,7 @@ index a2bd4c977..b78623ffe 100644
  } lcp_router_route_path_parse_t;
  
  static void
-@@ -1113,6 +1222,74 @@ lcp_router_route_path_parse (struct rtnl_nexthop *rnh, void *arg)
+@@ -1113,6 +1231,74 @@ lcp_router_route_path_parse (struct rtnl_nexthop *rnh, void *arg)
  
    sw_if_index = lcp_router_intf_h2p (rtnl_route_nh_get_ifindex (rnh));
  
@@ -671,7 +680,7 @@ index a2bd4c977..b78623ffe 100644
    if (~0 != sw_if_index)
      {
        fib_protocol_t fproto;
-@@ -1285,7 +1462,15 @@ lcp_router_route_del (struct rtnl_route *rr)
+@@ -1285,7 +1471,15 @@ lcp_router_route_del (struct rtnl_route *rr)
    rtnl_route_foreach_nexthop (rr, lcp_router_route_path_parse, &np);
    lcp_router_route_path_add_special (rr, &np);
  
@@ -688,7 +697,7 @@ index a2bd4c977..b78623ffe 100644
      {
        fib_source_t fib_src;
  
-@@ -1332,6 +1517,58 @@ lcp_router_fib_route_path_dup (fib_route_path_t *old)
+@@ -1332,6 +1526,58 @@ lcp_router_fib_route_path_dup (fib_route_path_t *old)
    return new;
  }
  
@@ -747,7 +756,7 @@ index a2bd4c977..b78623ffe 100644
  static void
  lcp_router_route_add (struct rtnl_route *rr, int is_replace)
  {
-@@ -1378,7 +1615,11 @@ lcp_router_route_add (struct rtnl_route *rr, int is_replace)
+@@ -1378,7 +1624,11 @@ lcp_router_route_add (struct rtnl_route *rr, int is_replace)
    rtnl_route_foreach_nexthop (rr, lcp_router_route_path_parse, &np);
    lcp_router_route_path_add_special (rr, &np);
  
