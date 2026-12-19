@@ -25,7 +25,7 @@ review bar; both govern every plugin PR.
   (scripts/dco-check.sh). PRs are written for a public reader (ADR 0085).
 - Every pull request says whether an LLM was used, in the template's
   "LLM use" section, with the author's statement that they understand
-  and own the change (ADR 0122); the PR gate refuses a description
+  the problem and directed the decisions behind the change (ADR 0122); the PR gate refuses a description
   without it, a maintainer's included. Work starts from an issue in
   osvbng, or one here when nothing in osvbng needs it.
 - Comments are for what code cannot say: the invariant, the why, the
