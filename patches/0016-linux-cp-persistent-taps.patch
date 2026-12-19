@@ -1,0 +1,100 @@
+Problem: a pair's host tap belongs to the VPP process. When VPP ends the kernel deletes the device, its addresses and every route through it, so a restart of the dataplane is, to the routing daemons above, the loss of every interface: adjacencies are torn down, and a session that rides TCP between loopbacks (LDP, BGP) is dropped on one side while the neighbour, which saw a second of silence, keeps its own. Measured on osvbng's L3VPN lab: VPP restored 0.75 s after a kill, the path back 8 to 13 s later, once 3 min 9 s when the neighbour held a half-open LDP session to its keepalive hold.
+Fix: a startup option, persistent-taps, off by default. With it a pair's tap is created with TAP_FLAG_PERSIST, which the tap driver already has: the device stays when the process ends, with its ifindex, addresses, neighbours and routes, and the next process's pair opens the same name and is given the device that is there. Whoever sets the option removes the devices it no longer wants and, if the link is to stay up while no VPP is attached, holds a queue of each (the kernel reports no carrier on a tap with none). Sub-interface pairs need nothing: they are VLAN devices on the parent's tap and lcp_itf_pair_create already takes one that exists.
+Upstream: not submitted. To be proposed on gerrit with 0011 and 0015, which a dataplane that keeps its host interfaces needs: the routes that stayed are only read on request.
+Upstream-Status: local-only
+
+diff --git a/src/plugins/linux-cp/lcp.c b/src/plugins/linux-cp/lcp.c
+index 06f6fe0..5cc6eb4 100644
+--- a/src/plugins/linux-cp/lcp.c
++++ b/src/plugins/linux-cp/lcp.c
+@@ -143,6 +143,22 @@ lcp_get_del_static_on_link_down (void)
+   return lcpm->del_static_on_link_down;
+ }
+ 
++void
++lcp_set_persistent_taps (u8 is_persistent)
++{
++  lcp_main_t *lcpm = &lcp_main;
++
++  lcpm->persistent_taps = (is_persistent != 0);
++}
++
++u8
++lcp_get_persistent_taps (void)
++{
++  lcp_main_t *lcpm = &lcp_main;
++
++  return lcpm->persistent_taps;
++}
++
+ void
+ lcp_set_del_dynamic_on_link_down (u8 is_del)
+ {
+diff --git a/src/plugins/linux-cp/lcp.h b/src/plugins/linux-cp/lcp.h
+index 85b73f6..7680b35 100644
+--- a/src/plugins/linux-cp/lcp.h
++++ b/src/plugins/linux-cp/lcp.h
+@@ -20,6 +20,7 @@ typedef struct lcp_main_s
+   u8 lcp_sync_unnumbered;      /* Automatically sync unnumbered interfaces to LCP */
+   u8 del_static_on_link_down;  /* Delete static routes when link goes down */
+   u8 del_dynamic_on_link_down; /* Delete dynamic routes when link goes down */
++  u8 persistent_taps;	       /* Host taps outlive this process */
+   u16 num_rx_queues;
+   u16 num_tx_queues;
+   u8 test_mode;	      /* Set when Unit testing */
+@@ -45,6 +46,15 @@ int lcp_get_default_ns_fd (void);
+ void lcp_set_del_static_on_link_down (u8 is_del);
+ u8 lcp_get_del_static_on_link_down (void);
+ 
++/**
++ * Get/Set whether a pair's host tap is persistent: the kernel keeps the
++ * device, its addresses and the routes through it when this process
++ * ends, and a pair made for a host interface that exists takes it up
++ * again. Whoever sets it removes the devices it no longer wants.
++ */
++void lcp_set_persistent_taps (u8 is_persistent);
++u8 lcp_get_persistent_taps (void);
++
+ /**
+  * Get/Set whether to delete dynamic routes when the link goes down.
+  */
+diff --git a/src/plugins/linux-cp/lcp_interface.c b/src/plugins/linux-cp/lcp_interface.c
+index f0bc48f..250971c 100644
+--- a/src/plugins/linux-cp/lcp_interface.c
++++ b/src/plugins/linux-cp/lcp_interface.c
+@@ -128,6 +128,8 @@ lcp_itf_pair_show (u32 phy_sw_if_index)
+ 		   lcp_get_del_static_on_link_down () ? "on" : "off");
+   vlib_cli_output (vm, "lcp del-dynamic-on-link-down %s\n",
+ 		   lcp_get_del_dynamic_on_link_down () ? "on" : "off");
++  vlib_cli_output (vm, "lcp persistent-taps %s\n",
++		   lcp_get_persistent_taps () ? "on" : "off");
+ 
+   if (phy_sw_if_index == ~0)
+     {
+@@ -592,6 +594,8 @@ lcp_itf_pair_config (vlib_main_t *vm, unformat_input_t *input)
+ 	lcp_set_del_static_on_link_down (1 /* is_del */);
+       else if (unformat (input, "del-dynamic-on-link-down"))
+ 	lcp_set_del_dynamic_on_link_down (1 /* is_del */);
++      else if (unformat (input, "persistent-taps"))
++	lcp_set_persistent_taps (1 /* is_persistent */);
+       else if (unformat (input, "skip-route-protocol %u", &tmp))
+ 	{
+ 	  if (tmp > 255)
+@@ -1068,6 +1072,17 @@ lcp_itf_pair_create (u32 phy_sw_if_index, u8 *host_if_name,
+       if (ns && ns[0] != 0)
+ 	args.host_namespace = ns;
+ 
++      /*
++       * A persistent tap is the kernel's when this process ends: the
++       * device keeps its ifindex, its addresses and every route through
++       * it, where an ordinary tap is deleted with its last queue and
++       * the routing daemons above lose their interfaces to a restart
++       * of the dataplane. The next process's pair opens the same name
++       * and is given the device that is there.
++       */
++      if (lcp_get_persistent_taps ())
++	args.tap_flags |= TAP_FLAG_PERSIST;
++
+       vm = vlib_get_main ();
+       tap_create_if (vm, &args);
+       if (args.rv < 0)
