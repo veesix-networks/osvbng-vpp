@@ -8,6 +8,7 @@
 name: ci
 on:
   pull_request:
+    types: [opened, edited, reopened, synchronize]
   workflow_dispatch:
 concurrency:
   group: ci-${{ github.ref }}
@@ -26,3 +27,23 @@ jobs:
       - name: DCO sign-off
         if: github.event_name == 'pull_request'
         run: scripts/dco-check.sh "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
+      # Every pull request says whether an LLM was used, by keeping one
+      # of the template's two lines (osvbng's CONTRIBUTING.md, "If you
+      # use an LLM").
+      - name: The description says whether an LLM was used
+        if: github.event_name == 'pull_request'
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          none=$(printf '%s\n' "$BODY" | grep -c '^- No LLM was used for this change\.' || true)
+          used=$(printf '%s\n' "$BODY" | grep -c '^- An LLM was used for: ' || true)
+          if [ "$none" = 1 ] && [ "$used" = 0 ]; then exit 0; fi
+          if [ "$none" = 0 ] && [ "$used" = 1 ]; then
+            if printf '%s\n' "$BODY" | grep -q '^- An LLM was used for: <'; then
+              echo "::error::Say what the LLM was used for in place of the template's <...>."
+              exit 1
+            fi
+            exit 0
+          fi
+          echo "::error::The description needs its 'LLM use' section with exactly one of the template's two lines."
+          exit 1
