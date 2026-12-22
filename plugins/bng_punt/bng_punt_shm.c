@@ -28,13 +28,34 @@
 
 static clib_error_t *bng_punt_attach_handler (clib_file_t *f);
 
+/*
+ * Give the region its size with every page of it taken. ftruncate alone
+ * leaves the file sparse: a page comes from the filesystem when a ring
+ * first reaches it, and one the filesystem no longer has is a SIGBUS in
+ * the worker that writes it, with subscribers online. A container's
+ * /dev/shm is 64 MB unless it is given more, and anything else may use
+ * it too. The rings are written round and round, so every page is taken
+ * sooner or later; taken here, a shortage is an error with a number in
+ * it. Returns 0, or the errno (posix_fallocate does not set errno).
+ */
+static int
+bng_punt_shm_reserve (int fd, u32 size)
+{
+  int rv;
+
+  do
+    rv = posix_fallocate (fd, 0, size);
+  while (rv == EINTR);
+  return rv;
+}
+
 int
 bng_punt_shm_init (vlib_main_t *vm)
 {
   bng_punt_main_t *pm = &bng_punt_main;
   bng_punt_shm_header_t *hdr;
   u32 offset;
-  int fd;
+  int fd, rv;
 
   pm->n_punt_rings = vlib_get_n_threads ();
   pm->punt_ring_stride = sizeof (bng_punt_ring_header_t) +
@@ -52,9 +73,14 @@ bng_punt_shm_init (vlib_main_t *vm)
       return -1;
     }
 
-  if (ftruncate (fd, pm->shm_size) < 0)
+  rv = bng_punt_shm_reserve (fd, pm->shm_size);
+  if (rv != 0)
     {
-      vlib_log_err (pm->log_class, "ftruncate: %s", strerror (errno));
+      vlib_log_err (pm->log_class,
+		    "cannot reserve %u bytes for the punt region %s: %s",
+		    pm->shm_size, pm->shm_path, strerror (rv));
+      /* What was taken before it ran out goes back. */
+      unlink (pm->shm_path);
       close (fd);
       return -1;
     }

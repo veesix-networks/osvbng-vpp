@@ -561,7 +561,10 @@ bng_punt_main_loop_enter (vlib_main_t *vm)
   bng_punt_main_t *pm = &bng_punt_main;
 
   if (bng_punt_shm_init (vm) < 0)
-    return clib_error_return (0, "bng_punt: shared memory init failed");
+    return clib_error_return (0,
+			      "bng_punt: no punt region: %u bytes needed at "
+			      "%s; nothing is punted by this VPP",
+			      pm->shm_size, pm->shm_path);
 
   if (bng_punt_eventfd_socket_init (vm) < 0)
     return clib_error_return (0, "bng_punt: event socket init failed");
