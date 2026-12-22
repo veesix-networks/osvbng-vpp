@@ -1,63 +1,88 @@
-Problem: the Intel 82599 (X520) and the X710 family as VPP configures them do not find the IP header behind two VLAN tags, so they give every such frame no RSS hash and deliver it to queue 0: on a BNG's access port the whole QinQ upstream is received by one worker, whatever the worker count (osvbng #726). Measured with testpmd from this build's DPDK, 26.03, 32 flows a shape on four queues: 0x8100, 0x8100 and 0x88a8, 0x8100, IPv4 and IPv6, all on queue 0 on both. In the device's double VLAN mode (RTE_ETH_RX_OFFLOAD_VLAN_EXTEND) the stack whose outer TPID the device is told is spread over the four. DPDK's ixgbe guide says RSS is not supported with it; on the 82599 it works. VPP has no way to ask for the mode.
-Fix: a double_vlan_for_rss driver flag, set for net_ixgbe and net_i40e, under which the mode is on while the port has a sub-interface with two tags. The device reads one outer TPID at a time: that of the first such sub-interface until none of its kind is left. Asked for again at every device start, which resets the TPID. Turned off when VPP ends: the 82599 keeps the mode under its kernel driver and through a function level, a power and a bus reset, and its VFs then receive no frame with two tags. A refusal is logged and the port forwards as before.
-The 82599 pays nothing for the mode (123.4 clocks a frame with one tag, 123.7 with two and the mode on); the X710's receive path is patch 0019's.
+Problem: the Intel 82599 (X520) and the X710 family as VPP configures them do not find the IP header behind two VLAN tags, so they give every such frame no RSS hash and deliver it to queue 0: on a BNG's access port the whole QinQ upstream is received by one worker, whatever the worker count (osvbng #726). Measured with testpmd from this build's DPDK, 26.03, on both: 0x8100, 0x8100 and 0x88a8, 0x8100, IPv4 and IPv6, all on queue 0. In the device's double VLAN mode (RTE_ETH_RX_OFFLOAD_VLAN_EXTEND) the stack whose outer TPID the device is told is spread over every queue. DPDK's ixgbe guide says RSS is not supported with it; on the 82599 it works. VPP has no way to ask for the mode.
+Fix: a double_vlan_for_rss driver flag, set for net_ixgbe and net_i40e, under which the mode follows the port's sub-interfaces. The device reads one outer TPID at a time: 0x8100 when the port has a two tag sub-interface with it, else 0x88a8. The 82599 told 0x88a8 no longer spreads frames of one 0x8100 tag (measured), so there the mode stays off beside a one tag sub-interface: a port that is access and core at once would otherwise receive everything for its subscribers on one queue. Asked for again at every device start, which resets the TPID. Turned off when VPP ends: the 82599 keeps the mode under its kernel driver and through a function level and a power management reset, and its VFs then receive no frame with two tags. A refusal is logged and the port forwards as before. The 82599 pays nothing for the mode (123.4 clocks a frame with one tag, 123.7 with two and the mode on); the X710's receive path is patch 0019's.
 Upstream: not submitted yet.
-Upstream-Status: local-only
+Upstream-Status: pending
 
 --- a/src/plugins/dpdk/device/common.c
 +++ b/src/plugins/dpdk/device/common.c
-@@ -455,6 +455,76 @@
+@@ -455,6 +455,102 @@
    vnet_hw_if_update_runtime_data (vnm, xd->hw_if_index);
  }
  
-+/* Put the device's double VLAN mode where its sub-interfaces need it: on
-+ * while there is one with two tags, reading the outer TPID of the first
-+ * kind that came until none of that kind is left. A device that refuses
-+ * still forwards, on one queue, so a refusal is said and is no error. */
-+void
-+dpdk_device_double_vlan (dpdk_device_t *xd)
++/* The double VLAN mode a device's sub-interfaces ask for, as the outer
++ * TPID it is to read, 0 for none. 0x8100 comes first: with it the frames
++ * of one tag keep their spread on every device. With 0x88a8 some lose
++ * it, and then the mode stays off beside a sub-interface of one tag: on
++ * a port that is access and core at once that one carries what goes to
++ * the subscribers, most of the traffic. */
++static u16
++dpdk_device_double_vlan_wanted (dpdk_device_t *xd)
 +{
-+  u16 *n = xd->double_vlan_subifs;
-+  int on = n[0] || n[1];
-+  int mask, rv;
++  if (!xd->driver || !xd->driver->double_vlan_for_rss)
++    return 0;
++  if (xd->n_two_tag_subifs[0])
++    return ETHERNET_TYPE_VLAN;
++  if (xd->n_two_tag_subifs[1] &&
++      !(xd->driver->double_vlan_dot1ad_hides_one_tag && xd->n_one_tag_subifs))
++    return ETHERNET_TYPE_DOT1AD;
++  return 0;
++}
 +
-+  if (n[xd->double_vlan_dot1ad] == 0)
-+    xd->double_vlan_dot1ad = n[1] != 0;
++/* Put the device in the mode its sub-interfaces ask for, or with force
++ * even when it was already there: a start resets the device's TPID. A
++ * device that refuses still forwards, on one queue, so a refusal is said
++ * and is no error. */
++void
++dpdk_device_double_vlan (dpdk_device_t *xd, int force)
++{
++  u16 tpid = dpdk_device_double_vlan_wanted (xd);
++  int mask, rv = 0;
++
++  if (xd->n_two_tag_subifs[1] && tpid != ETHERNET_TYPE_DOT1AD &&
++      xd->driver && xd->driver->double_vlan_for_rss)
++    dpdk_log_notice ("[%u] frames with two tags, the outer 0x88a8, arrive on "
++		     "one queue beside this port's other sub-interfaces; an "
++		     "outer 0x8100 would spread them",
++		     xd->port_id);
++
++  if (tpid == xd->double_vlan_tpid && !(force && tpid))
++    return;
 +
 +  mask = rte_eth_dev_get_vlan_offload (xd->port_id);
 +  if (mask < 0)
 +    return;
-+  if (on)
-+    mask |= RTE_ETH_VLAN_EXTEND_OFFLOAD;
++
++  /* The device takes its outer TPID only while it is in the mode, so it
++   * is written after the mode goes on and put back before it goes off. */
++  if (tpid)
++    {
++      rv = rte_eth_dev_set_vlan_offload (xd->port_id,
++					 mask | RTE_ETH_VLAN_EXTEND_OFFLOAD);
++      if (rv == 0)
++	rv = rte_eth_dev_set_vlan_ether_type (
++	  xd->port_id, RTE_ETH_VLAN_TYPE_OUTER, tpid);
++    }
 +  else
 +    {
-+      /* The TPID is the mode's, so it goes back first. */
-+      if (mask & RTE_ETH_VLAN_EXTEND_OFFLOAD)
-+	rte_eth_dev_set_vlan_ether_type (
-+	  xd->port_id, RTE_ETH_VLAN_TYPE_OUTER, ETHERNET_TYPE_VLAN);
-+      mask &= ~RTE_ETH_VLAN_EXTEND_OFFLOAD;
++      rte_eth_dev_set_vlan_ether_type (
++	xd->port_id, RTE_ETH_VLAN_TYPE_OUTER, ETHERNET_TYPE_VLAN);
++      rv = rte_eth_dev_set_vlan_offload (xd->port_id,
++					 mask & ~RTE_ETH_VLAN_EXTEND_OFFLOAD);
 +    }
 +
-+  rv = rte_eth_dev_set_vlan_offload (xd->port_id, mask);
-+  if (rv == 0 && on)
-+    rv = rte_eth_dev_set_vlan_ether_type (
-+      xd->port_id, RTE_ETH_VLAN_TYPE_OUTER,
-+      xd->double_vlan_dot1ad ? ETHERNET_TYPE_DOT1AD : ETHERNET_TYPE_VLAN);
-+
 +  if (rv)
-+    dpdk_log_warn ("[%u] double VLAN mode refused, frames with two tags "
-+		   "arrive on one queue: %U",
-+		   xd->port_id, format_dpdk_rte_err, rv);
-+  else if (on)
-+    dpdk_log_notice ("[%u] double VLAN mode on, outer TPID %s", xd->port_id,
-+		     xd->double_vlan_dot1ad ? "0x88a8" : "0x8100");
++    {
++      dpdk_log_warn ("[%u] double VLAN mode refused, frames with two tags "
++		     "arrive on one queue: %U",
++		     xd->port_id, format_dpdk_rte_err, rv);
++      return;
++    }
++  xd->double_vlan_tpid = tpid;
++  if (tpid)
++    dpdk_log_notice ("[%u] double VLAN mode on, outer TPID 0x%04x",
++		     xd->port_id, tpid);
 +  else
 +    dpdk_log_notice ("[%u] double VLAN mode off", xd->port_id);
-+
-+  if (n[0] && n[1])
-+    dpdk_log_warn ("[%u] sub-interfaces with two outer TPIDs: the frames of "
-+		   "outer 0x%s arrive on one queue",
-+		   xd->port_id, xd->double_vlan_dot1ad ? "8100" : "88a8");
 +}
 +
 +/* The 82599 keeps the mode when it goes back to its kernel driver,
@@ -70,10 +95,10 @@ Upstream-Status: local-only
 +  dpdk_device_t *xd;
 +
 +  vec_foreach (xd, dpdk_main.devices)
-+    if (xd->double_vlan_subifs[0] || xd->double_vlan_subifs[1])
++    if (xd->double_vlan_tpid)
 +      {
-+	xd->double_vlan_subifs[0] = xd->double_vlan_subifs[1] = 0;
-+	dpdk_device_double_vlan (xd);
++	xd->n_two_tag_subifs[0] = xd->n_two_tag_subifs[1] = 0;
++	dpdk_device_double_vlan (xd, 0);
 +      }
 +  return 0;
 +}
@@ -83,34 +108,34 @@ Upstream-Status: local-only
  void
  dpdk_device_start (dpdk_device_t * xd)
  {
-@@ -492,6 +562,10 @@
+@@ -492,6 +588,8 @@
  
    rte_eth_allmulticast_enable (xd->port_id);
  
-+  /* The start resets the device, and the outer TPID with it. */
-+  if (xd->double_vlan_subifs[0] || xd->double_vlan_subifs[1])
-+    dpdk_device_double_vlan (xd);
++  dpdk_device_double_vlan (xd, 1);
 +
    dpdk_log_info ("Interface %U started", format_dpdk_device_name,
  		 xd->device_index);
  }
 --- a/src/plugins/dpdk/device/device.c
 +++ b/src/plugins/dpdk/device/device.c
-@@ -565,6 +565,19 @@
+@@ -565,6 +565,21 @@
    else if (xd->num_subifs)
      xd->num_subifs--;
  
-+  if (xd->driver->double_vlan_for_rss && t->sub.eth.flags.two_tags)
++  if (xd->driver->double_vlan_for_rss)
 +    {
-+      u16 *n = &xd->double_vlan_subifs[t->sub.eth.flags.dot1ad];
++      u16 *n = 0;
 +
-+      if (is_add)
++      if (t->sub.eth.flags.two_tags)
++	n = &xd->n_two_tag_subifs[t->sub.eth.flags.dot1ad];
++      else if (t->sub.eth.flags.one_tag)
++	n = &xd->n_one_tag_subifs;
++      if (n && (is_add || *n))
 +	{
-+	  if ((*n)++ == 0)
-+	    dpdk_device_double_vlan (xd);
++	  *n += is_add ? 1 : -1;
++	  dpdk_device_double_vlan (xd, 0);
 +	}
-+      else if (*n && --(*n) == 0)
-+	dpdk_device_double_vlan (xd);
 +    }
 +
    /* currently we program VLANS only for IXGBE VF */
@@ -118,7 +143,7 @@ Upstream-Status: local-only
      goto done;
 --- a/src/plugins/dpdk/device/dpdk.h
 +++ b/src/plugins/dpdk/device/dpdk.h
-@@ -126,6 +126,10 @@
+@@ -126,6 +126,13 @@
     * tag, inner-any or dot1ad sub-interface needs only its outer VID
     * programmed (or none). Without it only one exact tag is taken. */
    u32 vlan_filter_outer_tag : 1;
@@ -126,36 +151,42 @@ Upstream-Status: local-only
 +   * frames over its receive queues, only in its double VLAN mode, and
 +   * for one outer TPID at a time. The mode follows the sub-interfaces. */
 +  u32 double_vlan_for_rss : 1;
++  /* In that mode with outer TPID 0x88a8 it no longer reads past one
++   * 0x8100 tag: those frames then go to one queue in their turn. */
++  u32 double_vlan_dot1ad_hides_one_tag : 1;
    u32 mq_mode_none : 1;
    u32 interface_number_from_port_id : 1;
    u32 use_intel_phdr_cksum : 1;
-@@ -205,6 +209,11 @@
+@@ -205,6 +212,13 @@
     * filter with the last of them */
    u16 *vlan_filter_refs;
  
-+  /* two tag sub-interfaces by outer TPID, 802.1Q then 802.1ad, and which
-+   * of the two the device's double VLAN mode reads */
-+  u16 double_vlan_subifs[2];
-+  u8 double_vlan_dot1ad;
++  /* sub-interfaces with one tag, with two whose outer is 802.1Q and with
++   * two whose outer is 802.1ad, and the double VLAN mode they ask for:
++   * the outer TPID the device reads, 0 when the mode is off */
++  u16 n_one_tag_subifs;
++  u16 n_two_tag_subifs[2];
++  u16 double_vlan_tpid;
 +
    /* set by the PMD's RTE_ETH_EVENT_INTR_RESET (an interrupt thread),
     * taken by dpdk-process, which restarts the port */
    u8 reset_pending;
-@@ -395,6 +404,7 @@
+@@ -395,6 +409,7 @@
  void dpdk_device_setup (dpdk_device_t * xd);
  void dpdk_device_start (dpdk_device_t * xd);
  void dpdk_device_stop (dpdk_device_t * xd);
-+void dpdk_device_double_vlan (dpdk_device_t *xd);
++void dpdk_device_double_vlan (dpdk_device_t *xd, int force);
  int dpdk_port_state_callback (dpdk_portid_t port_id,
  			      enum rte_eth_event_type type,
  			      void *param, void *ret_param);
 --- a/src/plugins/dpdk/device/driver.c
 +++ b/src/plugins/dpdk/device/driver.c
-@@ -31,12 +31,14 @@
+@@ -31,12 +31,15 @@
    {
      .drivers = DPDK_DRIVERS ({ "net_ixgbe", "Intel 82599" }),
      .enable_rxq_int = 1,
 +    .double_vlan_for_rss = 1,
++    .double_vlan_dot1ad_hides_one_tag = 1,
      .supported_flow_actions = DPDK_VNET_FLOW_SUPPORTED_ACTIONS,
      .use_intel_phdr_cksum = 1,
    },
