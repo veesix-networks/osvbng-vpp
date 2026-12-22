@@ -1,0 +1,268 @@
+Problem: a device picks a frame's receive queue, and so the worker, from what it reads in the frame, and as VPP configures it that is the IP header alone. Every frame it finds none in goes to queue 0: PPPoE, a tag stack the device does not read past (two tags on the X710 family), whatever a layer 2 line carries. One worker then receives all of it, whatever the worker count (osvbng #726). Measured with testpmd from this build's DPDK, 26.03, 128 flows a shape on four queues: on an X710, IP behind two tags of either TPID, PPPoE under any tags and an unknown ethertype all on queue 0; on a ConnectX-5, PPPoE and an unknown ethertype on queue 0.
+Fix: a device that can is told, at each start, to spread those frames by their Ethernet header in its own hardware, with rte_flow rules of the plugin's own. net_i40e has a hash for a frame with no IP in it and is asked to take it over the MAC addresses; its first hash rule clears what it was configured to hash, so each IP kind is asked for again. mlx5 hashes IP alone and any rule takes a frame from that hash, so IP and MPLS keep it by rules of their own and, below them, the last octet of the source MAC names the queue of everything else. What a device hashed before it hashes as before, and every frame of a source MAC arrives on one queue, in order. The rules are the device's, so a bond's members have them. Neither driver keeps a rule through a stop, so they are destroyed before one. A refusal is logged and the port forwards as before. Nothing here runs per packet.
+Upstream: not submitted yet.
+Upstream-Status: pending
+
+--- a/src/plugins/dpdk/device/common.c
++++ b/src/plugins/dpdk/device/common.c
+@@ -455,6 +455,188 @@
+   vnet_hw_if_update_runtime_data (vnm, xd->hw_if_index);
+ }
+ 
++/*
++ * A device chooses a frame's receive queue, and with it the worker, from
++ * what it reads in the frame, and as it is configured above that is the
++ * IP header alone. A frame it finds none in (PPPoE, a tag stack it does
++ * not read past, whatever a layer 2 line carries) goes to queue 0, and
++ * one worker receives all of them whatever the worker count. A device
++ * that can is told here to spread those by their Ethernet header, in
++ * its own hardware; what it hashed before it hashes as before. Every
++ * frame of a source MAC still arrives on one queue, in order.
++ *
++ * The rules are the device's own, so each member of a bond has them.
++ * Neither driver keeps a rule through a stop (RTE_ETH_DEV_CAPA_FLOW_RULE_KEEP
++ * is not theirs), so they are destroyed before one and made after each
++ * start. A device that refuses one keeps what it has and says so once.
++ */
++static void
++dpdk_spread_flow (dpdk_device_t *xd, u32 priority,
++		  const struct rte_flow_item *items,
++		  const struct rte_flow_action *actions, u32 *n_refused)
++{
++  struct rte_flow_attr attr = { .ingress = 1, .priority = priority };
++  struct rte_flow_error e = { 0 };
++  struct rte_flow *flow;
++
++  flow = rte_flow_create (xd->port_id, &attr, items, actions, &e);
++  if (flow)
++    {
++      vec_add1 (xd->spread_flows, flow);
++      return;
++    }
++  if ((*n_refused)++ == 0)
++    dpdk_log_warn ("[%u] a rule that spreads frames over the receive queues "
++		   "was refused: %s",
++		   xd->port_id, e.message ? e.message : "no reason given");
++}
++
++static void
++dpdk_spread_rss (dpdk_device_t *xd, const struct rte_flow_item *items,
++		 u64 types, u16 *queues, u32 n_queues, u32 *n_refused)
++{
++  struct rte_flow_action_rss rss = { .types = types,
++				     .queue = queues,
++				     .queue_num = n_queues };
++  struct rte_flow_action actions[] = {
++    { .type = RTE_FLOW_ACTION_TYPE_RSS, .conf = &rss },
++    { .type = RTE_FLOW_ACTION_TYPE_END },
++  };
++
++  if (types)
++    dpdk_spread_flow (xd, 0, items, actions, n_refused);
++}
++
++#define DPDK_SPREAD_IP4                                                       \
++  (RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_FRAG_IPV4 | RTE_ETH_RSS_NONFRAG_IPV4_OTHER)
++#define DPDK_SPREAD_IP6                                                       \
++  (RTE_ETH_RSS_IPV6 | RTE_ETH_RSS_FRAG_IPV6 | RTE_ETH_RSS_NONFRAG_IPV6_OTHER)
++
++static void
++dpdk_device_spread (dpdk_device_t *xd)
++{
++  enum
++  {
++    ETH,
++    IP4,
++    IP6,
++    UDP,
++    TCP,
++    END
++  };
++  static const struct rte_flow_item item[] = {
++    [ETH] = { .type = RTE_FLOW_ITEM_TYPE_ETH },
++    [IP4] = { .type = RTE_FLOW_ITEM_TYPE_IPV4 },
++    [IP6] = { .type = RTE_FLOW_ITEM_TYPE_IPV6 },
++    [UDP] = { .type = RTE_FLOW_ITEM_TYPE_UDP },
++    [TCP] = { .type = RTE_FLOW_ITEM_TYPE_TCP },
++    [END] = { .type = RTE_FLOW_ITEM_TYPE_END },
++  };
++  struct rte_flow_item p[4];
++  u64 hf = xd->conf.rss_hf;
++  u32 n_queues = xd->conf.n_rx_queues, n_refused = 0;
++  u16 *queues = 0;
++
++  if (!xd->driver || !xd->driver->l2_spread || n_queues < 2 ||
++      (xd->conf.disable_rss))
++    return;
++
++  if (xd->driver->l2_spread == DPDK_L2_SPREAD_RSS_ETH)
++    {
++      /* The device has a hash for a frame it finds no IP in, which it
++       * is asked to take over the MAC addresses. Its first hash rule
++       * clears what it was configured to hash (i40e_hash_config), so
++       * each kind it hashed is asked for again, one kind a rule. */
++      static const u64 kind[][3] = {
++	{ IP4, END, RTE_ETH_RSS_FRAG_IPV4 },
++	{ IP4, END, RTE_ETH_RSS_NONFRAG_IPV4_OTHER },
++	{ IP4, UDP, RTE_ETH_RSS_NONFRAG_IPV4_UDP },
++	{ IP4, TCP, RTE_ETH_RSS_NONFRAG_IPV4_TCP },
++	{ IP6, END, RTE_ETH_RSS_FRAG_IPV6 },
++	{ IP6, END, RTE_ETH_RSS_NONFRAG_IPV6_OTHER },
++	{ IP6, UDP, RTE_ETH_RSS_NONFRAG_IPV6_UDP },
++	{ IP6, TCP, RTE_ETH_RSS_NONFRAG_IPV6_TCP },
++      };
++
++      p[0] = item[ETH];
++      p[1] = item[END];
++      dpdk_spread_rss (xd, p, RTE_ETH_RSS_ETH, 0, 0, &n_refused);
++      p[3] = item[END];
++      for (int i = 0; i < ARRAY_LEN (kind) && vec_len (xd->spread_flows); i++)
++	{
++	  p[1] = item[kind[i][0]];
++	  p[2] = item[kind[i][1]];
++	  dpdk_spread_rss (xd, p, hf & kind[i][2], 0, 0, &n_refused);
++	}
++    }
++  else
++    {
++      /* The device hashes IP and nothing else, and any rule takes a
++       * frame from that hash. So IP, and MPLS, which it reads through,
++       * keep the hash by rules of their own, and below them the last
++       * octet of the source MAC names the queue of everything else. */
++      struct rte_flow_item_eth spec = { 0 }, mask = { 0 };
++      struct rte_flow_action_queue queue;
++      struct rte_flow_action to_queue[] = {
++	{ .type = RTE_FLOW_ACTION_TYPE_QUEUE, .conf = &queue },
++	{ .type = RTE_FLOW_ACTION_TYPE_END },
++      };
++
++      vec_validate (queues, n_queues - 1);
++      for (int i = 0; i < n_queues; i++)
++	queues[i] = i;
++
++      p[0] = item[ETH];
++      p[2] = item[END];
++      p[1] = item[IP4];
++      dpdk_spread_rss (xd, p,
++		       hf & (DPDK_SPREAD_IP4 | RTE_ETH_RSS_NONFRAG_IPV4_UDP |
++			     RTE_ETH_RSS_NONFRAG_IPV4_TCP),
++		       queues, n_queues, &n_refused);
++      p[1] = item[IP6];
++      dpdk_spread_rss (xd, p,
++		       hf & (DPDK_SPREAD_IP6 | RTE_ETH_RSS_NONFRAG_IPV6_UDP |
++			     RTE_ETH_RSS_NONFRAG_IPV6_TCP),
++		       queues, n_queues, &n_refused);
++
++      p[0].spec = &spec;
++      p[0].mask = &mask;
++      p[1] = item[END];
++      spec.hdr.ether_type = clib_host_to_net_u16 (ETHERNET_TYPE_MPLS);
++      mask.hdr.ether_type = 0xffff;
++      dpdk_spread_rss (xd, p, hf, queues, n_queues, &n_refused);
++
++      spec.hdr.ether_type = mask.hdr.ether_type = 0;
++      mask.hdr.src_addr.addr_bytes[5] = 0xff;
++      for (int i = 0; i < 256 && vec_len (xd->spread_flows) && !n_refused; i++)
++	{
++	  spec.hdr.src_addr.addr_bytes[5] = i;
++	  queue.index = i % n_queues;
++	  dpdk_spread_flow (xd, 1, p, to_queue, &n_refused);
++	}
++      vec_free (queues);
++    }
++
++  if (n_refused)
++    dpdk_log_warn ("[%u] %u rules refused: frames the device does not hash "
++		   "may arrive on one queue",
++		   xd->port_id, n_refused);
++  else
++    dpdk_log_notice ("[%u] frames the device does not hash are spread over "
++		     "its %u receive queues by MAC address (%u rules)",
++		     xd->port_id, n_queues, vec_len (xd->spread_flows));
++}
++
++static void
++dpdk_device_unspread (dpdk_device_t *xd)
++{
++  struct rte_flow **flow;
++
++  vec_foreach (flow, xd->spread_flows)
++    rte_flow_destroy (xd->port_id, *flow, 0);
++  vec_reset_length (xd->spread_flows);
++}
++
+ void
+ dpdk_device_start (dpdk_device_t * xd)
+ {
+@@ -492,6 +674,8 @@
+ 
+   rte_eth_allmulticast_enable (xd->port_id);
+ 
++  dpdk_device_spread (xd);
++
+   dpdk_log_info ("Interface %U started", format_dpdk_device_name,
+ 		 xd->device_index);
+ }
+@@ -503,6 +687,7 @@
+     return;
+ 
+   rte_eth_allmulticast_disable (xd->port_id);
++  dpdk_device_unspread (xd);
+   rte_eth_dev_stop (xd->port_id);
+   clib_memset (&xd->link, 0, sizeof (struct rte_eth_link));
+ 
+--- a/src/plugins/dpdk/device/dpdk.h
++++ b/src/plugins/dpdk/device/dpdk.h
+@@ -126,6 +126,10 @@
+    * tag, inner-any or dot1ad sub-interface needs only its outer VID
+    * programmed (or none). Without it only one exact tag is taken. */
+   u32 vlan_filter_outer_tag : 1;
++  /* How the device is told to spread over its receive queues the frames
++   * it finds no IP header in, which it otherwise delivers to one queue
++   * (common.c, dpdk_device_spread). 0, it is not told. */
++  u32 l2_spread : 2;
+   u32 mq_mode_none : 1;
+   u32 interface_number_from_port_id : 1;
+   u32 use_intel_phdr_cksum : 1;
+@@ -137,6 +141,12 @@
+   u8 frame_overhead;
+ } dpdk_driver_t;
+ 
++/* dpdk_driver_t.l2_spread: a hash over the Ethernet header as one more
++ * RSS type, or a rule a value of the source MAC's last octet naming a
++ * queue, for a device with no such hash. */
++#define DPDK_L2_SPREAD_RSS_ETH	 1
++#define DPDK_L2_SPREAD_MAC_RULES 2
++
+ dpdk_driver_t *dpdk_driver_find (const char *name, const char **desc);
+ 
+ typedef union
+@@ -205,6 +215,10 @@
+    * filter with the last of them */
+   u16 *vlan_filter_refs;
+ 
++  /* the rules that spread what the device does not hash (vector), made
++   * at each start and destroyed before each stop */
++  struct rte_flow **spread_flows;
++
+   /* set by the PMD's RTE_ETH_EVENT_INTR_RESET (an interrupt thread),
+    * taken by dpdk-process, which restarts the port */
+   u8 reset_pending;
+--- a/src/plugins/dpdk/device/driver.c
++++ b/src/plugins/dpdk/device/driver.c
+@@ -37,6 +37,7 @@
+   {
+     .drivers = DPDK_DRIVERS ({ "net_i40e", "Intel X710/XL710 Family" }),
+     .enable_rxq_int = 1,
++    .l2_spread = DPDK_L2_SPREAD_RSS_ETH,
+     .supported_flow_actions = DPDK_VNET_FLOW_SUPPORTED_ACTIONS,
+     .use_intel_phdr_cksum = 1,
+     .int_unmaskable = 1,
+@@ -94,6 +95,7 @@
+   },
+   {
+     .drivers = DPDK_DRIVERS ({ "mlx5_pci", "Mellanox ConnectX-4/5/6 Family" }),
++    .l2_spread = DPDK_L2_SPREAD_MAC_RULES,
+     .supported_flow_actions = DPDK_VNET_FLOW_SUPPORTED_ACTIONS,
+   },
+   {
