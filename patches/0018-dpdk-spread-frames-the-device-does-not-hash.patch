@@ -1,11 +1,11 @@
 Problem: a device picks a frame's receive queue, and so the worker, from what it reads in the frame, and as VPP configures it that is the IP header alone. Every frame it finds none in goes to queue 0: PPPoE, a tag stack the device does not read past (two tags on the X710 family), whatever a layer 2 line carries. One worker then receives all of it, whatever the worker count (osvbng #726). Measured with testpmd from this build's DPDK, 26.03, 128 flows a shape on four queues: on an X710, IP behind two tags of either TPID, PPPoE under any tags and an unknown ethertype all on queue 0; on a ConnectX-5, PPPoE and an unknown ethertype on queue 0.
-Fix: a device that can is told, at each start, to spread those frames by their Ethernet header in its own hardware, with rte_flow rules of the plugin's own. net_i40e has a hash for a frame with no IP in it and is asked to take it over the MAC addresses; its first hash rule clears what it was configured to hash, so each IP kind is asked for again. mlx5 hashes IP alone and any rule takes a frame from that hash, so IP and MPLS keep it by rules of their own and, below them, the low bits of both MAC addresses name the queue of everything else. What a device hashed before it hashes as before, and every frame of one pair of MAC addresses arrives on one queue, in order. The rules are the device's, so a bond's members have them. Neither driver keeps a rule through a stop, so they are destroyed before one. A refusal is logged and the port forwards as before. Nothing here runs per packet.
+Fix: a device that can is told, at each start, to spread those frames by their Ethernet header in its own hardware, with rte_flow rules of the plugin's own. net_i40e has a hash for a frame with no IP in it and is asked to take it over the MAC addresses; its first hash rule clears what it was configured to hash, so each IP kind is asked for again. mlx5 hashes IP alone and any rule takes a frame from that hash, so IP and MPLS keep it by rules of their own and, below them, the last octet of both MAC addresses names the queue of everything else: a table that reads the source's and names one of a table a queue, which adds the destination's. Each rule matches a whole octet of one address, because the device finds a rule by a hash of the octets a table matches whole: 1024 rules on five bits of each address shared one bucket and passed 1.4 of 400 million frames at 33 Mpps on a ConnectX-5, where these passed every one. What a device hashed before it hashes as before, and every frame of one pair of MAC addresses arrives on one queue, in order. The rules are the device's, so a bond's members have them. Neither driver keeps a rule through a stop, so they are destroyed before one. A refusal is logged and the port forwards as before. Nothing here runs per packet.
 Upstream: not submitted yet.
 Upstream-Status: pending
 
 --- a/src/plugins/dpdk/device/common.c
 +++ b/src/plugins/dpdk/device/common.c
-@@ -455,6 +455,200 @@
+@@ -455,6 +455,231 @@
    vnet_hw_if_update_runtime_data (vnm, xd->hw_if_index);
  }
  
@@ -26,11 +26,13 @@ Upstream-Status: pending
 + * start. A device that refuses one keeps what it has and says so once.
 + */
 +static void
-+dpdk_spread_flow (dpdk_device_t *xd, u32 priority,
++dpdk_spread_flow (dpdk_device_t *xd, u32 group, u32 priority,
 +		  const struct rte_flow_item *items,
 +		  const struct rte_flow_action *actions, u32 *n_refused)
 +{
-+  struct rte_flow_attr attr = { .ingress = 1, .priority = priority };
++  struct rte_flow_attr attr = { .ingress = 1,
++				.group = group,
++				.priority = priority };
 +  struct rte_flow_error e = { 0 };
 +  struct rte_flow *flow;
 +
@@ -59,14 +61,26 @@ Upstream-Status: pending
 +  };
 +
 +  if (types)
-+    dpdk_spread_flow (xd, 0, items, actions, n_refused);
++    dpdk_spread_flow (xd, 0, 0, items, actions, n_refused);
++}
++
++/* The newest rule goes first: on a device with rule tables that is the
++ * one that sends frames into them. */
++static void
++dpdk_device_unspread (dpdk_device_t *xd)
++{
++  for (int i = vec_len (xd->spread_flows) - 1; i >= 0; i--)
++    rte_flow_destroy (xd->port_id, xd->spread_flows[i], 0);
++  vec_reset_length (xd->spread_flows);
 +}
 +
 +#define DPDK_SPREAD_IP4                                                       \
 +  (RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_FRAG_IPV4 | RTE_ETH_RSS_NONFRAG_IPV4_OTHER)
-+/* The low bits of a MAC address's last octet a rule matches: 32 values
-+ * of each address, 1024 rules a port. */
-+#define DPDK_SPREAD_MAC_BITS 0x1f
++/* The first of the rule tables a device with no hash of the Ethernet
++ * header is given: one that reads the source MAC address, then one a
++ * receive queue that reads the destination. Table 0 is the device's
++ * own, where every other rule of the plugin is. */
++#define DPDK_SPREAD_GROUP 1
 +#define DPDK_SPREAD_IP6                                                       \
 +  (RTE_ETH_RSS_IPV6 | RTE_ETH_RSS_FRAG_IPV6 | RTE_ETH_RSS_NONFRAG_IPV6_OTHER)
 +
@@ -131,14 +145,31 @@ Upstream-Status: pending
 +    {
 +      /* The device hashes IP and nothing else, and any rule takes a
 +       * frame from that hash. So IP, and MPLS, which it reads through,
-+       * keep the hash by rules of their own, and below them the low
-+       * bits of both MAC addresses name the queue of everything else:
-+       * a subscriber's frames differ in the source, what a layer 2
-+       * line hands back to subscribers in the destination. */
++       * keep the hash by rules of their own, and below them the last
++       * octet of both MAC addresses names the queue of everything
++       * else: a subscriber's frames differ in the source, what a layer
++       * 2 line hands back to subscribers in the destination.
++       *
++       * A rule matches a whole octet and one address. The device finds
++       * a rule by a hash of the octets its table matches whole, so
++       * rules that match some bits of an octet all share one bucket
++       * and it walks them a frame: 1024 such rules passed 1.4 of 400
++       * million frames at 33 Mpps on a ConnectX-5, and these pass all
++       * of them. Two octets in one table would be 65536 rules, so the
++       * source's table names one of a table a queue, and that one
++       * adds the destination. A frame no rule of a table matches is
++       * dropped there, so the rule that sends frames into the tables
++       * is made last and destroyed first, and a refusal removes all
++       * of them. */
 +      struct rte_flow_item_eth spec = { 0 }, mask = { 0 };
 +      struct rte_flow_action_queue queue;
++      struct rte_flow_action_jump jump;
 +      struct rte_flow_action to_queue[] = {
 +	{ .type = RTE_FLOW_ACTION_TYPE_QUEUE, .conf = &queue },
++	{ .type = RTE_FLOW_ACTION_TYPE_END },
++      };
++      struct rte_flow_action to_group[] = {
++	{ .type = RTE_FLOW_ACTION_TYPE_JUMP, .conf = &jump },
 +	{ .type = RTE_FLOW_ACTION_TYPE_END },
 +      };
 +
@@ -167,19 +198,29 @@ Upstream-Status: pending
 +      dpdk_spread_rss (xd, p, hf, queues, n_queues, &n_refused);
 +
 +      spec.hdr.ether_type = mask.hdr.ether_type = 0;
-+      mask.hdr.src_addr.addr_bytes[5] = DPDK_SPREAD_MAC_BITS;
-+      mask.hdr.dst_addr.addr_bytes[5] = DPDK_SPREAD_MAC_BITS;
-+      for (int i = 0; i <= DPDK_SPREAD_MAC_BITS; i++)
-+	for (int j = 0;
-+	     j <= DPDK_SPREAD_MAC_BITS && vec_len (xd->spread_flows) &&
-+	     !n_refused;
-+	     j++)
++      mask.hdr.dst_addr.addr_bytes[5] = 0xff;
++      for (int q = 0; q < n_queues; q++)
++	for (int i = 0; i < 256 && !n_refused; i++)
 +	  {
-+	    spec.hdr.src_addr.addr_bytes[5] = i;
-+	    spec.hdr.dst_addr.addr_bytes[5] = j;
-+	    queue.index = (i ^ j) % n_queues;
-+	    dpdk_spread_flow (xd, 1, p, to_queue, &n_refused);
++	    spec.hdr.dst_addr.addr_bytes[5] = i;
++	    queue.index = (q + i) % n_queues;
++	    dpdk_spread_flow (xd, DPDK_SPREAD_GROUP + 1 + q, 0, p, to_queue,
++			      &n_refused);
 +	  }
++      spec.hdr.dst_addr.addr_bytes[5] = mask.hdr.dst_addr.addr_bytes[5] = 0;
++      mask.hdr.src_addr.addr_bytes[5] = 0xff;
++      for (int i = 0; i < 256 && !n_refused; i++)
++	{
++	  spec.hdr.src_addr.addr_bytes[5] = i;
++	  jump.group = DPDK_SPREAD_GROUP + 1 + i % n_queues;
++	  dpdk_spread_flow (xd, DPDK_SPREAD_GROUP, 0, p, to_group, &n_refused);
++	}
++      p[0] = item[ETH];
++      jump.group = DPDK_SPREAD_GROUP;
++      if (!n_refused)
++	dpdk_spread_flow (xd, 0, 1, p, to_group, &n_refused);
++      if (n_refused)
++	dpdk_device_unspread (xd);
 +      vec_free (queues);
 +    }
 +
@@ -193,20 +234,10 @@ Upstream-Status: pending
 +		     xd->port_id, n_queues, vec_len (xd->spread_flows));
 +}
 +
-+static void
-+dpdk_device_unspread (dpdk_device_t *xd)
-+{
-+  struct rte_flow **flow;
-+
-+  vec_foreach (flow, xd->spread_flows)
-+    rte_flow_destroy (xd->port_id, *flow, 0);
-+  vec_reset_length (xd->spread_flows);
-+}
-+
  void
  dpdk_device_start (dpdk_device_t * xd)
  {
-@@ -492,6 +686,8 @@
+@@ -492,6 +717,8 @@
  
    rte_eth_allmulticast_enable (xd->port_id);
  
@@ -215,7 +246,7 @@ Upstream-Status: pending
    dpdk_log_info ("Interface %U started", format_dpdk_device_name,
  		 xd->device_index);
  }
-@@ -503,6 +699,7 @@
+@@ -503,6 +730,7 @@
      return;
  
    rte_eth_allmulticast_disable (xd->port_id);
@@ -241,8 +272,8 @@ Upstream-Status: pending
  } dpdk_driver_t;
  
 +/* dpdk_driver_t.l2_spread: a hash over the Ethernet header as one more
-+ * RSS type, or a rule a value of the source MAC's last octet naming a
-+ * queue, for a device with no such hash. */
++ * RSS type, or rules that name a queue from the last octet of both MAC
++ * addresses, for a device with no such hash. */
 +#define DPDK_L2_SPREAD_RSS_ETH	 1
 +#define DPDK_L2_SPREAD_MAC_RULES 2
 +

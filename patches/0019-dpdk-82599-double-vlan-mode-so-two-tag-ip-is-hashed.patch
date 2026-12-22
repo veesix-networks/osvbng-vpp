@@ -5,9 +5,9 @@ Upstream-Status: pending
 
 --- a/src/plugins/dpdk/device/common.c
 +++ b/src/plugins/dpdk/device/common.c
-@@ -639,6 +639,120 @@
- 		     xd->port_id, n_queues, vec_len (xd->spread_flows));
- }
+@@ -530,6 +530,120 @@
+ #define DPDK_SPREAD_IP6                                                       \
+   (RTE_ETH_RSS_IPV6 | RTE_ETH_RSS_FRAG_IPV6 | RTE_ETH_RSS_NONFRAG_IPV6_OTHER)
  
 +/* The double VLAN mode a device's sub-interfaces ask for, as the outer
 + * TPID it is to read, 0 for none. 0x8100 comes first: with it the frames
@@ -124,9 +124,9 @@ Upstream-Status: pending
 +VLIB_MAIN_LOOP_EXIT_FUNCTION (dpdk_double_vlan_exit);
 +
  static void
- dpdk_device_unspread (dpdk_device_t *xd)
+ dpdk_device_spread (dpdk_device_t *xd)
  {
-@@ -687,6 +801,7 @@
+@@ -718,6 +832,7 @@
    rte_eth_allmulticast_enable (xd->port_id);
  
    dpdk_device_spread (xd);
