@@ -22,6 +22,7 @@
 #include <vlib/threads.h>
 
 #include <bng_ipoe/bng_ipoe.h>
+#include <bng_punt/bng_line.h>
 /* The one translation unit that instantiates the 8_8 bihash; the 24_8
  * one is bng_ipoe_table6.c (one template per unit). */
 #include <vppinfra/bihash_template.c>
@@ -638,7 +639,7 @@ bng_ipoe_session_add (bng_ipoe_session_args_t *a, u32 *session_index)
   clib_bihash_kv_24_8_t kv6;
   ip6_address_t id6;
   u32 fib_index = ~0, fib_index6 = ~0, index, found4 = ~0, found6 = ~0;
-  int rv;
+  int rv, any_inner;
   int has4 = a->client_ip4.as_u32 != 0;
   int has6 = identity6 (&a->client_ip6, &a->delegated_prefix,
 			a->delegated_len, &id6);
@@ -653,6 +654,12 @@ bng_ipoe_session_add (bng_ipoe_session_args_t *a, u32 *session_index)
     return VNET_API_ERROR_INVALID_VALUE;
   if (!vnet_sw_interface_is_valid (vnm, a->encap_sw_if_index))
     return VNET_API_ERROR_INVALID_SW_IF_INDEX;
+  /* On a circuit that matches any inner tag only the caller knows the
+   * session's line (1.12): without both tags its frames could be
+   * neither sent nor told from another line's. */
+  any_inner = bng_line_is_any_inner (vnm, a->encap_sw_if_index);
+  if (any_inner && (!a->outer_vlan || !a->inner_vlan))
+    return VNET_API_ERROR_INVALID_VLAN;
   /* A framed route's family needs its table like an address does; the
    * lookup keys stay the addresses' (a framed source is found by its
    * route, never by a key). */
@@ -721,6 +728,8 @@ bng_ipoe_session_add (bng_ipoe_session_args_t *a, u32 *session_index)
    * is settled. */
   want.bfd_index = BNG_IPOE_NO_BFD;
   want.group = bng_ipoe_group_index (a->group);
+  if (any_inner)
+    want.flags |= BNG_IPOE_F_LINE;
   if (a->bfd.enabled)
     {
       want.flags |= BNG_IPOE_F_BFD;

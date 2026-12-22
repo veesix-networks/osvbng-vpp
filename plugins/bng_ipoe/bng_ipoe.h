@@ -70,7 +70,7 @@
 #include <bng_ipoe/bng_ipoe_bfd.h>
 
 #define BNG_IPOE_API_MAJOR 1
-#define BNG_IPOE_API_MINOR 11
+#define BNG_IPOE_API_MINOR 12
 
 /* A session's group, named by the control plane (bng_ipoe.api, 1.10):
  * the unit the BFD gate works on, as bng_pppoe's echo gate does
@@ -81,7 +81,11 @@
 #define BNG_IPOE_NO_GROUP	0xffff
 
 /* bng_ipoe_session_t.flags. */
-#define BNG_IPOE_F_BFD 0x01
+#define BNG_IPOE_F_BFD	0x01
+/* The circuit matches any inner tag, so the session's frames are held
+ * to its own C-VLAN (bng_line.h; osvbng ADR 0129). Read beside the MAC
+ * on every packet, on the first line. */
+#define BNG_IPOE_F_LINE 0x02
 
 #define BNG_IPOE_NO_BFD (~0)
 

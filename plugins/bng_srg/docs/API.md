@@ -9,7 +9,7 @@ stay inside the driver that terminates this API.
 
 | Message | Purpose |
 | --- | --- |
-| `bng_srg_capabilities_get` | what this build implements: the ARP responder, the NA responder, the RA sender, `replace` (1.3), `multi_group` (1.5), `local_address` (1.6), `ra_l2tp_link` (1.7, false when bng_l2tp is not loaded), `rs_l2tp_link` (1.8, a Router Solicitation inside an L2TP link is answered; false when bng_l2tp is not loaded), `ra_ether_link` (1.9, `bng_srg_ra_config` takes `ether_link`), `rs_punt` (1.10, a Router Solicitation is copied toward bng_punt; false when bng_punt is not loaded), `nd_probe` (1.10, the neighbour probe of an Ethernet link) |
+| `bng_srg_capabilities_get` | what this build implements: the ARP responder, the NA responder, the RA sender, `replace` (1.3), `multi_group` (1.5), `local_address` (1.6), `ra_l2tp_link` (1.7, false when bng_l2tp is not loaded), `rs_l2tp_link` (1.8, a Router Solicitation inside an L2TP link is answered; false when bng_l2tp is not loaded), `ra_ether_link` (1.9, `bng_srg_ra_config` takes `ether_link`), `rs_punt` (1.10, a Router Solicitation is copied toward bng_punt; false when bng_punt is not loaded), `nd_probe` (1.10, the neighbour probe of an Ethernet link), `ra_link_inner_vlan` (1.11, the inner tag is part of what names a link) |
 | `bng_srg_add_del` | create, change or delete a group: virtual MAC plus the circuits it spans; the virtual MAC's EUI-64 becomes a receive entry on each ip6-enabled circuit. An add over an existing group is its new shape in the one call (1.3, `replace`): the circuits that stay keep the virtual MAC, the responders and the pending announce; a member circuit deleted from VPP leaves its groups the same way, releasing its port's virtual MAC references. A circuit may be in several groups (1.5, TR-459 4.4.8) whose virtual MACs differ and whose gateways do not overlap; a group that would collide with another group of the circuit is refused with `VALUE_EXIST` |
 | `bng_srg_set_state` | active or backup; moves the virtual MAC on the ports, gates the responders and the RAs. While a group is backup no frame leaves its circuits or their port from its virtual MAC, whichever plugin built it (the backup gate, ADR 0083). An activation a port refuses the MAC for fails with `UNSUPPORTED`, the group backup and unchanged (1.4); a change of an active group likewise |
 | `bng_srg_gateway_add_del` | a gateway address the responders answer for, IPv4 or IPv6; one another group of a shared circuit answers for is refused with `VALUE_EXIST` (1.5) |
@@ -73,6 +73,15 @@ registered with `want_bng_srg_unreachable_events` receives
 again every interval until the subscriber answers or the link is
 deleted. The plugin deletes nothing. No probe is sent while the link's
 group is backup. `show bng srg ra` prints a probe line under the link.
+
+**A circuit that matches any inner tag (1.11, `ra_link_inner_vlan`).**
+Its multicast RA has no one tag to leave with, so none is sent. Each of
+its lines is an Ethernet link instead, with or without a prefix: the
+circuit's parameters, that line's tags, its own timer. The inner tag is
+part of what names a link, so one MAC on two C-VLANs is two
+(osvbng ADR 0129). A link given a Router Lifetime of zero sends that RA
+at once, inside MIN_DELAY_BETWEEN_RAS too: it is the final one of
+rfc4861 6.2.5, before the link's delete.
 
 **An Ethernet link (1.9, `ra_ether_link`).** `bng_srg_ra_config` with
 `ether_link` is the RA of one IPoE subscriber that has a prefix of its

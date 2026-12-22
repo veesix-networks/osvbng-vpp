@@ -16,7 +16,7 @@
  * policy above this API.
  */
 
-option version = "1.10.0";
+option version = "1.11.0";
 import "vnet/interface_types.api";
 import "vnet/ethernet/ethernet_types.api";
 import "vnet/ip/ip_types.api";
@@ -83,6 +83,11 @@ define bng_srg_capabilities_get
     @param nd_probe - (1.10) bng_srg_ra_config takes a neighbour probe
            for an Ethernet link, and bng_srg_unreachable_event reports
            a subscriber that stopped answering it
+    @param ra_link_inner_vlan - (1.11) the inner tag is part of what
+           names a link of bng_srg_ra_config, so on a sub-interface that
+           matches any inner tag one MAC on two C-VLANs is two links
+           (osvbng ADR 0129); bng_srg_unreachable_event names it, and a
+           Router Lifetime of zero set on a link is sent at once
 */
 define bng_srg_capabilities_get_reply
 {
@@ -101,6 +106,7 @@ define bng_srg_capabilities_get_reply
   bool ra_ether_link;
   bool rs_punt;
   bool nd_probe;
+  bool ra_link_inner_vlan;
 };
 
 /** \brief Create or delete a group with its virtual MAC and circuits
@@ -370,8 +376,10 @@ autoreply define bng_srg_nd_enable_disable
            deleted here
     @param probe_target - (1.10) the subscriber's link-local address
     @param ether_link - (1.9) the link is one IPoE subscriber of the
-           circuit with a prefix of its own (rfc8273), named by
-           sw_if_index and client_mac with pppoe_session_id zero; a
+           circuit with a prefix of its own (rfc8273), or, without a
+           prefix, one line of a circuit that matches any inner tag
+           (1.11), named by sw_if_index, client_mac and inner_vlan with
+           pppoe_session_id zero; a
            non-zero pppoe_session_id or l2tp_link beside it is refused
            with INVALID_VALUE. Its RA is an Ethernet frame to client_mac
            with the tags given, sent to the all-nodes address with the
@@ -690,6 +698,7 @@ autoreply define want_bng_srg_unreachable_events
     @param sw_if_index - the link's circuit
     @param client_mac - the link's subscriber
     @param missed - the misses in a row so far
+    @param inner_vlan - (1.11) the link's inner tag, 0 for a single tag
 */
 define bng_srg_unreachable_event
 {
@@ -698,6 +707,7 @@ define bng_srg_unreachable_event
   vl_api_interface_index_t sw_if_index;
   vl_api_mac_address_t client_mac;
   u32 missed;
+  u16 inner_vlan;
 };
 
 service {

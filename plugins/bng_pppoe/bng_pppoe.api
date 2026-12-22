@@ -13,9 +13,13 @@
  * never ends a session on its own (TR-459 4.5.39: the control plane
  * deletes). A session names its group and which groups are in backup
  * is the control plane's to say, per group (TR-459 4.4.3, R-108).
+ *
+ * From 2.4 a session may be learnt on a sub-interface that matches any
+ * inner tag of an S-VLAN (osvbng ADR 0129): inner_vlan then names the
+ * subscriber's line, and its frames are held to that C-VLAN.
  */
 
-option version = "2.3.0";
+option version = "2.4.0";
 import "vnet/interface_types.api";
 import "vnet/ethernet/ethernet_types.api";
 import "vnet/ip/ip_types.api";
@@ -98,6 +102,11 @@ define bng_pppoe_capabilities_get
            scheduler applied to the IP it carries. False when bng_l2tp
            is not loaded, and then such an add is refused with
            VNET_API_ERROR_FEATURE_DISABLED
+    @param any_inner_vlan - (2.4) a session on a sub-interface that
+           matches any inner tag is held to the inner_vlan of its add:
+           a frame with its MAC and session id on another is dropped
+           and counted. Such an add without both tags is refused with
+           INVALID_VLAN
 */
 define bng_pppoe_capabilities_get_reply
 {
@@ -118,6 +127,7 @@ define bng_pppoe_capabilities_get_reply
   bool fragments;
   bool group_gate;
   bool l2tp_bridge;
+  bool any_inner_vlan;
 };
 
 /** \brief Program one PPPoE session

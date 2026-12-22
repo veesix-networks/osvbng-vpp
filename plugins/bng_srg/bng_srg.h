@@ -75,7 +75,7 @@
 
 #define BNG_SRG_NAME_LEN 64
 #define BNG_SRG_API_MAJOR 1
-#define BNG_SRG_API_MINOR 10
+#define BNG_SRG_API_MINOR 11
 
 /* Prefix Information options an RA may carry (rfc4861 4.6.2): a PPP
  * link advertises its SLAAC /64 (ADR 0041 amendment point 2); an IPoE
@@ -184,16 +184,20 @@ STATIC_ASSERT_SIZEOF (bng_srg_hw_mac_key_t, 12);
  * The key of a PPP link's RA state: the advertising interface is the
  * session, not the circuit (ADR 0041 amendment point 1), so one circuit
  * holds many link RA states, found by (circuit, client MAC, session
- * id). Packed to 12 bytes for the main-thread hash beside
- * ra_by_sw_if_index.
+ * id). The inner tag is part of it: on a circuit that matches any inner
+ * tag each C-VLAN is another line, and one MAC on two of them is two
+ * subscribers (osvbng ADR 0129). Packed to 16 bytes for the main-thread
+ * hash beside ra_by_sw_if_index.
  */
 typedef struct
 {
   u32 sw_if_index;
   u8 client_mac[6];
   u16 session_id;
+  u16 inner_vlan;
+  u8 _pad[2];
 } bng_srg_ra_link_key_t;
-STATIC_ASSERT_SIZEOF (bng_srg_ra_link_key_t, 12);
+STATIC_ASSERT_SIZEOF (bng_srg_ra_link_key_t, 16);
 
 /*
  * A circuit's RA listener, a session the control plane counted (ADR
@@ -327,8 +331,10 @@ typedef struct
   u32 l2tp_session_index;
   /*
    * An Ethernet link (1.9, rfc8273): one IPoE subscriber of a circuit
-   * with a prefix of its own, named by the circuit and its MAC with
-   * pppoe_session_id zero. Its RA is the circuit's frame, not a PPP
+   * with a prefix of its own, or one line of a circuit that matches any
+   * inner tag, whose multicast RA has no one tag to leave with (osvbng
+   * ADR 0129 point 4), named by the circuit, its MAC and its inner tag
+   * with pppoe_session_id zero. Its RA is the circuit's frame, not a PPP
    * one: Ethernet to the subscriber's MAC with the link's tags, the
    * Source Link-Layer Address option present, to the all-nodes address
    * (rfc8273 section 4, rfc6085), so no other host of the circuit is
@@ -709,7 +715,8 @@ void bng_srg_build_ns (vlib_main_t *vm, vlib_buffer_t *b,
 		       const ip6_address_t *dst, const u8 *sll_mac);
 /* Something arrived from the subscriber of an Ethernet link: its
  * Neighbor Advertisement, handed over by the worker. Main thread. */
-void bng_srg_ra_probe_answered (u32 sw_if_index, const u8 *src_mac);
+void bng_srg_ra_probe_answered (u32 sw_if_index, const u8 *src_mac,
+				u16 inner_vlan);
 /* The report of a link that missed probe_max_missed probes. */
 void bng_srg_send_unreachable_event (const bng_srg_ra_t *ra);
 void bng_srg_build_na (vlib_main_t *vm, vlib_buffer_t *b,

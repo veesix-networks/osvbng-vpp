@@ -63,7 +63,7 @@
 #include <bng_punt/bng_ppp.h>
 
 #define BNG_PPPOE_API_MAJOR 2
-#define BNG_PPPOE_API_MINOR 3
+#define BNG_PPPOE_API_MINOR 4
 
 /* A session's group, named by the control plane (bng_pppoe.api): the
  * unit the echo gate and the activation announce work on (TR-459
@@ -140,6 +140,9 @@ typedef struct
 #define BNG_PPPOE_F_ECHO   (1 << 0) /* the echo offload runs */
 #define BNG_PPPOE_F_SCHED  (1 << 1) /* scheduler holds a bng_qos index */
 #define BNG_PPPOE_F_BRIDGE (1 << 2) /* handed off: bridge holds a handle */
+/* The circuit matches any inner tag, so the session's frames are held to
+ * its own C-VLAN (bng_line.h; osvbng ADR 0129). */
+#define BNG_PPPOE_F_LINE   (1 << 3)
 
 typedef struct
 {

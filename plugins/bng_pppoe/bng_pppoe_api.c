@@ -49,6 +49,7 @@ vl_api_bng_pppoe_capabilities_get_t_handler (
 		  rmp->fragments = true;
 		  rmp->group_gate = true;
 		  rmp->l2tp_bridge = pm->l2tp_bridge_next_arc != ~0;
+		  rmp->any_inner_vlan = true;
 		}));
 }
 
