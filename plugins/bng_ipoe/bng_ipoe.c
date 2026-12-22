@@ -1045,6 +1045,8 @@ format_bng_ipoe_session (u8 *s, va_list *args)
 	      sess->mss6);
   if (!ip6_address_is_unspecified (&sess->client_ll))
     s = format (s, " link-local %U", format_ip6_address, &sess->client_ll);
+  if (sess->flags & BNG_IPOE_F_LINE)
+    s = format (s, " c-vlan %u", bng_line_of (sess->rewrite));
   if (vec_len (bng_ipoe_session_framed_routes (index)))
     {
       const fib_prefix_t *p;

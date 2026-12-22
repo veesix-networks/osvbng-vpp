@@ -43,4 +43,12 @@ bng_line_is_other (const u8 *l2, const u8 *rewrite)
 	  clib_host_to_net_u16 (0x0fff)) != 0;
 }
 
+/* The C-VLAN of a rewrite with two tags, for the shows. */
+static_always_inline u16
+bng_line_of (const u8 *rewrite)
+{
+  return clib_net_to_host_u16 (*(const u16 *) (rewrite + BNG_LINE_INNER_TCI)) &
+	 0x0fff;
+}
+
 #endif /* __BNG_LINE_H__ */

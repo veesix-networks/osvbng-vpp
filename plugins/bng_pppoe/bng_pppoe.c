@@ -992,7 +992,7 @@ format_bng_pppoe_session (u8 *s, va_list *args)
 						     FIB_PROTOCOL_IP4 :
 						     FIB_PROTOCOL_IP6),
 	      sess->ppp_mtu);
-  s = format (s, "    circuit %U port %U group %s%s mss %u %u\n",
+  s = format (s, "    circuit %U port %U group %s%s mss %u %u",
 	      format_vnet_sw_if_index_name, pm->vnet_main,
 	      sess->encap_sw_if_index, format_vnet_sw_if_index_name,
 	      pm->vnet_main, sess->tx_sw_if_index,
@@ -1001,6 +1001,9 @@ format_bng_pppoe_session (u8 *s, va_list *args)
 	      bng_pppoe_group_is_backup (sess->group) ? " backup" : "",
 	      (sess->flags & BNG_PPPOE_F_BRIDGE) ? 0 : sess->mss4,
 	      (sess->flags & BNG_PPPOE_F_BRIDGE) ? 0 : sess->mss6);
+  if (sess->flags & BNG_PPPOE_F_LINE)
+    s = format (s, " c-vlan %u", bng_line_of (sess->rewrite));
+  s = format (s, "\n");
   if (sess->flags & BNG_PPPOE_F_BRIDGE)
     s = format (s, "    handed off to bng_l2tp session %u\n", sess->bridge);
   if (sess->slaac_prefix || sess->delegated_len ||

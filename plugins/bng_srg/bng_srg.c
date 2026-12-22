@@ -844,7 +844,8 @@ show_bng_srg_ra_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	    link = format (0, "sess %u %U", ra->pppoe_session_id,
 			   format_mac_address, ra->client_mac);
 	  else if (ra->is_ether)
-	    link = format (0, "ether %U", format_mac_address, ra->client_mac);
+	    link = format (0, "ether %U c-vlan %u", format_mac_address,
+			   ra->client_mac, ra->inner_vlan);
 	  else
 	    link = format (0, "circuit");
 	  circuit = format (0, "%U", format_vnet_sw_if_index_name,
