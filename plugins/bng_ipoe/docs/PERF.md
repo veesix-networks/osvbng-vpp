@@ -363,3 +363,41 @@ The drop path runs no new code and moved 3 clocks between the builds,
 which is what a rebuild's layout does on this rig; the forward paths
 moved the same way by more. The test costs nothing the rig can
 separate from that, and nothing is claimed as a gain.
+
+## A circuit of many lines (osvbng ADR 0129, api 1.12, 2026-12-22)
+
+What does a packet pay for the test that holds a session to its own
+C-VLAN, on a circuit that has no use for it (untagged, one tag, two
+exact tags) and on one that does? Lab node (Xeon Gold 5120, 2.2 GHz),
+release build, VPP v26.06, the rig's main thread alone,
+`ipoe-baseline.sh` and `ipoe6-baseline.sh`, saturated (clk/pkt, vec
+256). Each cell is the range of three runs, or of two in the columns
+with branches held inside 32 byte blocks.
+
+| scenario | before | after | before, branches held | after, branches held (shipped) |
+| - | - | - | - | - |
+| forward: untagged | 33.9 to 34.3 | 38.5 to 38.8 | 33.5 | 34.1 to 34.2 |
+| qinq: two exact tags | 33.6 to 33.8 | 38.5 to 38.7 | 33.4 to 33.5 | 34.1 to 34.3 |
+| line: any inner tag, the session's own | 33.8 | 38.2 to 38.7 | 33.4 to 33.6 | 35.2 |
+| wrong-line: another line's tag | 33.7 to 33.9, forwarded | 30.8 to 31.0, dropped | 33.4 to 33.6, forwarded | 26.9, dropped |
+| spoofed | 33.4 to 33.6 | 33.7 to 35.1 | 33.5 | 32.9 to 33.2 |
+| wrong-mac | 26.6 | 28.5 to 28.6 | 25.3 | 25.3 |
+| encap | 33.5 to 33.7 | 27.4 to 27.6 | 25.9 | 25.8 to 26.0 |
+| forward6 | 50.3 to 50.8 | 50.6 to 50.7 | 46.3 to 46.4 | 49.0 |
+| forward6-pd | 61.9 to 62.1 | 63.1 to 63.3 | 57.4 to 57.5 | 60.7 to 60.8 |
+| spoofed6 | 43.0 to 43.2 | 45.6 to 45.7 | 37.7 to 37.8 | 40.3 to 42.3 |
+| encap6 | 31.3 to 31.6 | 37.5 to 37.6 | 27.4 to 27.6 | 27.4 to 27.6 |
+
+The first two columns are the plugin as it was built until now. The
+encap nodes have no line changed between them and moved six clocks,
+one down and one up, so the 4.7 on the forward path could not be read
+as the test's cost. Holding every branch inside a 32 byte block, on
+both sides, takes that movement away: the encap rows agree to 0.2, and
+the test costs an IPv4 packet 0.7 of a clock where it is not used and
+1.7 where it is. The plugin is built that way from this version
+(CMakeLists.txt).
+
+The IPv6 rows are 2.7 to 3.3 up in the held build. The spoofed6 row
+rises as much and leaves the node before the test, so that is not the
+test either; its cause was not looked for. Against what was shipped
+before, forward6 and forward6-pd are 1.6 and 1.2 lower.
