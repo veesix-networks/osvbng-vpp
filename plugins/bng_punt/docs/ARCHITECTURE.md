@@ -201,3 +201,12 @@ summarised in `docs/API.md`. Region path, socket path and ring geometry
 are startup.conf settings with defaults; nothing is hardcoded, so two
 VPP instances can coexist and a deployment can size the rings to its
 punt load.
+
+Every page of the region is reserved when it is made. A sparse file
+takes a page when a ring first reaches it, and where the filesystem
+has none left (a container's `/dev/shm` is 64 MB unless it is given
+more; the default rings are 8 MB a thread and 8 MB for egress) the
+write is a SIGBUS that ends VPP under load. The rings are written round
+and round, so the memory is used in the end either way. When it cannot
+be reserved VPP says how much was needed and where, and runs without a
+region: `show bng_punt` says so, and the driver finds it not ready.
