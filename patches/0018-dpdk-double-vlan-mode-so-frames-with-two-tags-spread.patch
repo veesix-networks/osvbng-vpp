@@ -1,11 +1,12 @@
 Problem: the Intel 82599 (X520) and the X710 family as VPP configures them do not find the IP header behind two VLAN tags, so they give every such frame no RSS hash and deliver it to queue 0: on a BNG's access port the whole QinQ upstream is received by one worker, whatever the worker count (osvbng #726). Measured with testpmd from this build's DPDK, 26.03, 32 flows a shape on four queues: 0x8100, 0x8100 and 0x88a8, 0x8100, IPv4 and IPv6, all on queue 0 on both. In the device's double VLAN mode (RTE_ETH_RX_OFFLOAD_VLAN_EXTEND) the stack whose outer TPID the device is told is spread over the four. DPDK's ixgbe guide says RSS is not supported with it; on the 82599 it works. VPP has no way to ask for the mode.
-Fix: a double_vlan_for_rss driver flag, set for net_ixgbe and net_i40e, under which the mode is on while the port has a sub-interface with two tags. The device reads one outer TPID at a time: that of the first such sub-interface until none of its kind is left. Asked for again at every device start, which resets the TPID. A refusal is logged and the port forwards as before.
-Upstream: not submitted: until its cost to the receive path is measured.
+Fix: a double_vlan_for_rss driver flag, set for net_ixgbe and net_i40e, under which the mode is on while the port has a sub-interface with two tags. The device reads one outer TPID at a time: that of the first such sub-interface until none of its kind is left. Asked for again at every device start, which resets the TPID. Turned off when VPP ends: the 82599 keeps the mode under its kernel driver and through a function level, a power and a bus reset, and its VFs then receive no frame with two tags. A refusal is logged and the port forwards as before.
+The 82599 pays nothing for the mode (123.4 clocks a frame with one tag, 123.7 with two and the mode on); the X710's receive path is patch 0019's.
+Upstream: not submitted yet.
 Upstream-Status: local-only
 
 --- a/src/plugins/dpdk/device/common.c
 +++ b/src/plugins/dpdk/device/common.c
-@@ -455,6 +455,50 @@
+@@ -455,6 +455,76 @@
    vnet_hw_if_update_runtime_data (vnm, xd->hw_if_index);
  }
  
@@ -29,7 +30,13 @@ Upstream-Status: local-only
 +  if (on)
 +    mask |= RTE_ETH_VLAN_EXTEND_OFFLOAD;
 +  else
-+    mask &= ~RTE_ETH_VLAN_EXTEND_OFFLOAD;
++    {
++      /* The TPID is the mode's, so it goes back first. */
++      if (mask & RTE_ETH_VLAN_EXTEND_OFFLOAD)
++	rte_eth_dev_set_vlan_ether_type (
++	  xd->port_id, RTE_ETH_VLAN_TYPE_OUTER, ETHERNET_TYPE_VLAN);
++      mask &= ~RTE_ETH_VLAN_EXTEND_OFFLOAD;
++    }
 +
 +  rv = rte_eth_dev_set_vlan_offload (xd->port_id, mask);
 +  if (rv == 0 && on)
@@ -53,10 +60,30 @@ Upstream-Status: local-only
 +		   xd->port_id, xd->double_vlan_dot1ad ? "8100" : "88a8");
 +}
 +
++/* The 82599 keeps the mode when it goes back to its kernel driver,
++ * through every reset it has, and its VFs then receive no frame with two
++ * tags. So a VPP that ends leaves the devices without it. One that is
++ * killed does not, and the next to start on the port clears it. */
++static clib_error_t *
++dpdk_double_vlan_exit (vlib_main_t *vm)
++{
++  dpdk_device_t *xd;
++
++  vec_foreach (xd, dpdk_main.devices)
++    if (xd->double_vlan_subifs[0] || xd->double_vlan_subifs[1])
++      {
++	xd->double_vlan_subifs[0] = xd->double_vlan_subifs[1] = 0;
++	dpdk_device_double_vlan (xd);
++      }
++  return 0;
++}
++
++VLIB_MAIN_LOOP_EXIT_FUNCTION (dpdk_double_vlan_exit);
++
  void
  dpdk_device_start (dpdk_device_t * xd)
  {
-@@ -492,6 +536,10 @@
+@@ -492,6 +562,10 @@
  
    rte_eth_allmulticast_enable (xd->port_id);
  
