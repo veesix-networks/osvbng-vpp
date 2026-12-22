@@ -1,5 +1,5 @@
-Problem: the 82599 (X520) as VPP configures it does not find the IP header behind two VLAN tags, so it gives every such frame no RSS hash and delivers it to queue 0: on a BNG's access port the whole QinQ upstream is received by one worker, whatever the worker count (osvbng #726). Measured with DPDK's testpmd, 32 flows a shape on four queues: 0x8100, 0x8100 and 0x88a8, 0x8100 all on queue 0; in the device's double VLAN mode (RTE_ETH_RX_OFFLOAD_VLAN_EXTEND) the stack whose outer TPID the device is told is spread over the four. DPDK's ixgbe guide says RSS is not supported with it; on the 82599 it works. VPP has no way to ask for the mode.
-Fix: a double_vlan_for_rss driver flag, set for net_ixgbe, under which the mode is on while the port has a sub-interface with two tags. The device reads one outer TPID at a time: that of the first such sub-interface until none of its kind is left. Asked for again at every device start, which resets the TPID. A refusal is logged and the port forwards as before.
+Problem: the Intel 82599 (X520) and the X710 family as VPP configures them do not find the IP header behind two VLAN tags, so they give every such frame no RSS hash and deliver it to queue 0: on a BNG's access port the whole QinQ upstream is received by one worker, whatever the worker count (osvbng #726). Measured with testpmd from this build's DPDK, 26.03, 32 flows a shape on four queues: 0x8100, 0x8100 and 0x88a8, 0x8100, IPv4 and IPv6, all on queue 0 on both. In the device's double VLAN mode (RTE_ETH_RX_OFFLOAD_VLAN_EXTEND) the stack whose outer TPID the device is told is spread over the four. DPDK's ixgbe guide says RSS is not supported with it; on the 82599 it works. VPP has no way to ask for the mode.
+Fix: a double_vlan_for_rss driver flag, set for net_ixgbe and net_i40e, under which the mode is on while the port has a sub-interface with two tags. The device reads one outer TPID at a time: that of the first such sub-interface until none of its kind is left. Asked for again at every device start, which resets the TPID. A refusal is logged and the port forwards as before.
 Upstream: not submitted: until its cost to the receive path is measured.
 Upstream-Status: local-only
 
@@ -124,7 +124,7 @@ Upstream-Status: local-only
  			      void *param, void *ret_param);
 --- a/src/plugins/dpdk/device/driver.c
 +++ b/src/plugins/dpdk/device/driver.c
-@@ -31,6 +31,7 @@
+@@ -31,12 +31,14 @@
    {
      .drivers = DPDK_DRIVERS ({ "net_ixgbe", "Intel 82599" }),
      .enable_rxq_int = 1,
@@ -132,3 +132,10 @@ Upstream-Status: local-only
      .supported_flow_actions = DPDK_VNET_FLOW_SUPPORTED_ACTIONS,
      .use_intel_phdr_cksum = 1,
    },
+   {
+     .drivers = DPDK_DRIVERS ({ "net_i40e", "Intel X710/XL710 Family" }),
+     .enable_rxq_int = 1,
++    .double_vlan_for_rss = 1,
+     .supported_flow_actions = DPDK_VNET_FLOW_SUPPORTED_ACTIONS,
+     .use_intel_phdr_cksum = 1,
+     .int_unmaskable = 1,
