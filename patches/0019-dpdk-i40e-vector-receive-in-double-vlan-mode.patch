@@ -1,0 +1,21 @@
+Problem: patch 0018 puts an X710 family port in double VLAN mode so that frames with two tags spread over its queues, and DPDK's i40e driver then receives on its scalar path at the next port start. Measured on an X710 at 11.6 million packets a second, 68 octets, four queues: 90.8 cycles a packet for one tag on the vector path, 115.8 for two tags on the scalar path.
+Fix: a patch for DPDK, put where VPP's build applies patches to what it downloads, that lets the vector path keep the offload. 90.8 cycles a packet for two tags with it, spread over four queues and over twenty, every frame of its own length and hash.
+Upstream: for DPDK, not submitted yet.
+Upstream-Status: pending
+
+--- /dev/null
++++ b/build/external/patches/dpdk_26.03/0001-net-i40e-vector-rx-with-vlan-extend.patch
+@@ -0,0 +1,13 @@
++Problem: the i40e driver leaves its vector receive path for the scalar one when RTE_ETH_RX_OFFLOAD_VLAN_EXTEND is on, because the offload is not in the vector path's list. In that mode the device still writes what the vector path reads (length, packet type, RSS hash, status); the scalar path adds the outer tag to the mbuf only when the tags are stripped, which this offload does not ask for.
++Fix: the offload added to I40E_RX_VECTOR_OFFLOADS.
++
++--- a/drivers/net/intel/i40e/i40e_rxtx.h
+++++ b/drivers/net/intel/i40e/i40e_rxtx.h
++@@ -85,6 +85,7 @@
++ 		RTE_ETH_RX_OFFLOAD_OUTER_IPV4_CKSUM |	\
++ 		RTE_ETH_RX_OFFLOAD_KEEP_CRC |		\
++ 		RTE_ETH_RX_OFFLOAD_SCATTER |		\
+++		RTE_ETH_RX_OFFLOAD_VLAN_EXTEND |	\
++ 		RTE_ETH_RX_OFFLOAD_VLAN_FILTER |	\
++ 		RTE_ETH_RX_OFFLOAD_RSS_HASH)
++ 
