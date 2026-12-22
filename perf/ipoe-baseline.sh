@@ -13,6 +13,10 @@
 #                anti-spoof drop
 #   wrong-mac    the session's source address from another MAC: the
 #                anti-spoof drop on the binding
+#   qinq         forward on a sub-interface with two exact tags
+#   line         forward on one that matches any inner tag, the frame's
+#                C-VLAN compared with the session's (osvbng ADR 0129)
+#   wrong-line   the session's source and MAC on another C-VLAN: dropped
 #   encap        IPv4 to the client into pg1: ip4-lookup resolves the
 #                host route to the DPO, bng-ipoe-encap4 builds the
 #                frame toward pg0
@@ -64,6 +68,16 @@ MAC0HEX=${MAC0//:/}
 cli set ip neighbor pg1 10.0.0.2 02:00:00:00:00:03 static
 cli bng_ipoe interface pg0 enable
 cli bng_ipoe session interface pg0 client-ip 10.1.1.10 client-mac 02:00:00:00:00:02 local-mac $MAC0 mss 1460 1440
+# An exact pair of tags and any inner tag, a subscriber on each.
+cli create sub-interfaces pg0 201 dot1q 201 inner-dot1q 10 exact-match
+cli create sub-interfaces pg0 200 dot1q 200 inner-dot1q any
+for sub in "200 10.2.1" "201 10.3.1"; do
+  set -- $sub
+  cli set interface state pg0.$1 up
+  cli set interface ip address pg0.$1 $2.1/24
+  cli bng_ipoe interface pg0.$1 enable
+  cli bng_ipoe session interface pg0.$1 client-ip $2.10 client-mac 02:00:00:00:00:02 local-mac $MAC0 outer-vlan $1 inner-vlan 10 mss 1460 1440
+done
 cli show bng_ipoe sessions
 cli show bng_ipoe interfaces
 
@@ -78,6 +92,13 @@ PAYLOAD=$(printf '00%.0s' $(seq 1 254))
 DATA=${MAC0HEX}0200000000020800450001160000400040112${CSUM_DATA}0a01010a0a00000203e807d00102$PAYLOAD
 SPOOF=${MAC0HEX}0200000000020800450001160000400040112${CSUM_SPOOF}0a01010b0a00000203e807d00102$PAYLOAD
 WRONGMAC=${MAC0HEX}0200000000090800450001160000400040112${CSUM_DATA}0a01010a0a00000203e807d00102$PAYLOAD
+# The first frame from 10.2.1.10 and 10.3.1.10, tagged.
+tagged() { # svid cvid checksum source
+  echo "${MAC0HEX}0200000000028100$1""8100$2""080045000116000040004011$3$4""0a00000203e807d00102$PAYLOAD"
+}
+LINE=$(tagged 00c8 000a 24ca 0a02010a)
+WRONGLINE=$(tagged 00c8 000b 24ca 0a02010a)
+QINQ=$(tagged 00c9 000a 24c9 0a03010a)
 DHCP=ffffffffffff02000000000208004500011600004000401139d800000000ffffffff004400430102$PAYLOAD
 
 raw_stream() { # name source hex [rate]
@@ -117,6 +138,9 @@ measure() { # label stream-fn paced-rate nodes...
 forward_stream() { raw_stream "$1" pg0 "$DATA" "$2"; }
 spoof_stream() { raw_stream "$1" pg0 "$SPOOF" "$2"; }
 wrongmac_stream() { raw_stream "$1" pg0 "$WRONGMAC" "$2"; }
+qinq_stream() { raw_stream "$1" pg0 "$QINQ" "$2"; }
+line_stream() { raw_stream "$1" pg0 "$LINE" "$2"; }
+wrongline_stream() { raw_stream "$1" pg0 "$WRONGLINE" "$2"; }
 encap_stream() {
   local rate=""
   [ -n "${2:-}" ] && rate="rate $2"
@@ -130,6 +154,9 @@ echo "===== bng_ipoe Clocks/Packet"
 measure forward forward_stream 50000 bng-ipoe-input ethernet-input ip4-input ip4-lookup ip4-rewrite pg1-output
 measure spoofed spoof_stream 50000 bng-ipoe-input
 measure wrong-mac wrongmac_stream 50000 bng-ipoe-input
+measure qinq qinq_stream 50000 bng-ipoe-input ethernet-input
+measure line line_stream 50000 bng-ipoe-input ethernet-input
+measure wrong-line wrongline_stream 50000 bng-ipoe-input
 measure encap encap_stream 50000 bng-ipoe-encap4 ip4-lookup ip4-input pg0-output
 cli show memory main-heap | head -3
 

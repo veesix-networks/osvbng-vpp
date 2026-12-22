@@ -58,6 +58,17 @@ MAC1=$(cli show hardware-interfaces pg1 | grep -oE "([0-9a-f]{2}:){5}[0-9a-f]{2}
 MAC0HEX=${MAC0//:/}
 
 cli bng_pppoe session id 1 client-mac 02:00:00:00:00:02 local-mac $MAC0 interface pg0 client-ip 10.1.1.10 mss 1452 1432 echo 2 misses 3 tx-magic 0x1234 rx-magic 0x5678 group g1
+# A subscriber behind two exact tags, and one on a sub-interface that
+# matches any inner tag, whose frames' C-VLAN is compared with the
+# session's (osvbng ADR 0129).
+cli create sub-interfaces pg0 201 dot1q 201 inner-dot1q 10 exact-match
+cli create sub-interfaces pg0 200 dot1q 200 inner-dot1q any
+cli set interface state pg0.201 up
+cli set interface state pg0.200 up
+cli set interface ip address pg0.201 10.3.1.1/24
+cli set interface ip address pg0.200 10.2.1.1/24
+cli bng_pppoe session id 3 client-mac 02:00:00:00:00:02 local-mac $MAC0 interface pg0.201 outer-vlan 201 inner-vlan 10 client-ip 10.3.1.10 mss 1452 1432
+cli bng_pppoe session id 2 client-mac 02:00:00:00:00:02 local-mac $MAC0 interface pg0.200 outer-vlan 200 inner-vlan 10 client-ip 10.2.1.10 mss 1452 1432
 cli show bng_pppoe sessions
 
 # The frames: PPPoE session (0x8864) carrying IPv4 from the client, the
@@ -67,6 +78,13 @@ cli show bng_pppoe sessions
 # frames, the pg size below.
 DATA=${MAC0HEX}020000000002886411000001011800214500011600004000401124cc0a01010a0a00000103e807d00102000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
 SPOOF=${MAC0HEX}020000000002886411000001011800214500011600004000401124cc0a01010b0a00000103e807d00102000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+PAYLOAD=$(printf '00%.0s' $(seq 1 246))
+tagged() { # svid cvid session-id checksum source
+  echo "${MAC0HEX}0200000000028100$1""8100$2""88641100$3""01180021450001160000400040""11$4$5""0a00000103e807d00102$PAYLOAD"
+}
+QINQ=$(tagged 00c9 000a 0003 24ca 0a03010a)
+LINE=$(tagged 00c8 000a 0002 24cb 0a02010a)
+WRONGLINE=$(tagged 00c8 000b 0002 24cb 0a02010a)
 ECHO=${MAC0HEX}020000000002886411000001000ac0210901000800005678
 SYN=${MAC0HEX}020000000002886411000001002e00214500002c00004000400625c10a01010a0a0000019c40005000000001000000006002ffffec3d00000204ffff
 
@@ -106,6 +124,9 @@ measure() { # label stream-fn paced-rate nodes...
 
 decap_stream() { raw_stream "$1" pg0 "$DATA" "$2"; }
 spoof_stream() { raw_stream "$1" pg0 "$SPOOF" "$2"; }
+qinq_stream() { raw_stream "$1" pg0 "$QINQ" "$2"; }
+line_stream() { raw_stream "$1" pg0 "$LINE" "$2"; }
+wrongline_stream() { raw_stream "$1" pg0 "$WRONGLINE" "$2"; }
 syn_stream() { raw_stream "$1" pg0 "$SYN" "$2"; }
 encap_stream() {
   local rate=""
@@ -119,6 +140,9 @@ measure spoofed spoof_stream 50000 bng-pppoe-input
 # Every frame a SYN: the option walk and the checksum update on each,
 # the worst case of the clamp; "TCP SYN MSS clamped" counts them.
 measure syn syn_stream 50000 bng-pppoe-input
+measure qinq qinq_stream 50000 bng-pppoe-input ethernet-input
+measure line line_stream 50000 bng-pppoe-input ethernet-input
+measure wrong-line wrongline_stream 50000 bng-pppoe-input
 measure encap encap_stream 50000 bng-pppoe-encap4 ip4-lookup ip4-input pg0-output
 cli show memory main-heap | head -3
 
