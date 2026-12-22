@@ -101,6 +101,7 @@
 #include <vnet/dpo/load_balance.h>
 
 #include <bng_ipoe/bng_ipoe.h>
+#include <bng_punt/bng_line.h>
 #include <bng_punt/bng_tcp_mss.h>
 
 typedef struct
@@ -125,6 +126,7 @@ typedef enum
   ACTION_DHCP_PUNT,
   ACTION_DHCP_BAD,
   ACTION_BFD,
+  ACTION_WRONG_LINE,
 } bng_ipoe_input_action_t;
 
 static const char *action_names[] = { "forwarded", "passed, no source address",
@@ -137,7 +139,8 @@ static const char *action_names[] = { "forwarded", "passed, no source address",
 				      "handed to the session's owner",
 				      "to the punt, dhcpv4 of a session",
 				      "dropped, dhcpv4 with a wrong UDP checksum or length",
-					      "to bng-ipoe-bfd, bfd control of a session" };
+					      "to bng-ipoe-bfd, bfd control of a session",
+				      "dropped, C-VLAN is not the session's" };
 
 static u8 *
 format_bng_ipoe_input_trace (u8 *s, va_list *args)
@@ -170,7 +173,9 @@ format_bng_ipoe_input_trace (u8 *s, va_list *args)
   _ (POLICED, policed, ERROR, "IPv4 dropped by the session's policer")        \
   _ (HANDOFF, handoff, INFO, "IPv4 handed to the session's owner")            \
   _ (HANDOFF_CONGESTION, handoff_congestion, ERROR,                           \
-     "IPv4 dropped, the owner's frame queue is full")
+     "IPv4 dropped, the owner's frame queue is full")                         \
+  _ (WRONG_LINE, wrong_line, ERROR,                                           \
+     "IPv4 dropped, C-VLAN is not the session's")
 
 typedef enum
 {
@@ -486,6 +491,15 @@ VLIB_NODE_FN (bng_ipoe_input_node)
 	      {
 		action0 = ACTION_WRONG_MAC;
 		error0 = BNG_IPOE_INPUT_ERROR_WRONG_MAC;
+		goto done;
+	      }
+	    /* On a circuit of many lines the session is its own line's as
+	     * well (osvbng ADR 0129 point 3). */
+	    if (PREDICT_FALSE ((sess0->flags & BNG_IPOE_F_LINE) &&
+			       bng_line_is_other (src_mac0 - 6, sess0->rewrite)))
+	      {
+		action0 = ACTION_WRONG_LINE;
+		error0 = BNG_IPOE_INPUT_ERROR_WRONG_LINE;
 		goto done;
 	      }
 	    /* The session's DHCPv4 client message, BFD Control and the

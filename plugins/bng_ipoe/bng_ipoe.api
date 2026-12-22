@@ -23,9 +23,13 @@
  * From 1.11 the add can say that the session is put back after this
  * instance's forwarding state was lost, and its BFD session then
  * starts with Diag 4 (rfc5880 6.8.15).
+ *
+ * From 1.12 a session may be learnt on a sub-interface that matches any
+ * inner tag of an S-VLAN (osvbng ADR 0129): inner_vlan then names the
+ * subscriber's line, and its frames are held to that C-VLAN.
  */
 
-option version = "1.11.0";
+option version = "1.12.0";
 import "vnet/interface_types.api";
 import "vnet/ethernet/ethernet_types.api";
 import "vnet/ip/ip_types.api";
@@ -102,6 +106,11 @@ define bng_ipoe_capabilities_get
            (the bfd_ fields of bng_ipoe_session_add), run by the plugin
            as the Passive end of rfc5880 6.1, with
            want_bng_ipoe_bfd_events and the bfd_ fields of the dump
+    @param any_inner_vlan - (1.12) a session on a sub-interface that
+           matches any inner tag is held to the inner_vlan of its add:
+           a frame from its address and MAC with another is dropped and
+           counted. Such an add without both tags is refused with
+           INVALID_VLAN
 */
 define bng_ipoe_capabilities_get_reply
 {
@@ -121,6 +130,7 @@ define bng_ipoe_capabilities_get_reply
   bool owner_by_address;
   bool group_gate;
   bool bfd;
+  bool any_inner_vlan;
 };
 
 /** \brief Program one IPoE session, or change one in place
@@ -145,7 +155,8 @@ define bng_ipoe_capabilities_get_reply
     @param local_mac - the MAC downstream frames are sourced from
     @param encap_sw_if_index - the interface the session was learnt on
     @param outer_vlan - outer tag, 0 for untagged
-    @param inner_vlan - inner tag, 0 for a single tag
+    @param inner_vlan - inner tag, 0 for a single tag; required where
+           encap_sw_if_index matches any inner tag (1.12)
     @param outer_tpid - outer TPID, 0 for 0x8100
     @param client_ip4 - the IPv4 address the subscriber sends from and
            is routed to; 0.0.0.0 for a session without IPv4

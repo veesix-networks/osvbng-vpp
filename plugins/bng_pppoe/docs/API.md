@@ -50,6 +50,15 @@ same way). The local MAC comes from the caller because on a grouped
 port it is the group's virtual MAC, which only the control plane's
 driver knows (TR-459 4.4.6).
 
+On a sub-interface that matches any inner tag of an S-VLAN (2.4,
+`any_inner_vlan`; osvbng ADR 0129) `inner_vlan` names the subscriber's
+line and is required, with `outer_vlan`: an add without either is
+refused with INVALID_VLAN. The session's frames are then held to that
+C-VLAN: one from its MAC and session id on another is dropped and counted
+(`wrong_line`). The priority bits are not compared. On any other
+interface nothing is compared, since the sub-interface matched the
+tags.
+
 `group` (2.0) is the session's resilience group as the control plane
 names it (TR-459 4.4.3: a session is tagged with its SGRP at
 establishment): the key of the backup gate and the unit of the

@@ -224,3 +224,29 @@ The last column is what is built: the two forwarding paths together
 cost 73.1 where main's cost 72.9, and neither moves with the link
 order by more than a clock. The source check's drop path is two
 clocks dearer for it.
+
+## A circuit of many lines (osvbng ADR 0129, api 2.4, 2026-12-22)
+
+The test that holds a session to its own C-VLAN on a circuit that
+matches any inner tag. Lab node (Xeon Gold 5120, 2.2 GHz), release
+build, VPP v26.06, the rig's main thread alone, `pppoe-baseline.sh` and
+`pppoe6-baseline.sh`, three runs, saturated (clk/pkt, vec 256).
+
+| scenario | before | after |
+| - | - | - |
+| decap: untagged | 48.6, 44.1, 44.1 | 41.2, 41.2, 41.1 |
+| qinq: two exact tags | 48.9, 44.1, 44.1 | 41.2, 41.3, 41.3 |
+| line: any inner tag, the session's own | 44.6, 45.8, 44.3 | 43.2, 42.7, 42.8 |
+| wrong-line: another line's tag | 44.7, 46.0, 44.3, forwarded | 33.0, 33.0, 33.0, dropped |
+| spoofed | 52.2, 52.3, 51.9 | 48.8, 48.8, 48.9 |
+| encap | 28.7, 28.7, 28.8 | 28.8, 28.8, 29.0 |
+| forward6 | 63.7, 63.9, 63.2 | 62.1, 61.7, 62.2 |
+| forward6-pd | 62.6, 70.2, 66.0 | 62.6, 64.3, 63.9 |
+| spoofed6 | 122, 122, 122 | 125, 125, 125 |
+| encap6 | 30.4, 31.9, 30.4 | 30.6, 30.6, 30.4 |
+
+No path that forwards is slower. The test adds work and the rows went
+down, so what moved them is the build's layout (bng_ipoe's PERF.md, the
+section of the same name, takes the two apart); the line row against
+the qinq row, in one build, says what the test costs where it is used:
+1.6 clocks.

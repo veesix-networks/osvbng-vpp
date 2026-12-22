@@ -97,25 +97,28 @@ bng_srg_ra_get (u32 sw_if_index)
 }
 
 /* A PPP link's RA state (ADR 0041 amendment point 1), found by
- * (circuit, client MAC, session id) through the main-thread hash. An
+ * (circuit, client MAC, session id, inner tag) through the main-thread
+ * hash. An
  * Ethernet link's is found the same way with session id zero, which no
  * PPPoE session has (rfc2516 section 5.4). */
 static void
 ra_link_key (bng_srg_ra_link_key_t *k, u32 sw_if_index, const u8 *client_mac,
-	     u16 session_id)
+	     u16 session_id, u16 inner_vlan)
 {
   clib_memset (k, 0, sizeof (*k));
   k->sw_if_index = sw_if_index;
   clib_memcpy (k->client_mac, client_mac, 6);
   k->session_id = session_id;
+  k->inner_vlan = inner_vlan;
 }
 
 static bng_srg_ra_t *
-ra_link_get (u32 sw_if_index, const u8 *client_mac, u16 session_id)
+ra_link_get (u32 sw_if_index, const u8 *client_mac, u16 session_id,
+	     u16 inner_vlan)
 {
   bng_srg_main_t *sm = &bng_srg_main;
   bng_srg_ra_link_key_t k;
-  ra_link_key (&k, sw_if_index, client_mac, session_id);
+  ra_link_key (&k, sw_if_index, client_mac, session_id, inner_vlan);
   uword *p = mhash_get (&sm->ra_link_by_key, &k);
   if (!p)
     return 0;
@@ -340,7 +343,8 @@ ra_ring_add (f64 now, f64 due)
  * The L2 header of a multicast RA on the circuit: VPP's own rewrite
  * for the sub-interface (its tags) with the source rewritten to the
  * MAC the RA speaks from; NULL on a circuit with no rewrite of its own
- * (inner-any), which sends no unsolicited RA and is counted.
+ * (inner-any), which sends no unsolicited RA: each of its lines is an
+ * Ethernet link with its own (osvbng ADR 0129 point 4).
  */
 static u32
 multicast_l2 (bng_srg_ra_t *ra, const u8 *src_mac, u8 *p)
@@ -658,9 +662,9 @@ ra_probe_service (vlib_main_t *vm, bng_srg_ra_t *ra, f64 now)
 }
 
 void
-bng_srg_ra_probe_answered (u32 sw_if_index, const u8 *src_mac)
+bng_srg_ra_probe_answered (u32 sw_if_index, const u8 *src_mac, u16 inner_vlan)
 {
-  bng_srg_ra_t *ra = ra_link_get (sw_if_index, src_mac, 0);
+  bng_srg_ra_t *ra = ra_link_get (sw_if_index, src_mac, 0, inner_vlan);
   if (ra)
     ra->probe_seen = 1;
 }
@@ -722,7 +726,8 @@ bng_srg_ra_config (const bng_srg_ra_config_t *c, u8 is_add)
   if (is_l2tp)
     ra = ra_l2tp_get (c->l2tp_session_index);
   else if (is_link)
-    ra = ra_link_get (c->sw_if_index, c->client_mac, c->pppoe_session_id);
+    ra = ra_link_get (c->sw_if_index, c->client_mac, c->pppoe_session_id,
+		      c->inner_vlan);
   else
     ra = bng_srg_ra_get (c->sw_if_index);
 
@@ -791,7 +796,7 @@ bng_srg_ra_config (const bng_srg_ra_config_t *c, u8 is_add)
 					     ra->router_lifetime);
 		}
 	      ra_link_key (&k, c->sw_if_index, c->client_mac,
-			   c->pppoe_session_id);
+			   c->pppoe_session_id, c->inner_vlan);
 	      mhash_unset (&sm->ra_link_by_key, &k, 0);
 	    }
 	  if (ra->probe_interval)
@@ -872,7 +877,8 @@ bng_srg_ra_config (const bng_srg_ra_config_t *c, u8 is_add)
 	  ra->pppoe_session_id = c->pppoe_session_id;
 	  ra->is_ether = is_ether;
 	  clib_memcpy (ra->client_mac, c->client_mac, 6);
-	  ra_link_key (&k, c->sw_if_index, c->client_mac, c->pppoe_session_id);
+	  ra_link_key (&k, c->sw_if_index, c->client_mac, c->pppoe_session_id,
+		       c->inner_vlan);
 	  mhash_set (&sm->ra_link_by_key, &k, iw, 0);
 	}
       else
@@ -911,15 +917,17 @@ bng_srg_ra_config (const bng_srg_ra_config_t *c, u8 is_add)
    * the add, not two back to back, and the link's last multicast time
    * set, so a solicitation that follows is floored against it. A
    * changed link inside MIN_DELAY_BETWEEN_RAS of its last RA restarts
-   * its burst at that floor (6.2.6). A circuit restarts its burst when
-   * it has a listener. All gated on the group being active or absent.
+   * its burst at that floor (6.2.6), except to say that the router is
+   * going: a Router Lifetime of zero is the final RA of 6.2.5, sent at
+   * once as a circuit's is, since the link's delete follows it. A
+   * circuit restarts its burst when it has a listener. All gated on the group being active or absent.
    */
   if (ra_may_send (ra))
     {
       if (is_link)
 	{
 	  ra->initial_left = BNG_SRG_MAX_INITIAL_RTR_ADVERTISEMENTS;
-	  if (ra->last_multicast &&
+	  if (ra->last_multicast && ra->router_lifetime &&
 	      now < ra->last_multicast + BNG_SRG_MIN_DELAY_BETWEEN_RAS)
 	    ra->next_unsolicited =
 	      ra->last_multicast + BNG_SRG_MIN_DELAY_BETWEEN_RAS;
@@ -1055,7 +1063,8 @@ bng_srg_ra_solicited (u32 sw_if_index, const u8 *src_mac,
   /* A PPP link's RA is keyed by the session; its one peer is src_mac
    * (ADR 0041 amendment point 1). */
   bng_srg_ra_t *ra = pppoe_session_id ?
-		       ra_link_get (sw_if_index, src_mac, pppoe_session_id) :
+		       ra_link_get (sw_if_index, src_mac, pppoe_session_id,
+				    inner_vlan) :
 		       bng_srg_ra_get (sw_if_index);
   f64 now = vlib_time_now (sm->vlib_main);
   bng_srg_ra_answer_t *a;
@@ -1085,7 +1094,7 @@ bng_srg_ra_solicited (u32 sw_if_index, const u8 *src_mac,
    * at the subscriber's link-layer address). Without a link it is the
    * circuit's solicitor below, as before. */
   {
-    bng_srg_ra_t *link = ra_link_get (sw_if_index, src_mac, 0);
+    bng_srg_ra_t *link = ra_link_get (sw_if_index, src_mac, 0, inner_vlan);
     if (link)
       {
 	/* A solicitation is the subscriber speaking: its probe's
@@ -1268,9 +1277,10 @@ bng_srg_ra_circuit_regrouped (u32 sw_if_index)
 
 /*
  * An active group is deleted: its circuits that were advertising send
- * the final RA from its identity (6.2.5); a PPP link sends none (the
- * router ends with the link, ADR 0041 amendment point 1) and forgets
- * the group, so it names none until re-added. What stops is the
+ * the final RA from its identity (6.2.5), and so do its Ethernet links,
+ * each to its one subscriber; a PPP link sends none (the router ends
+ * with the link, ADR 0041 amendment point 1). A link forgets the group,
+ * so it names none until re-added. What stops is the
  * following set_state's, since the group is backup first.
  */
 void
@@ -1286,6 +1296,9 @@ bng_srg_ra_group_deleted (bng_srg_t *srg)
 	continue;
       if (ra_is_link (ra))
 	{
+	  if (ra->is_ether && ra->next_unsolicited)
+	    ra->finals += ra_send_all (vm, ra, srg_index, all_nodes_mac,
+				       &all_nodes_addr, 0, 0, 0, 0, 0);
 	  ra->srg_index = ~0;
 	  continue;
 	}

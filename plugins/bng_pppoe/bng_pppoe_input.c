@@ -69,6 +69,7 @@
 #include <vnet/dpo/load_balance.h>
 
 #include <bng_pppoe/bng_pppoe.h>
+#include <bng_punt/bng_line.h>
 #include <bng_punt/bng_punt.h>
 #include <bng_punt/bng_tcp_mss.h>
 
@@ -144,7 +145,9 @@ format_bng_pppoe_input_trace (u8 *s, va_list *args)
      "IP dropped, the owner's frame queue is full")                          \
   _ (BRIDGED, bridged, INFO, "PPP frames bridged to an L2TP tunnel")          \
   _ (NO_BRIDGE, no_bridge, ERROR,                                             \
-     "PPP frames of a handed-off session dropped, bng_l2tp absent")
+     "PPP frames of a handed-off session dropped, bng_l2tp absent")          \
+  _ (WRONG_LINE, wrong_line, ERROR,                                           \
+     "session frames dropped, C-VLAN is not the session's")
 
 typedef enum
 {
@@ -385,6 +388,19 @@ VLIB_NODE_FN (bng_pppoe_input_node)
 	      if (PREDICT_FALSE (proto0 == BNG_PPP_PROTO_IP6))
 		CLIB_PREFETCH ((u8 *) sess0 + CLIB_CACHE_LINE_BYTES,
 			       CLIB_CACHE_LINE_BYTES, LOAD);
+	      /* On a circuit of many lines the MAC and the SESSION_ID are
+	       * the session's on its own C-VLAN alone (osvbng ADR 0129
+	       * point 3), whatever the frame carries: its PPP control
+	       * included, which would otherwise reach the control plane
+	       * from another line. */
+	      if (PREDICT_FALSE (
+		    (sess0->flags & BNG_PPPOE_F_LINE) &&
+		    bng_line_is_other ((const u8 *) l2_header (b0),
+				       sess0->rewrite)))
+		{
+		  error0 = BNG_PPPOE_INPUT_ERROR_WRONG_LINE;
+		  goto done;
+		}
 	    }
 
 	  /*

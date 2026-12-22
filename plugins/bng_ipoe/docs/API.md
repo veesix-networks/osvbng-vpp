@@ -38,6 +38,15 @@ same way). The local MAC comes from the caller because on a grouped
 port it is the group's virtual MAC, which only the control plane's
 driver knows (TR-459 4.4.6).
 
+On a sub-interface that matches any inner tag of an S-VLAN (1.12,
+`any_inner_vlan`; osvbng ADR 0129) `inner_vlan` names the subscriber's
+line and is required, with `outer_vlan`: an add without either is
+refused with INVALID_VLAN. The session's frames are then held to that
+C-VLAN: one from its address and MAC on another is dropped and counted
+(`wrong_line`). The priority bits are not compared. On any other
+interface nothing is compared, since the sub-interface matched the
+tags.
+
 `mss4` and `mss6` (ADR 0043) are the TCP MSS clamp per family, 0 for
 none: a SYN crossing the session in either direction whose MSS option
 is above the value has it lowered to the value with the checksum

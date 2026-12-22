@@ -43,6 +43,7 @@ vl_api_bng_srg_capabilities_get_t_handler (
 		  rmp->ra_ether_link = true;
 		  rmp->rs_punt = sm->rs_punt_next != ~0;
 		  rmp->nd_probe = true;
+		  rmp->ra_link_inner_vlan = true;
 		}));
 }
 
@@ -251,6 +252,7 @@ bng_srg_send_unreachable_event (const bng_srg_ra_t *ra)
       mp->sw_if_index = htonl (ra->sw_if_index);
       clib_memcpy_fast (mp->client_mac, ra->client_mac, 6);
       mp->missed = htonl (ra->probe_missed);
+      mp->inner_vlan = htons (ra->inner_vlan);
       vl_api_send_msg (reg, (u8 *) mp);
       sent++;
       i++;

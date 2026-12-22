@@ -48,6 +48,7 @@ vl_api_bng_ipoe_capabilities_get_t_handler (
 		  rmp->owner_by_address = pm->qos != 0;
 		  rmp->group_gate = true;
 		  rmp->bfd = true;
+		  rmp->any_inner_vlan = true;
 		}));
 }
 

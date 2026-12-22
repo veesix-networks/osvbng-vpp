@@ -22,6 +22,7 @@
 #include <vlib/threads.h>
 
 #include <bng_pppoe/bng_pppoe.h>
+#include <bng_punt/bng_line.h>
 /* The one translation unit that instantiates the 8_8 bihash. */
 #include <vppinfra/bihash_template.c>
 
@@ -583,7 +584,7 @@ bng_pppoe_session_add (bng_pppoe_session_args_t *a, u32 *session_index)
   bng_pppoe_echo_t *echo;
   clib_bihash_kv_8_8_t kv;
   u32 fib_index = ~0, fib_index6 = ~0, index;
-  int rv;
+  int rv, any_inner;
   int has4 = a->client_ip4.as_u32 != 0;
   int has6 = !ip6_address_is_unspecified (&a->slaac_prefix) ||
 	     a->delegated_len != 0 ||
@@ -615,6 +616,12 @@ bng_pppoe_session_add (bng_pppoe_session_args_t *a, u32 *session_index)
     }
   if (!vnet_sw_interface_is_valid (vnm, a->encap_sw_if_index))
     return VNET_API_ERROR_INVALID_SW_IF_INDEX;
+  /* On a circuit that matches any inner tag only the caller knows the
+   * session's line (2.4): without both tags its frames could be neither
+   * sent nor told from another line's. */
+  any_inner = bng_line_is_any_inner (vnm, a->encap_sw_if_index);
+  if (any_inner && (!a->outer_vlan || !a->inner_vlan))
+    return VNET_API_ERROR_INVALID_VLAN;
   /* The IPv4 table must exist when the session is routed there; an
    * IPv6-only or addressless link needs no IPv4 table. A framed
    * route's family needs its table like an address does. */
@@ -635,6 +642,8 @@ bng_pppoe_session_add (bng_pppoe_session_args_t *a, u32 *session_index)
   clib_memset (&want, 0, sizeof (want));
   want.rewrite_len = build_rewrite (want.rewrite, a);
   want.flags = a->echo_enabled ? BNG_PPPOE_F_ECHO : 0;
+  if (any_inner)
+    want.flags |= BNG_PPPOE_F_LINE;
   want.session_id = a->session_id;
   want.ppp_mtu = a->ppp_mtu;
   if (a->bridged)
@@ -983,7 +992,7 @@ format_bng_pppoe_session (u8 *s, va_list *args)
 						     FIB_PROTOCOL_IP4 :
 						     FIB_PROTOCOL_IP6),
 	      sess->ppp_mtu);
-  s = format (s, "    circuit %U port %U group %s%s mss %u %u\n",
+  s = format (s, "    circuit %U port %U group %s%s mss %u %u",
 	      format_vnet_sw_if_index_name, pm->vnet_main,
 	      sess->encap_sw_if_index, format_vnet_sw_if_index_name,
 	      pm->vnet_main, sess->tx_sw_if_index,
@@ -992,6 +1001,9 @@ format_bng_pppoe_session (u8 *s, va_list *args)
 	      bng_pppoe_group_is_backup (sess->group) ? " backup" : "",
 	      (sess->flags & BNG_PPPOE_F_BRIDGE) ? 0 : sess->mss4,
 	      (sess->flags & BNG_PPPOE_F_BRIDGE) ? 0 : sess->mss6);
+  if (sess->flags & BNG_PPPOE_F_LINE)
+    s = format (s, " c-vlan %u", bng_line_of (sess->rewrite));
+  s = format (s, "\n");
   if (sess->flags & BNG_PPPOE_F_BRIDGE)
     s = format (s, "    handed off to bng_l2tp session %u\n", sess->bridge);
   if (sess->slaac_prefix || sess->delegated_len ||

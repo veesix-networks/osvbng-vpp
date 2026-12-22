@@ -823,7 +823,7 @@ show_bng_srg_ra_command_fn (vlib_main_t *vm, unformat_input_t *input,
   bng_srg_main_t *sm = &bng_srg_main;
   bng_srg_ra_t *ra;
   f64 now = vlib_time_now (vm);
-  vlib_cli_output (vm, "%-24s %-28s %-6s %-6s %-9s %-10s %-8s %-8s %-8s "
+  vlib_cli_output (vm, "%-24s %-38s %-6s %-6s %-9s %-10s %-8s %-8s %-8s "
 		       "%-6s %-8s",
 		   "Circuit", "Link", "Max", "Min", "Lifetime", "Listeners",
 		   "RA mcast", "RA ucast", "RS ucast", "Backup", "Finals");
@@ -844,14 +844,15 @@ show_bng_srg_ra_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	    link = format (0, "sess %u %U", ra->pppoe_session_id,
 			   format_mac_address, ra->client_mac);
 	  else if (ra->is_ether)
-	    link = format (0, "ether %U", format_mac_address, ra->client_mac);
+	    link = format (0, "ether %U c-vlan %u", format_mac_address,
+			   ra->client_mac, ra->inner_vlan);
 	  else
 	    link = format (0, "circuit");
 	  circuit = format (0, "%U", format_vnet_sw_if_index_name,
 			    sm->vnet_main, ra->sw_if_index);
 	}
       vlib_cli_output (
-	vm, "%-24v %-28v %-6u %-6u %-9u %-10u %-8llu %-8llu %-8llu "
+	vm, "%-24v %-38v %-6u %-6u %-9u %-10u %-8llu %-8llu %-8llu "
 	    "%-6llu %-8llu  next %.1fs",
 	circuit, link, ra->max_interval, ra->min_interval, ra->router_lifetime,
 	ra->pppoe_session_id || ra->is_l2tp || ra->is_ether ? 1 : ra->listeners,

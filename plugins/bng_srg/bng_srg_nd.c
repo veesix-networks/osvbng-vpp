@@ -1032,8 +1032,9 @@ VLIB_NODE_FN (bng_srg_rs_node)
       u32 sw_if_index = vnet_buffer (b)->sw_if_index[VLIB_RX];
       u16 outer, inner, tpid;
       /* A PPP link's RS carries its session id; the main thread finds
-       * the link RA by (circuit, src MAC, session id). */
+       * the link RA by (circuit, src MAC, session id, inner tag). */
       u16 session_id = 0;
+      frame_tags (eth, &outer, &inner, &tpid);
       /* The one other message the workers hand over: the Neighbor
        * Advertisement of a subscriber under probe (1.10). The worker
        * validated it, so the ICMPv6 header follows the IPv6 one. */
@@ -1041,10 +1042,9 @@ VLIB_NODE_FN (bng_srg_rs_node)
 	  ((icmp46_header_t *) (ip + 1))->type ==
 	    ICMP6_neighbor_advertisement)
 	{
-	  bng_srg_ra_probe_answered (sw_if_index, eth->src_address);
+	  bng_srg_ra_probe_answered (sw_if_index, eth->src_address, inner);
 	  continue;
 	}
-      frame_tags (eth, &outer, &inner, &tpid);
       if (bng_srg_nd_is_pppoe (b))
 	session_id = frame_pppoe_session (b);
       bng_srg_ra_solicited (sw_if_index, eth->src_address, &ip->src_address,
