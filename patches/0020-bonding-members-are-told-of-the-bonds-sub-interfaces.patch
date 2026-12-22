@@ -25,7 +25,7 @@ Upstream-Status: pending
      ethernet_set_flags (vnm, mif_hw->hw_if_index,
 --- a/src/vnet/bonding/device.c
 +++ b/src/vnet/bonding/device.c
-@@ -613,6 +613,59 @@
+@@ -613,6 +613,61 @@
    .name = "bond-process",
  };
  
@@ -34,7 +34,7 @@ Upstream-Status: pending
 + * that depends on the tags) is needed wherever the frames arrive. A
 + * bond took every sub-interface before its members were asked, so what
 + * a member refuses is said and is not the bond's error. */
-+static void
++static __clib_unused void
 +bond_member_subif_add_del (vnet_main_t *vnm, u32 member_sw_if_index,
 +			   vnet_sw_interface_t *sw, int is_add)
 +{
@@ -54,6 +54,7 @@ Upstream-Status: pending
 +    }
 +}
 +
++#ifndef CLIB_MARCH_VARIANT
 +/* A member joining is told of every sub-interface the bond has, and one
 + * leaving that they are gone. */
 +void
@@ -67,8 +68,9 @@ Upstream-Status: pending
 +	sw->sup_sw_if_index == bond_sw_if_index)
 +      bond_member_subif_add_del (vnm, member_sw_if_index, sw, is_add);
 +}
++#endif
 +
-+static clib_error_t *
++static __clib_unused clib_error_t *
 +bond_subif_add_del_function (vnet_main_t *vnm, u32 hw_if_index,
 +			     struct vnet_sw_interface_t *st, int is_add)
 +{
@@ -85,7 +87,7 @@ Upstream-Status: pending
  VNET_DEVICE_CLASS (bond_dev_class) = {
    .name = "bond",
    .tx_function_n_errors = BOND_TX_N_ERROR,
-@@ -622,6 +675,7 @@
+@@ -622,6 +677,7 @@
    .admin_up_down_function = bond_interface_admin_up_down,
    .format_tx_trace = format_bond_tx_trace,
    .mac_addr_add_del_function = bond_add_del_mac_address,
