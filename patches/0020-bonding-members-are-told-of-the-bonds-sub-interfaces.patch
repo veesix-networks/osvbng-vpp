@@ -1,0 +1,106 @@
+Problem: a device is told of a sub-interface made on it (subif_add_del_function), and a bond's members are never told of one made on the bond, though the frames arrive on them. What a device programs for a sub-interface is then missing on every aggregated port: the outer VID in an 82599 VF's VLAN filter, and the double VLAN mode of patch 0019, without which two tag frames arrive on one queue of each member.
+Fix: the bond's device class passes a sub-interface to its members' devices, a member that joins is told of those the bond has, and one that leaves is told they are gone, as the bond does with its secondary MAC addresses. A member's refusal is said and is not the bond's: the bond took every sub-interface before.
+Upstream: worth proposing by itself, not submitted yet.
+Upstream-Status: pending
+
+--- a/src/vnet/bonding/cli.c
++++ b/src/vnet/bonding/cli.c
+@@ -405,6 +405,8 @@
+ 
+   /* delete the bond's secondary/virtual mac addrs from the member */
+   bond_member_add_del_mac_addrs (bif, mif->sw_if_index, 0 /* is_add */ );
++  bond_member_subifs_add_del (vnm, bif->sw_if_index, mif->sw_if_index,
++			      0 /* is_add */);
+ 
+ 
+   if ((bif->mode == BOND_MODE_LACP) && bm->lacp_enable_disable)
+@@ -816,6 +818,8 @@
+ 
+   /* if there are secondary/virtual mac addrs, propagate to the member */
+   bond_member_add_del_mac_addrs (bif, mif->sw_if_index, 1 /* is_add */ );
++  bond_member_subifs_add_del (vnm, bif->sw_if_index, mif->sw_if_index,
++			      1 /* is_add */);
+ 
+   if (bif_hw->l2_if_count)
+     ethernet_set_flags (vnm, mif_hw->hw_if_index,
+--- a/src/vnet/bonding/device.c
++++ b/src/vnet/bonding/device.c
+@@ -613,6 +613,59 @@
+   .name = "bond-process",
+ };
+ 
++/* A member's device is told of a sub-interface of the bond as of one of
++ * its own: what the device programs for it (a VF's VLAN filter, a mode
++ * that depends on the tags) is needed wherever the frames arrive. A
++ * bond took every sub-interface before its members were asked, so what
++ * a member refuses is said and is not the bond's error. */
++static void
++bond_member_subif_add_del (vnet_main_t *vnm, u32 member_sw_if_index,
++			   vnet_sw_interface_t *sw, int is_add)
++{
++  vnet_hw_interface_t *hi = vnet_get_sup_hw_interface (vnm, member_sw_if_index);
++  vnet_device_class_t *dc = vnet_get_device_class (vnm, hi->dev_class_index);
++  clib_error_t *error;
++
++  if (!dc->subif_add_del_function)
++    return;
++  error = dc->subif_add_del_function (vnm, hi->hw_if_index,
++				      (struct vnet_sw_interface_t *) sw, is_add);
++  if (error)
++    {
++      clib_warning ("member %U: %U", format_vnet_sw_if_index_name, vnm,
++		    member_sw_if_index, format_clib_error, error);
++      clib_error_free (error);
++    }
++}
++
++/* A member joining is told of every sub-interface the bond has, and one
++ * leaving that they are gone. */
++void
++bond_member_subifs_add_del (vnet_main_t *vnm, u32 bond_sw_if_index,
++			    u32 member_sw_if_index, int is_add)
++{
++  vnet_sw_interface_t *sw;
++
++  pool_foreach (sw, vnm->interface_main.sw_interfaces)
++    if (sw->type == VNET_SW_INTERFACE_TYPE_SUB &&
++	sw->sup_sw_if_index == bond_sw_if_index)
++      bond_member_subif_add_del (vnm, member_sw_if_index, sw, is_add);
++}
++
++static clib_error_t *
++bond_subif_add_del_function (vnet_main_t *vnm, u32 hw_if_index,
++			     struct vnet_sw_interface_t *st, int is_add)
++{
++  vnet_hw_interface_t *hi = vnet_get_hw_interface (vnm, hw_if_index);
++  bond_if_t *bif = bond_get_bond_if_by_dev_instance (hi->dev_instance);
++  u32 *member;
++
++  vec_foreach (member, bif->members)
++    bond_member_subif_add_del (vnm, *member, (vnet_sw_interface_t *) st,
++			       is_add);
++  return 0;
++}
++
+ VNET_DEVICE_CLASS (bond_dev_class) = {
+   .name = "bond",
+   .tx_function_n_errors = BOND_TX_N_ERROR,
+@@ -622,6 +675,7 @@
+   .admin_up_down_function = bond_interface_admin_up_down,
+   .format_tx_trace = format_bond_tx_trace,
+   .mac_addr_add_del_function = bond_add_del_mac_address,
++  .subif_add_del_function = bond_subif_add_del_function,
+ };
+ 
+ 
+--- a/src/vnet/bonding/node.h
++++ b/src/vnet/bonding/node.h
+@@ -415,6 +415,8 @@
+ 			   bond_set_intf_weight_args_t * args);
+ void bond_create_if (vlib_main_t * vm, bond_create_if_args_t * args);
+ int bond_delete_if (vlib_main_t * vm, u32 sw_if_index);
++void bond_member_subifs_add_del (vnet_main_t *vnm, u32 bond_sw_if_index,
++				 u32 member_sw_if_index, int is_add);
+ void bond_add_member (vlib_main_t * vm, bond_add_member_args_t * args);
+ void bond_detach_member (vlib_main_t * vm, bond_detach_member_args_t * args);
+ int bond_dump_ifs (bond_interface_details_t ** out_bondids);
