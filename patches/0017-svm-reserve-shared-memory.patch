@@ -1,0 +1,77 @@
+Problem: the binary API's shared memory files are given a length and no pages, so with the filesystem full (a container's /dev/shm is 64 MB, and anything may fill it) VPP dies of a SIGBUS at the first API message that reaches a new page. Seen on osvbng: /dev/shm filled under a running VPP, the next session's API calls ended it at an address inside vpe-api.
+Fix: a region's pages are taken when it is made. A region that does not fit is not made, and VPP says so and does not start. The root region takes its header and private heap alone, 132 KB of its 64 MB, since the rest is address space its subregions map their own files over. vpe-api takes its 16 MB.
+Upstream: not submitted. To be proposed on gerrit: nothing in it is osvbng's.
+Upstream-Status: local-only
+
+diff --git a/src/svm/svm.c b/src/svm/svm.c
+index fb5ec5f..a2e3ddc 100644
+--- a/src/svm/svm.c
++++ b/src/svm/svm.c
+@@ -14,6 +14,7 @@
+ #include <sys/stat.h>
+ #include <netinet/in.h>
+ #include <signal.h>
++#include <errno.h>
+ #include <pthread.h>
+ #include <unistd.h>
+ #include <time.h>
+@@ -531,6 +532,34 @@ svm_region_init_mapped_region (svm_map_region_args_t * a, svm_region_t * rp)
+   svm_pop_heap (oldheap);
+ }
+ 
++/*
++ * Take the pages of a new region that will be written. The file only has a
++ * length until then, and a page the filesystem cannot give when it is first
++ * touched is a SIGBUS, not an error anyone can handle. A region without data
++ * of its own (the root) is its header and private heap: the rest of it is
++ * address space its subregions map their own files over.
++ */
++static int
++svm_region_reserve (svm_map_region_args_t *a, int fd)
++{
++  uword n_bytes = a->size;
++  int rv;
++
++  if (a->flags & SVM_FLAGS_NODATA)
++    n_bytes = clib_min (
++      n_bytes, MMAP_PAGESIZE + (a->pvt_heap_size ? a->pvt_heap_size :
++						   SVM_PVT_MHEAP_SIZE));
++
++  do
++    rv = posix_fallocate (fd, 0, n_bytes);
++  while (rv == EINTR);
++
++  if (rv)
++    clib_warning ("region %s: no room for its %lu bytes of shared memory: %s",
++		  a->name, n_bytes, strerror (rv));
++  return rv;
++}
++
+ /*
+  * svm_map_region
+  */
+@@ -568,8 +597,6 @@ svm_map_region (svm_map_region_args_t * a)
+       if (fchown (svm_fd, a->uid, a->gid) < 0)
+ 	clib_unix_warning ("segment chown [ok if client starts first]");
+ 
+-      vec_free (shm_name);
+-
+ #ifdef __FreeBSD__
+       if (ftruncate (svm_fd, a->size) < 0)
+ 	{
+@@ -593,6 +620,15 @@ svm_map_region (svm_map_region_args_t * a)
+ 	}
+ #endif /* __FreeBSD__ */
+ 
++      if (svm_region_reserve (a, svm_fd))
++	{
++	  shm_unlink ((char *) shm_name);
++	  vec_free (shm_name);
++	  close (svm_fd);
++	  return (0);
++	}
++      vec_free (shm_name);
++
+       rp = mmap (uword_to_pointer (a->baseva, void *), a->size,
+ 		 PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, svm_fd, 0);
+ 
