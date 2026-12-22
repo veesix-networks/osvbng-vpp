@@ -5,7 +5,7 @@ Upstream-Status: pending
 
 --- a/src/plugins/dpdk/device/common.c
 +++ b/src/plugins/dpdk/device/common.c
-@@ -530,6 +530,120 @@
+@@ -533,6 +533,120 @@
  #define DPDK_SPREAD_IP6                                                       \
    (RTE_ETH_RSS_IPV6 | RTE_ETH_RSS_FRAG_IPV6 | RTE_ETH_RSS_NONFRAG_IPV6_OTHER)
  
@@ -126,7 +126,7 @@ Upstream-Status: pending
  static void
  dpdk_device_spread (dpdk_device_t *xd)
  {
-@@ -718,6 +832,7 @@
+@@ -748,6 +862,7 @@
    rte_eth_allmulticast_enable (xd->port_id);
  
    dpdk_device_spread (xd);

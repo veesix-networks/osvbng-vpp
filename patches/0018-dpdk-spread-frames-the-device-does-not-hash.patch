@@ -1,11 +1,11 @@
 Problem: a device picks a frame's receive queue, and so the worker, from what it reads in the frame, and as VPP configures it that is the IP header alone. Every frame it finds none in goes to queue 0: PPPoE, a tag stack the device does not read past (two tags on the X710 family), whatever a layer 2 line carries. One worker then receives all of it, whatever the worker count (osvbng #726). Measured with testpmd from this build's DPDK, 26.03, 128 flows a shape on four queues: on an X710, IP behind two tags of either TPID, PPPoE under any tags and an unknown ethertype all on queue 0; on a ConnectX-5, PPPoE and an unknown ethertype on queue 0.
-Fix: a device that can is told, at each start, to spread those frames by their Ethernet header in its own hardware, with rte_flow rules of the plugin's own. net_i40e has a hash for a frame with no IP in it and is asked to take it over the MAC addresses; its first hash rule clears what it was configured to hash, so each IP kind is asked for again. mlx5 hashes IP alone and any rule takes a frame from that hash, so IP and MPLS keep it by rules of their own and, below them, the last octet of both MAC addresses names the queue of everything else: a table that reads the source's and names one of a table a queue, which adds the destination's. Each rule matches a whole octet of one address, because the device finds a rule by a hash of the octets a table matches whole: 1024 rules on five bits of each address shared one bucket and passed 1.4 of 400 million frames at 33 Mpps on a ConnectX-5, where these passed every one. What a device hashed before it hashes as before, and every frame of one pair of MAC addresses arrives on one queue, in order. The rules are the device's, so a bond's members have them. Neither driver keeps a rule through a stop, so they are destroyed before one. A refusal is logged and the port forwards as before. Nothing here runs per packet.
+Fix: a device that can is told, at each start, to spread those frames by their Ethernet header in its own hardware, with rte_flow rules of the plugin's own. net_i40e has a hash for a frame with no IP in it and is asked to take it over the MAC addresses; its first hash rule clears what it was configured to hash, so each IP kind is asked for again. mlx5 hashes IP alone and any rule takes a frame from that hash, so IP and MPLS keep it by rules of their own and, below them, the last octet of both MAC addresses names the queue of everything else: a table that reads the source's and names one of a table a queue, which adds the destination's. Each rule matches a whole octet of one address, because the device finds a rule by a hash of the octets a table matches whole: 1024 rules on five bits of each address shared one bucket and passed 1.4 of 400 million frames at 33 Mpps on a ConnectX-5, where these passed every one. The device gives tables past its own only to a process with CAP_SYS_RAWIO, which the user plane's container does not hold; refused them, the source address alone names the queue, by 256 rules in the device's own table, and what a layer 2 line hands back from one MAC address stays on one queue. What a device hashed before it hashes as before, and every frame of one pair of MAC addresses arrives on one queue, in order. The rules are the device's, so a bond's members have them. Neither driver keeps a rule through a stop, so they are destroyed before one. A refusal is logged and the port forwards as before. Nothing here runs per packet.
 Upstream: not submitted yet.
 Upstream-Status: pending
 
 --- a/src/plugins/dpdk/device/common.c
 +++ b/src/plugins/dpdk/device/common.c
-@@ -455,6 +455,231 @@
+@@ -455,6 +455,261 @@
    vnet_hw_if_update_runtime_data (vnm, xd->hw_if_index);
  }
  
@@ -23,12 +23,16 @@ Upstream-Status: pending
 + * The rules are the device's own, so each member of a bond has them.
 + * Neither driver keeps a rule through a stop (RTE_ETH_DEV_CAPA_FLOW_RULE_KEEP
 + * is not theirs), so they are destroyed before one and made after each
-+ * start. A device that refuses one keeps what it has and says so once.
++ * start. A refusal is said once, with the device's reason.
 + */
++/* room for a device's reason for refusing a rule */
++#define DPDK_SPREAD_WHY 96
++
 +static void
 +dpdk_spread_flow (dpdk_device_t *xd, u32 group, u32 priority,
 +		  const struct rte_flow_item *items,
-+		  const struct rte_flow_action *actions, u32 *n_refused)
++		  const struct rte_flow_action *actions, u32 *n_refused,
++		  char why[DPDK_SPREAD_WHY])
 +{
 +  struct rte_flow_attr attr = { .ingress = 1,
 +				.group = group,
@@ -43,14 +47,14 @@ Upstream-Status: pending
 +      return;
 +    }
 +  if ((*n_refused)++ == 0)
-+    dpdk_log_warn ("[%u] a rule that spreads frames over the receive queues "
-+		   "was refused: %s",
-+		   xd->port_id, e.message ? e.message : "no reason given");
++    snprintf (why, DPDK_SPREAD_WHY, "%s",
++	      e.message ? e.message : "no reason given");
 +}
 +
 +static void
 +dpdk_spread_rss (dpdk_device_t *xd, const struct rte_flow_item *items,
-+		 u64 types, u16 *queues, u32 n_queues, u32 *n_refused)
++		 u64 types, u16 *queues, u32 n_queues, u32 *n_refused,
++		 char why[DPDK_SPREAD_WHY])
 +{
 +  struct rte_flow_action_rss rss = { .types = types,
 +				     .queue = queues,
@@ -61,17 +65,16 @@ Upstream-Status: pending
 +  };
 +
 +  if (types)
-+    dpdk_spread_flow (xd, 0, 0, items, actions, n_refused);
++    dpdk_spread_flow (xd, 0, 0, items, actions, n_refused, why);
 +}
 +
-+/* The newest rule goes first: on a device with rule tables that is the
-+ * one that sends frames into them. */
++/* The rules past the first n_kept are destroyed, the newest first: on a
++ * device with rule tables that is the one that sends frames into them. */
 +static void
-+dpdk_device_unspread (dpdk_device_t *xd)
++dpdk_device_unspread (dpdk_device_t *xd, u32 n_kept)
 +{
-+  for (int i = vec_len (xd->spread_flows) - 1; i >= 0; i--)
-+    rte_flow_destroy (xd->port_id, xd->spread_flows[i], 0);
-+  vec_reset_length (xd->spread_flows);
++  while (vec_len (xd->spread_flows) > n_kept)
++    rte_flow_destroy (xd->port_id, vec_pop (xd->spread_flows), 0);
 +}
 +
 +#define DPDK_SPREAD_IP4                                                       \
@@ -107,6 +110,7 @@ Upstream-Status: pending
 +  struct rte_flow_item p[4];
 +  u64 hf = xd->conf.rss_hf;
 +  u32 n_queues = xd->conf.n_rx_queues, n_refused = 0;
++  char why[DPDK_SPREAD_WHY] = "", no_tables[DPDK_SPREAD_WHY] = "";
 +  u16 *queues = 0;
 +
 +  if (!xd->driver || !xd->driver->l2_spread || n_queues < 2 ||
@@ -132,13 +136,13 @@ Upstream-Status: pending
 +
 +      p[0] = item[ETH];
 +      p[1] = item[END];
-+      dpdk_spread_rss (xd, p, RTE_ETH_RSS_ETH, 0, 0, &n_refused);
++      dpdk_spread_rss (xd, p, RTE_ETH_RSS_ETH, 0, 0, &n_refused, why);
 +      p[3] = item[END];
 +      for (int i = 0; i < ARRAY_LEN (kind) && vec_len (xd->spread_flows); i++)
 +	{
 +	  p[1] = item[kind[i][0]];
 +	  p[2] = item[kind[i][1]];
-+	  dpdk_spread_rss (xd, p, hf & kind[i][2], 0, 0, &n_refused);
++	  dpdk_spread_rss (xd, p, hf & kind[i][2], 0, 0, &n_refused, why);
 +	}
 +    }
 +  else
@@ -159,8 +163,13 @@ Upstream-Status: pending
 +       * source's table names one of a table a queue, and that one
 +       * adds the destination. A frame no rule of a table matches is
 +       * dropped there, so the rule that sends frames into the tables
-+       * is made last and destroyed first, and a refusal removes all
-+       * of them. */
++       * is made last and destroyed first.
++       *
++       * The device gives tables past its own only to a process with
++       * CAP_SYS_RAWIO, which a container seldom has. Refused them, the
++       * source address alone names the queue, in the device's own
++       * table: what subscribers send is spread, and what a layer 2
++       * line hands back from one MAC address is not. */
 +      struct rte_flow_item_eth spec = { 0 }, mask = { 0 };
 +      struct rte_flow_action_queue queue;
 +      struct rte_flow_action_jump jump;
@@ -183,51 +192,72 @@ Upstream-Status: pending
 +      dpdk_spread_rss (xd, p,
 +		       hf & (DPDK_SPREAD_IP4 | RTE_ETH_RSS_NONFRAG_IPV4_UDP |
 +			     RTE_ETH_RSS_NONFRAG_IPV4_TCP),
-+		       queues, n_queues, &n_refused);
++		       queues, n_queues, &n_refused, why);
 +      p[1] = item[IP6];
 +      dpdk_spread_rss (xd, p,
 +		       hf & (DPDK_SPREAD_IP6 | RTE_ETH_RSS_NONFRAG_IPV6_UDP |
 +			     RTE_ETH_RSS_NONFRAG_IPV6_TCP),
-+		       queues, n_queues, &n_refused);
++		       queues, n_queues, &n_refused, why);
 +
 +      p[0].spec = &spec;
 +      p[0].mask = &mask;
 +      p[1] = item[END];
 +      spec.hdr.ether_type = clib_host_to_net_u16 (ETHERNET_TYPE_MPLS);
 +      mask.hdr.ether_type = 0xffff;
-+      dpdk_spread_rss (xd, p, hf, queues, n_queues, &n_refused);
++      dpdk_spread_rss (xd, p, hf, queues, n_queues, &n_refused, why);
++
++      struct rte_flow_item any[] = { item[ETH], item[END] };
++      u32 n_before = vec_len (xd->spread_flows), n_no_tables = 0;
 +
 +      spec.hdr.ether_type = mask.hdr.ether_type = 0;
 +      mask.hdr.dst_addr.addr_bytes[5] = 0xff;
 +      for (int q = 0; q < n_queues; q++)
-+	for (int i = 0; i < 256 && !n_refused; i++)
++	for (int i = 0; i < 256 && !n_no_tables; i++)
 +	  {
 +	    spec.hdr.dst_addr.addr_bytes[5] = i;
 +	    queue.index = (q + i) % n_queues;
 +	    dpdk_spread_flow (xd, DPDK_SPREAD_GROUP + 1 + q, 0, p, to_queue,
-+			      &n_refused);
++			      &n_no_tables, no_tables);
 +	  }
 +      spec.hdr.dst_addr.addr_bytes[5] = mask.hdr.dst_addr.addr_bytes[5] = 0;
 +      mask.hdr.src_addr.addr_bytes[5] = 0xff;
-+      for (int i = 0; i < 256 && !n_refused; i++)
++      for (int i = 0; i < 256 && !n_no_tables; i++)
 +	{
 +	  spec.hdr.src_addr.addr_bytes[5] = i;
 +	  jump.group = DPDK_SPREAD_GROUP + 1 + i % n_queues;
-+	  dpdk_spread_flow (xd, DPDK_SPREAD_GROUP, 0, p, to_group, &n_refused);
++	  dpdk_spread_flow (xd, DPDK_SPREAD_GROUP, 0, p, to_group,
++			    &n_no_tables, no_tables);
 +	}
-+      p[0] = item[ETH];
 +      jump.group = DPDK_SPREAD_GROUP;
-+      if (!n_refused)
-+	dpdk_spread_flow (xd, 0, 1, p, to_group, &n_refused);
-+      if (n_refused)
-+	dpdk_device_unspread (xd);
++      if (!n_no_tables)
++	dpdk_spread_flow (xd, 0, 1, any, to_group, &n_no_tables, no_tables);
++      if (n_no_tables)
++	{
++	  dpdk_device_unspread (xd, n_before);
++	  for (int i = 0; i < 256 && !n_refused; i++)
++	    {
++	      spec.hdr.src_addr.addr_bytes[5] = i;
++	      queue.index = i % n_queues;
++	      dpdk_spread_flow (xd, 0, 1, p, to_queue, &n_refused, why);
++	    }
++	  if (n_refused)
++	    dpdk_device_unspread (xd, n_before);
++	}
 +      vec_free (queues);
 +    }
 +
 +  if (n_refused)
-+    dpdk_log_warn ("[%u] %u rules refused: frames the device does not hash "
-+		   "may arrive on one queue",
-+		   xd->port_id, n_refused);
++    dpdk_log_warn ("[%u] a rule that spreads frames over the receive queues "
++		   "was refused (%s): frames the device does not hash may "
++		   "arrive on one queue",
++		   xd->port_id, why);
++  else if (no_tables[0])
++    dpdk_log_notice ("[%u] frames the device does not hash are spread over "
++		     "its %u receive queues by source MAC address (%u rules); "
++		     "by the destination as well needs rule tables, which the "
++		     "device refused (%s)",
++		     xd->port_id, n_queues, vec_len (xd->spread_flows),
++		     no_tables);
 +  else
 +    dpdk_log_notice ("[%u] frames the device does not hash are spread over "
 +		     "its %u receive queues by MAC address (%u rules)",
@@ -237,7 +267,7 @@ Upstream-Status: pending
  void
  dpdk_device_start (dpdk_device_t * xd)
  {
-@@ -492,6 +717,8 @@
+@@ -492,6 +747,8 @@
  
    rte_eth_allmulticast_enable (xd->port_id);
  
@@ -246,11 +276,11 @@ Upstream-Status: pending
    dpdk_log_info ("Interface %U started", format_dpdk_device_name,
  		 xd->device_index);
  }
-@@ -503,6 +730,7 @@
+@@ -503,6 +760,7 @@
      return;
  
    rte_eth_allmulticast_disable (xd->port_id);
-+  dpdk_device_unspread (xd);
++  dpdk_device_unspread (xd, 0);
    rte_eth_dev_stop (xd->port_id);
    clib_memset (&xd->link, 0, sizeof (struct rte_eth_link));
  
