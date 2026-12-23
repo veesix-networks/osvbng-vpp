@@ -288,6 +288,16 @@ session's line says which queue it is steered to. `bng_pppoe steering
 software` stops asking the cards, for measuring the spread on a card
 that steers.
 
+A card told to spread what it reads no IP in by MAC address (patch
+0018, osvbng-context ADR 0130) delivers a port's PPPoE to every
+worker, and each hands what is not its own to the owner: the spread
+then has every worker as a writer of every owner's ring. A writer
+takes a ring element a dispatch whatever it carries, so the ring is
+sized by its writers, 64 elements a worker up to 1024
+(`bng_pppoe_main_loop_enter`). Behind eight writers the default 64
+lost 15 of 1.4 billion frames in five minutes on the load rig, and
+512 lost none.
+
 ## Policing (ADR 0060, api 1.6)
 
 The shape is bng_ipoe's (its ARCHITECTURE.md, "Policing"): a policer

@@ -1401,8 +1401,18 @@ bng_pppoe_main_loop_enter (vlib_main_t *vm)
   pm->fq_encap6 = vlib_frame_queue_main_init (bng_pppoe_encap6_node.index, 0);
   pm->fq_bridge =
     vlib_frame_queue_main_init (bng_pppoe_bridge_encap_node.index, 0);
-  pm->fq_spread =
-    vlib_frame_queue_main_init (bng_pppoe_spread_handoff_node.index, 0);
+  /* The spread's ring is the one every worker writes at once: a card
+   * that spreads PPPoE by MAC address delivers a port's frames to every
+   * worker, and each hands the frames that are not its own to their
+   * owners. A writer takes a ring element a dispatch whatever it
+   * carries, so what an owner may fall behind by is the ring over its
+   * writers. The 64 elements a ring has by default, enough behind one
+   * writer, lost 15 of 1.4 billion frames in five minutes behind eight
+   * (osvbng #726). So 64 a worker, as a power of two, and no more than
+   * 1024, about 2 MB a thread. */
+  pm->fq_spread = vlib_frame_queue_main_init (
+    bng_pppoe_spread_handoff_node.index,
+    clib_min (1024, max_pow2 (64 * clib_max (1, vlib_num_workers ()))));
   vlib_log_notice (pm->log_class, "ready: up to %u sessions, qos %s, l2tp %s",
 		   pm->max_sessions, pm->qos ? "loaded" : "absent",
 		   n ? "loaded" : "absent");
