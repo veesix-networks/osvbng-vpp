@@ -482,6 +482,26 @@ spread_is_shared (bng_l2tp_main_t *lm, u32 sw_if_index)
 	 bond_get_member_by_sw_if_index (sw_if_index) != 0;
 }
 
+/* A member that joined an aggregate already spread: bng-l2tp-input reads
+ * the aggregate's word for it and hands nothing off, so nothing else
+ * would ever say that this one is not. */
+static void
+spread_new_members (bng_l2tp_main_t *lm, u32 sw_if_index)
+{
+  bond_if_t *bif = bond_get_bond_if_by_sw_if_index (sw_if_index);
+  u32 *member;
+
+  if (!bif)
+    return;
+  vec_foreach (member, bif->members)
+    if (!lm->ports[*member].spread)
+      {
+	vlib_worker_thread_barrier_sync (lm->vlib_main);
+	spread_port_one (lm, *member, 0);
+	vlib_worker_thread_barrier_release (lm->vlib_main);
+      }
+}
+
 /* From the plugin's process, once a second and when a worker says that
  * calls arrive off theirs. */
 void
@@ -547,8 +567,13 @@ bng_l2tp_spread_tick (int is_second)
 	  lm->card_offset (i, offset);
 	  vlib_worker_thread_barrier_release (lm->vlib_main);
 	}
-      if (!p->spread || spread_is_shared (lm, i))
+      if (!p->spread)
 	continue;
+      if (spread_is_shared (lm, i))
+	{
+	  spread_new_members (lm, i);
+	  continue;
+	}
       if (n_off)
 	p->delivered_secs = 0;
       else if (n_delivered && is_second &&

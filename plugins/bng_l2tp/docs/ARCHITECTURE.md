@@ -274,25 +274,40 @@ until it resynchronises.
 An L2TPv2 tunnel is one outer 5-tuple, so a card that reads
 addresses and ports gives one worker everything a peer sends. What
 differs between two calls is the session id, which is ours in every
-message we receive (rfc2661 3.1), and its top four bits are the
-call's bucket, 1 to 15 (osvbng-context ADR 0131). A data message is
-worked on its bucket's worker, the thread `1 + (bucket - 1) %
-workers`:
+message we receive (rfc2661 3.1), and its top octet says which worker
+the call is for: the top four bits are a bucket, 1 to 15, and the
+thread is `1 + octet % workers` (osvbng-context ADR 0131). A tunnel
+id's top four bits are 0.
 
-- A card that reads the bucket delivers the message there. The dpdk
-  plugin gives an X710 and a ConnectX rules for it (patch 0021), an
-  address the plugin tells it (`dpdk_l2tp_spread_address`, at each
-  tunnel and circuit). Nothing is handed off.
-- From a card that cannot, or whose rules are not in yet, the worker
-  the tunnel arrives on reads the header and hands the message to the
-  bucket's worker through the node's own frame queue, before any
-  lookup. That worker then bounds the tunnel: it receives and hands
-  off where it would have decapsulated.
+A data message reaches its worker one of three ways:
 
-Control, and a session id with no bucket (one a control plane
-assigned before the scheme), are worked where they arrive. On the
-bucket's worker a packet is handed off again only when what it needs
-has one writer elsewhere:
+- **The card delivers it** (patch 0021). A ConnectX reads the id as a
+  VXLAN header's VNI, behind any tags. An X710 matches the bucket with
+  its flow director, so its thread is `1 + (bucket - 1) % workers`, and
+  reads one kind of two tags a port. An 82599 takes an exact rule a
+  call, 2,047 of them over IPv4, once it is told where in the frame the
+  id is.
+- **The kernel delivers it** to an af_packet port, whose fanout group
+  runs a program that reads the id (patch 0022).
+- **`bng-l2tp-spread` hands it over** ahead of `ethernet-input`, from
+  the worker the tunnel arrives on. That worker is given none of the
+  port's calls while such workers are a quarter at most. The node comes
+  onto a port when `bng-l2tp-input` has met 1,024 messages off their
+  worker there, and leaves it when the card has delivered every one for
+  30 seconds. The frame goes on at `ethernet-input` and not along the
+  receive arc: its place on the arc is freed by any change of the
+  port's features while it is in the ring.
+
+An X710's flow director holds about 8,000 rules, 255 a local address and
+family and as many again for the two tag layout: some sixteen tunnel
+addresses. Past that the card refuses, its rules for L2TP are taken out
+and the port is spread by `bng-l2tp-spread`; the log says so.
+
+Control, and a session id with no bucket (one a control plane assigned
+before the scheme), are worked where they arrive. A card's rule cannot
+test the T bit, so a tunnel's control messages arrive on several workers
+and the control plane puts them in order. On the call's worker a packet
+is handed off again only when what it needs has one writer elsewhere:
 
 | State | Writer | Handed off in |
 | --- | --- | --- |
@@ -302,10 +317,10 @@ has one writer elsewhere:
 
 A session with no policer, no scheduler and no sequencing takes no
 further hop. Measured on a ConnectX-5 with eight workers (osvbng-context
-research/l2tp-one-tunnel-every-worker.md): one tunnel of 32,768
-sessions carried 23 Mpps of 512 octet frames, the port's 100G, with
-the card delivering and no frame lost; one worker carries 4 Mpps, and
-the hand-off alone 5.
+research/l2tp-one-tunnel-every-worker.md): one tunnel with 32,768
+sessions sending carried 21 Mpps with the card delivering, 89 Gb/s at
+512 octets, and 12 Mpps with `bng-l2tp-spread`, none lost; one worker
+carries 4.
 
 The two cross-thread stores are a bridged session's record of the
 LNS's sequencing and the echo's liveness flag, each one store when
