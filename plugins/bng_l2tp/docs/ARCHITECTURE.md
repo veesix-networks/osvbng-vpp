@@ -271,10 +271,28 @@ until it resynchronises.
 
 ## Worker affinity
 
-An L2TPv2 tunnel is one outer 5-tuple, so everything a peer sends
-arrives on one worker. A packet is worked where it arrives, and handed
-off through the node's own frame queue only when what it needs has one
-writer elsewhere:
+An L2TPv2 tunnel is one outer 5-tuple, so a card that reads
+addresses and ports gives one worker everything a peer sends. What
+differs between two calls is the session id, which is ours in every
+message we receive (rfc2661 3.1), and its top four bits are the
+call's bucket, 1 to 15 (osvbng-context ADR 0131). A data message is
+worked on its bucket's worker, the thread `1 + (bucket - 1) %
+workers`:
+
+- A card that reads the bucket delivers the message there. The dpdk
+  plugin gives an X710 and a ConnectX rules for it (patch 0021), an
+  address the plugin tells it (`dpdk_l2tp_spread_address`, at each
+  tunnel and circuit). Nothing is handed off.
+- From a card that cannot, or whose rules are not in yet, the worker
+  the tunnel arrives on reads the header and hands the message to the
+  bucket's worker through the node's own frame queue, before any
+  lookup. That worker then bounds the tunnel: it receives and hands
+  off where it would have decapsulated.
+
+Control, and a session id with no bucket (one a control plane
+assigned before the scheme), are worked where they arrive. On the
+bucket's worker a packet is handed off again only when what it needs
+has one writer elsewhere:
 
 | State | Writer | Handed off in |
 | --- | --- | --- |
@@ -283,9 +301,11 @@ writer elsewhere:
 | A tunnel's or circuit's control bucket | its control owner | `bng-l2tp-input4/6` |
 
 A session with no policer, no scheduler and no sequencing takes no
-hop. The stated limit (ADR 0079 point 7): the traffic one peer sends
-into one tunnel is bound to one worker's rate in that direction unless
-its sessions are policed.
+further hop. Measured on a ConnectX-5 with eight workers (osvbng-context
+research/l2tp-one-tunnel-every-worker.md): one tunnel of 32,768
+sessions carried 23 Mpps of 512 octet frames, the port's 100G, with
+the card delivering and no frame lost; one worker carries 4 Mpps, and
+the hand-off alone 5.
 
 The two cross-thread stores are a bridged session's record of the
 LNS's sequencing and the echo's liveness flag, each one store when
