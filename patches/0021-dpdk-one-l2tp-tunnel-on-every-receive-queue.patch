@@ -1,0 +1,655 @@
+Problem: every call of one L2TPv2 tunnel has the tunnel's addresses and ports, so a device gives one receive queue, and one worker, everything a peer sends through it: the upstream of an LNS and the downstream of a LAC, whatever the worker count (osvbng #882). What differs between two calls is the session id, which the receiver assigned (rfc2661 3.1), and osvbng puts a call's bucket, 1 to 15, in its top four bits and 0 in a tunnel id's. Measured with testpmd from this build's DPDK, 26.03, 256 calls of one tunnel: an X710 and a ConnectX-5 each delivered every call to its bucket's queue once told to, IPv4 and IPv6, untagged and behind one tag, with and without the Length, the sequence numbers and the offset, and no frame of 45 other kinds changed queue.
+Fix: an l2tp_spread driver flag and a process, dpdk-l2tp-spread-process, that gives a device its rules after each start and whenever the local tunnel addresses change (dpdk_l2tp_spread_address, which bng_l2tp calls). A bucket's queue is the one the thread 1 + (bucket - 1) % workers polls, bng_l2tp's rule. For net_i40e the flow director matches four bits at octets 4 and 6 of the UDP payload: 16 rules a bucket for a session id at 4 and one for a session id at 6 behind a tunnel id, an address. For mlx5_pci the header is read as a VXLAN one, whose VNI is those octets, once UDP port 1701 is registered with the firmware as a VXLAN port (a kernel vxlan device with that dstport): two tables a family on the VNI's first and third octets, whole octets as patch 0018 found the device needs, each ending in a rule that keeps the device's hash, and a rule an address that sends its port 1701 into them. That rule has to come before the IP hash rules of patch 0018, which move to priority 1. The rules name the address so a subscriber's own UDP flow to port 1701 keeps its hash. They are made some at a time with the workers running, are destroyed before a stop, and a refusal is logged and the port forwards as before: bng_l2tp hands a call that arrives off its worker to it. Nothing here runs per packet.
+Upstream: not submitted yet.
+Upstream-Status: pending
+
+--- a/src/plugins/dpdk/device/common.c
++++ b/src/plugins/dpdk/device/common.c
+@@ -475,10 +475,10 @@
+ #define DPDK_SPREAD_WHY 96
+ 
+ static void
+-dpdk_spread_flow (dpdk_device_t *xd, u32 group, u32 priority,
+-		  const struct rte_flow_item *items,
+-		  const struct rte_flow_action *actions, u32 *n_refused,
+-		  char why[DPDK_SPREAD_WHY])
++dpdk_spread_flow_to (dpdk_device_t *xd, struct rte_flow ***flows, u32 group,
++		     u32 priority, const struct rte_flow_item *items,
++		     const struct rte_flow_action *actions, u32 *n_refused,
++		     char why[DPDK_SPREAD_WHY])
+ {
+   struct rte_flow_attr attr = { .ingress = 1,
+ 				.group = group,
+@@ -489,7 +489,7 @@
+   flow = rte_flow_create (xd->port_id, &attr, items, actions, &e);
+   if (flow)
+     {
+-      vec_add1 (xd->spread_flows, flow);
++      vec_add1 (*flows, flow);
+       return;
+     }
+   if ((*n_refused)++ == 0)
+@@ -498,9 +498,19 @@
+ }
+ 
+ static void
+-dpdk_spread_rss (dpdk_device_t *xd, const struct rte_flow_item *items,
+-		 u64 types, u16 *queues, u32 n_queues, u32 *n_refused,
+-		 char why[DPDK_SPREAD_WHY])
++dpdk_spread_flow (dpdk_device_t *xd, u32 group, u32 priority,
++		  const struct rte_flow_item *items,
++		  const struct rte_flow_action *actions, u32 *n_refused,
++		  char why[DPDK_SPREAD_WHY])
++{
++  dpdk_spread_flow_to (xd, &xd->spread_flows, group, priority, items, actions,
++		       n_refused, why);
++}
++
++static void
++dpdk_spread_rss (dpdk_device_t *xd, u32 priority,
++		 const struct rte_flow_item *items, u64 types, u16 *queues,
++		 u32 n_queues, u32 *n_refused, char why[DPDK_SPREAD_WHY])
+ {
+   struct rte_flow_action_rss rss = { .types = types,
+ 				     .queue = queues,
+@@ -511,7 +521,7 @@
+   };
+ 
+   if (types)
+-    dpdk_spread_flow (xd, 0, 0, items, actions, n_refused, why);
++    dpdk_spread_flow (xd, 0, priority, items, actions, n_refused, why);
+ }
+ 
+ /* The rules past the first n_kept are destroyed, the newest first: on a
+@@ -530,6 +540,12 @@
+  * receive queue that reads the destination. Table 0 is the device's
+  * own, where every other rule of the plugin is. */
+ #define DPDK_SPREAD_GROUP 1
++/* Where the hash rules of a device with tables are in its own table:
++ * behind the rules that send L2TP into tables of its own (below), ahead
++ * of the rule that sends everything else to the MAC address tables. A
++ * hash rule's types make it one rule a kind, UDP among them, so at one
++ * priority it and a rule that names a UDP port tie. */
++#define DPDK_SPREAD_HASH_PRIORITY 1
+ #define DPDK_SPREAD_IP6                                                       \
+   (RTE_ETH_RSS_IPV6 | RTE_ETH_RSS_FRAG_IPV6 | RTE_ETH_RSS_NONFRAG_IPV6_OTHER)
+ 
+@@ -696,13 +712,13 @@
+ 
+       p[0] = item[ETH];
+       p[1] = item[END];
+-      dpdk_spread_rss (xd, p, RTE_ETH_RSS_ETH, 0, 0, &n_refused, why);
++      dpdk_spread_rss (xd, 0, p, RTE_ETH_RSS_ETH, 0, 0, &n_refused, why);
+       p[3] = item[END];
+       for (int i = 0; i < ARRAY_LEN (kind) && vec_len (xd->spread_flows); i++)
+ 	{
+ 	  p[1] = item[kind[i][0]];
+ 	  p[2] = item[kind[i][1]];
+-	  dpdk_spread_rss (xd, p, hf & kind[i][2], 0, 0, &n_refused, why);
++	  dpdk_spread_rss (xd, 0, p, hf & kind[i][2], 0, 0, &n_refused, why);
+ 	}
+     }
+   else
+@@ -749,12 +765,12 @@
+       p[0] = item[ETH];
+       p[2] = item[END];
+       p[1] = item[IP4];
+-      dpdk_spread_rss (xd, p,
++      dpdk_spread_rss (xd, DPDK_SPREAD_HASH_PRIORITY, p,
+ 		       hf & (DPDK_SPREAD_IP4 | RTE_ETH_RSS_NONFRAG_IPV4_UDP |
+ 			     RTE_ETH_RSS_NONFRAG_IPV4_TCP),
+ 		       queues, n_queues, &n_refused, why);
+       p[1] = item[IP6];
+-      dpdk_spread_rss (xd, p,
++      dpdk_spread_rss (xd, DPDK_SPREAD_HASH_PRIORITY, p,
+ 		       hf & (DPDK_SPREAD_IP6 | RTE_ETH_RSS_NONFRAG_IPV6_UDP |
+ 			     RTE_ETH_RSS_NONFRAG_IPV6_TCP),
+ 		       queues, n_queues, &n_refused, why);
+@@ -764,7 +780,8 @@
+       p[1] = item[END];
+       spec.hdr.ether_type = clib_host_to_net_u16 (ETHERNET_TYPE_MPLS);
+       mask.hdr.ether_type = 0xffff;
+-      dpdk_spread_rss (xd, p, hf, queues, n_queues, &n_refused, why);
++      dpdk_spread_rss (xd, DPDK_SPREAD_HASH_PRIORITY, p, hf, queues, n_queues,
++		       &n_refused, why);
+ 
+       struct rte_flow_item any[] = { item[ETH], item[END] };
+       u32 n_before = vec_len (xd->spread_flows), n_no_tables = 0;
+@@ -790,7 +807,8 @@
+ 	}
+       jump.group = DPDK_SPREAD_GROUP;
+       if (!n_no_tables)
+-	dpdk_spread_flow (xd, 0, 1, any, to_group, &n_no_tables, no_tables);
++	dpdk_spread_flow (xd, 0, DPDK_SPREAD_HASH_PRIORITY + 1, any, to_group,
++			  &n_no_tables, no_tables);
+       if (n_no_tables)
+ 	{
+ 	  dpdk_device_unspread (xd, n_before);
+@@ -798,7 +816,8 @@
+ 	    {
+ 	      spec.hdr.src_addr.addr_bytes[5] = i;
+ 	      queue.index = i % n_queues;
+-	      dpdk_spread_flow (xd, 0, 1, p, to_queue, &n_refused, why);
++	      dpdk_spread_flow (xd, 0, DPDK_SPREAD_HASH_PRIORITY + 1, p, to_queue,
++				&n_refused, why);
+ 	    }
+ 	  if (n_refused)
+ 	    dpdk_device_unspread (xd, n_before);
+@@ -824,6 +843,442 @@
+ 		     xd->port_id, n_queues, vec_len (xd->spread_flows));
+ }
+ 
++/*
++ * One L2TPv2 tunnel on every receive queue (osvbng ADR 0131).
++ *
++ * Every call of a tunnel has the tunnel's addresses and ports, so a
++ * device that hashes those gives one queue the tunnel. What differs is
++ * the session id, which the receiver assigned (rfc2661 3.1), and its
++ * top four bits are the call's bucket, 1 to 15; a tunnel id's are 0.
++ * bng_l2tp works a call's data on the thread 1 + (bucket - 1) % workers
++ * and hands a packet that arrives elsewhere to it, so these rules are
++ * an aid: a device that can read the bucket is told the queue that
++ * thread polls, and the hand-off is never taken.
++ *
++ * The ids are at octet 2 of the UDP payload, or at 4 when the L bit put
++ * a Length in front. Neither device can test the bit and read the ids
++ * in one rule, so a rule tells the layouts apart by value: bucket bits
++ * that are not 0 at octet 4 are a session id, 0 is a tunnel id and the
++ * session id's are at octet 6.
++ *
++ * The rules name a local tunnel address (bng_l2tp gives them,
++ * dpdk_l2tp_spread_address), so a UDP flow of a subscriber's own to
++ * port 1701 keeps the device's hash and its order.
++ *
++ * An i40e reads both places with its flow director, which matches
++ * exactly under a bit mask all rules of a packet type share: 16 rules a
++ * bucket for the 16 values the octets after a session id can have, and
++ * one for the L layout. A device with tables (mlx5) reads the header
++ * as a VXLAN one, whose VNI is octets 4 to 6, once UDP port 1701 is
++ * registered with its firmware as a VXLAN port, which the kernel does
++ * for a vxlan device with that dstport (osvbng's user plane makes it);
++ * without it the rules match nothing. Its rules match a whole octet
++ * (dpdk_device_spread): a table on the VNI's first, and for a tunnel
++ * id there, a table on its third.
++ *
++ * An i40e programs a rule in milliseconds and there are hundreds, so
++ * a process makes them, on the main thread with the workers running,
++ * some at a time. A device that stops takes its rules with it.
++ */
++#define DPDK_L2TP_PORT	  1701
++#define DPDK_L2TP_BUCKETS 16
++/* the first of four tables of a device with tables: an IPv4 pair, then
++ * an IPv6 pair, each the table that reads the VNI's first octet and
++ * the one that reads its third */
++#define DPDK_L2TP_GROUP 60000
++/* rules between two yields of the main thread */
++#define DPDK_L2TP_BATCH 16
++
++typedef struct
++{
++  ip46_address_t address;
++  u32 n_users;
++  u8 is_ip6;
++} dpdk_l2tp_address_t;
++
++static dpdk_l2tp_address_t *dpdk_l2tp_addresses;
++static vlib_node_registration_t dpdk_l2tp_spread_node;
++
++/* The queue of a device that a bucket's thread polls, ~0 for none. */
++static u32
++dpdk_l2tp_bucket_queue (dpdk_device_t *xd, u32 bucket)
++{
++  vnet_main_t *vnm = vnet_get_main ();
++  u32 n = vlib_num_workers ();
++  dpdk_rx_queue_t *rxq;
++
++  if (n == 0 || bucket == 0)
++    return ~0;
++  vec_foreach (rxq, xd->rx_queues)
++    if (vnet_hw_if_get_rx_queue_thread_index (vnm, rxq->queue_index) ==
++	1 + (bucket - 1) % n)
++      return rxq - xd->rx_queues;
++  return ~0;
++}
++
++typedef struct
++{
++  dpdk_device_t *xd;
++  vlib_main_t *vm;
++  u32 generation;
++  u32 n_made;
++  u32 n_refused;
++  char why[DPDK_SPREAD_WHY];
++} dpdk_l2tp_run_t;
++
++/* One rule, and the main thread yielded now and then. 0 when the
++ * device stopped or started meanwhile: its rules are another run's. */
++static int
++dpdk_l2tp_flow (dpdk_l2tp_run_t *r, u32 group, u32 priority,
++		const struct rte_flow_item *items,
++		const struct rte_flow_action *actions)
++{
++  dpdk_spread_flow_to (r->xd, &r->xd->l2tp_flows, group, priority, items,
++		       actions, &r->n_refused, r->why);
++  if (++r->n_made % DPDK_L2TP_BATCH == 0)
++    vlib_process_suspend (r->vm, 0);
++  return r->generation == r->xd->l2tp_generation && r->n_refused == 0;
++}
++
++static void
++dpdk_l2tp_ip_item (struct rte_flow_item *item, const dpdk_l2tp_address_t *a,
++		   struct rte_flow_item_ipv4 *spec4,
++		   struct rte_flow_item_ipv6 *spec6)
++{
++  static const struct rte_flow_item_ipv4 mask4 = { .hdr.dst_addr = ~0 };
++  static const struct rte_flow_item_ipv6 mask6 = {
++    .hdr.dst_addr.a = { [0 ... 15] = 0xff }
++  };
++
++  clib_memset (item, 0, sizeof (*item));
++  if (a->is_ip6)
++    {
++      item->type = RTE_FLOW_ITEM_TYPE_IPV6;
++      if (!spec6)
++	return;
++      clib_memset (spec6, 0, sizeof (*spec6));
++      clib_memcpy (&spec6->hdr.dst_addr, &a->address.ip6, 16);
++      item->spec = spec6;
++      item->mask = &mask6;
++    }
++  else
++    {
++      item->type = RTE_FLOW_ITEM_TYPE_IPV4;
++      if (!spec4)
++	return;
++      clib_memset (spec4, 0, sizeof (*spec4));
++      spec4->hdr.dst_addr = a->address.ip4.as_u32;
++      item->spec = spec4;
++      item->mask = &mask4;
++    }
++}
++
++static const struct rte_flow_item_udp dpdk_l2tp_udp_spec = {
++  .hdr.dst_port = RTE_BE16 (DPDK_L2TP_PORT)
++};
++static const struct rte_flow_item_udp dpdk_l2tp_udp_mask = { .hdr.dst_port =
++							       0xffff };
++
++/* The flow director's rules for one address. */
++static int
++dpdk_l2tp_spread_raw (dpdk_l2tp_run_t *r, const dpdk_l2tp_address_t *a)
++{
++  static const u8 mask_octets[4] = { 0xf0, 0, 0xf0, 0 };
++  static const struct rte_flow_item_raw raw_mask = { .relative = 1,
++						     .search = 1,
++						     .offset = -1,
++						     .limit = 0xffff,
++						     .length = 0xffff,
++						     .pattern = mask_octets };
++  struct rte_flow_item_ipv4 ip4;
++  struct rte_flow_item_ipv6 ip6;
++  u8 octets[4] = { 0 };
++  struct rte_flow_item_raw raw = { .relative = 1,
++				   .offset = 4,
++				   .length = 4,
++				   .pattern = octets };
++  struct rte_flow_action_queue queue;
++  struct rte_flow_action actions[] = {
++    { .type = RTE_FLOW_ACTION_TYPE_QUEUE, .conf = &queue },
++    { .type = RTE_FLOW_ACTION_TYPE_END },
++  };
++  struct rte_flow_item items[] = {
++    { .type = RTE_FLOW_ITEM_TYPE_ETH },
++    { 0 },
++    { .type = RTE_FLOW_ITEM_TYPE_UDP,
++      .spec = &dpdk_l2tp_udp_spec,
++      .mask = &dpdk_l2tp_udp_mask },
++    { .type = RTE_FLOW_ITEM_TYPE_RAW, .spec = &raw, .mask = &raw_mask },
++    { .type = RTE_FLOW_ITEM_TYPE_END },
++  };
++
++  dpdk_l2tp_ip_item (&items[1], a, &ip4, &ip6);
++  for (u32 bucket = 1; bucket < DPDK_L2TP_BUCKETS; bucket++)
++    {
++      u32 q = dpdk_l2tp_bucket_queue (r->xd, bucket);
++      if (q == ~0)
++	continue;
++      queue.index = q;
++      /* no Length: the session id, then whatever follows it */
++      octets[0] = bucket << 4;
++      for (u32 after = 0; after < 16; after++)
++	{
++	  octets[2] = after << 4;
++	  if (!dpdk_l2tp_flow (r, 0, 0, items, actions))
++	    return 0;
++	}
++      /* a Length: the tunnel id, then the session id */
++      octets[0] = 0;
++      octets[2] = bucket << 4;
++      if (!dpdk_l2tp_flow (r, 0, 0, items, actions))
++	return 0;
++    }
++  return 1;
++}
++
++/* The two tables of a family, which every address of it shares. */
++static int
++dpdk_l2tp_spread_tables (dpdk_l2tp_run_t *r, u8 is_ip6, u16 *queues,
++			 u32 n_queues)
++{
++  dpdk_l2tp_address_t family = { .is_ip6 = is_ip6 };
++  u32 first = DPDK_L2TP_GROUP + 2 * is_ip6, third = first + 1;
++  struct rte_flow_item_vxlan vni = { 0 }, vni_mask = { 0 };
++  struct rte_flow_action_queue queue;
++  struct rte_flow_action_jump jump = { .group = third };
++  u64 hf = r->xd->conf.rss_hf;
++  struct rte_flow_action_rss rss = {
++    .types = hf & (is_ip6 ? DPDK_SPREAD_IP6 | RTE_ETH_RSS_NONFRAG_IPV6_UDP :
++			    DPDK_SPREAD_IP4 | RTE_ETH_RSS_NONFRAG_IPV4_UDP),
++    .queue = queues,
++    .queue_num = n_queues,
++  };
++  struct rte_flow_action to_queue[] = {
++    { .type = RTE_FLOW_ACTION_TYPE_QUEUE, .conf = &queue },
++    { .type = RTE_FLOW_ACTION_TYPE_END },
++  };
++  struct rte_flow_action to_third[] = {
++    { .type = RTE_FLOW_ACTION_TYPE_JUMP, .conf = &jump },
++    { .type = RTE_FLOW_ACTION_TYPE_END },
++  };
++  struct rte_flow_action to_hash[] = {
++    { .type = RTE_FLOW_ACTION_TYPE_RSS, .conf = &rss },
++    { .type = RTE_FLOW_ACTION_TYPE_END },
++  };
++  /* A rule that names no UDP port is taken for VXLAN's own. */
++  struct rte_flow_item items[] = {
++    { .type = RTE_FLOW_ITEM_TYPE_ETH },
++    { 0 },
++    { .type = RTE_FLOW_ITEM_TYPE_UDP,
++      .spec = &dpdk_l2tp_udp_spec,
++      .mask = &dpdk_l2tp_udp_mask },
++    { .type = RTE_FLOW_ITEM_TYPE_VXLAN, .spec = &vni, .mask = &vni_mask },
++    { .type = RTE_FLOW_ITEM_TYPE_END },
++  };
++  struct rte_flow_item any[] = {
++    { .type = RTE_FLOW_ITEM_TYPE_ETH },
++    { 0 },
++    { .type = RTE_FLOW_ITEM_TYPE_END },
++  };
++
++  dpdk_l2tp_ip_item (&items[1], &family, 0, 0);
++  any[1] = items[1];
++  for (u32 octet = 0; octet < 256; octet++)
++    {
++      u32 q = dpdk_l2tp_bucket_queue (r->xd, octet >> 4);
++
++      clib_memset (&vni.hdr, 0, sizeof (vni.hdr));
++      clib_memset (&vni_mask.hdr, 0, sizeof (vni_mask.hdr));
++      vni.hdr.vni[0] = octet;
++      vni_mask.hdr.vni[0] = 0xff;
++      if (octet >> 4 == 0)
++	{
++	  if (!dpdk_l2tp_flow (r, first, 0, items, to_third))
++	    return 0;
++	  continue;
++	}
++      if (q == ~0)
++	continue;
++      queue.index = q;
++      if (!dpdk_l2tp_flow (r, first, 0, items, to_queue))
++	return 0;
++      vni.hdr.vni[0] = vni_mask.hdr.vni[0] = 0;
++      vni.hdr.vni[2] = octet;
++      vni_mask.hdr.vni[2] = 0xff;
++      if (!dpdk_l2tp_flow (r, third, 0, items, to_queue))
++	return 0;
++    }
++  /* A frame no rule of a table matches is dropped there: what names
++   * no bucket keeps the device's hash. */
++  if (rss.types == 0)
++    {
++      r->n_refused++;
++      snprintf (r->why, DPDK_SPREAD_WHY, "the device hashes no IP");
++      return 0;
++    }
++  return dpdk_l2tp_flow (r, first, 1, any, to_hash) &&
++	 dpdk_l2tp_flow (r, third, 1, any, to_hash);
++}
++
++/* One address of a device with tables: into its family's. */
++static int
++dpdk_l2tp_spread_jump (dpdk_l2tp_run_t *r, const dpdk_l2tp_address_t *a)
++{
++  struct rte_flow_item_ipv4 ip4;
++  struct rte_flow_item_ipv6 ip6;
++  struct rte_flow_action_jump jump = { .group =
++					 DPDK_L2TP_GROUP + 2 * a->is_ip6 };
++  struct rte_flow_action actions[] = {
++    { .type = RTE_FLOW_ACTION_TYPE_JUMP, .conf = &jump },
++    { .type = RTE_FLOW_ACTION_TYPE_END },
++  };
++  struct rte_flow_item items[] = {
++    { .type = RTE_FLOW_ITEM_TYPE_ETH },
++    { 0 },
++    { .type = RTE_FLOW_ITEM_TYPE_UDP,
++      .spec = &dpdk_l2tp_udp_spec,
++      .mask = &dpdk_l2tp_udp_mask },
++    { .type = RTE_FLOW_ITEM_TYPE_END },
++  };
++
++  dpdk_l2tp_ip_item (&items[1], a, &ip4, &ip6);
++  return dpdk_l2tp_flow (r, 0, 0, items, actions);
++}
++
++/* The newest first: on a device with tables those are the rules that
++ * send frames into them. */
++static void
++dpdk_device_unspread_l2tp (dpdk_device_t *xd)
++{
++  xd->l2tp_generation++;
++  while (vec_len (xd->l2tp_flows))
++    rte_flow_destroy (xd->port_id, vec_pop (xd->l2tp_flows), 0);
++}
++
++static void
++dpdk_device_spread_l2tp (vlib_main_t *vm, dpdk_device_t *xd)
++{
++  dpdk_l2tp_run_t r = { .xd = xd, .vm = vm };
++  u32 n_queues = xd->conf.n_rx_queues;
++  dpdk_l2tp_address_t *a;
++  u8 family[2] = { 0, 0 };
++  u16 *queues = 0;
++  int ok = 1;
++
++  dpdk_device_unspread_l2tp (xd);
++  r.generation = xd->l2tp_generation;
++  if (vec_len (dpdk_l2tp_addresses) == 0)
++    return;
++
++  if (xd->driver->l2tp_spread == DPDK_L2TP_SPREAD_VNI)
++    {
++      vec_validate (queues, n_queues - 1);
++      for (int i = 0; i < n_queues; i++)
++	queues[i] = i;
++      vec_foreach (a, dpdk_l2tp_addresses)
++	family[a->is_ip6] = 1;
++      for (int is_ip6 = 0; ok && is_ip6 < 2; is_ip6++)
++	if (family[is_ip6])
++	  ok = dpdk_l2tp_spread_tables (&r, is_ip6, queues, n_queues);
++      vec_free (queues);
++    }
++  /* An address may leave at a yield: by index, read again each time. */
++  for (u32 i = 0; ok && i < vec_len (dpdk_l2tp_addresses); i++)
++    {
++      dpdk_l2tp_address_t one = dpdk_l2tp_addresses[i];
++      ok = xd->driver->l2tp_spread == DPDK_L2TP_SPREAD_VNI ?
++	     dpdk_l2tp_spread_jump (&r, &one) :
++	     dpdk_l2tp_spread_raw (&r, &one);
++    }
++
++  if (r.generation != xd->l2tp_generation)
++    return;
++  if (r.n_refused)
++    {
++      dpdk_device_unspread_l2tp (xd);
++      dpdk_log_warn ("[%u] a rule that gives each receive queue its calls "
++		     "of an L2TP tunnel was refused (%s): a tunnel arrives "
++		     "on one queue and its calls are handed to their workers",
++		     xd->port_id, r.why);
++    }
++  else
++    dpdk_log_notice ("[%u] the calls of an L2TP tunnel to %u local "
++		     "addresses are spread over the receive queues by "
++		     "session id (%u rules)",
++		     xd->port_id, vec_len (dpdk_l2tp_addresses),
++		     vec_len (xd->l2tp_flows));
++}
++
++static uword
++dpdk_l2tp_spread_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
++			  vlib_frame_t *f)
++{
++  dpdk_main_t *dm = &dpdk_main;
++
++  while (1)
++    {
++      vlib_process_wait_for_event (vm);
++      vlib_process_get_events (vm, 0);
++      /* The devices are made at init and the vector never moves. */
++      for (u32 i = 0; i < vec_len (dm->devices); i++)
++	{
++	  dpdk_device_t *xd = vec_elt_at_index (dm->devices, i);
++	  if (xd->driver && xd->driver->l2tp_spread &&
++	      (xd->flags & DPDK_DEVICE_FLAG_ADMIN_UP) &&
++	      xd->conf.n_rx_queues > 1 && !xd->conf.disable_rss)
++	    dpdk_device_spread_l2tp (vm, xd);
++	}
++    }
++  return 0;
++}
++
++VLIB_REGISTER_NODE (dpdk_l2tp_spread_node, static) = {
++  .function = dpdk_l2tp_spread_process,
++  .type = VLIB_NODE_TYPE_PROCESS,
++  .name = "dpdk-l2tp-spread-process",
++};
++
++static void
++dpdk_l2tp_spread_again (void)
++{
++  vlib_main_t *vm = vlib_get_main ();
++  vlib_process_signal_event (vm, dpdk_l2tp_spread_node.index, 0, 0);
++}
++
++/* A local address L2TP tunnels end at, given or taken back by bng_l2tp
++ * on the main thread. One address may be several circuits' and
++ * tunnels'. */
++__clib_export void
++dpdk_l2tp_spread_address (const ip46_address_t *address, u8 is_ip6, u8 is_add)
++{
++  dpdk_l2tp_address_t *a;
++
++  vec_foreach (a, dpdk_l2tp_addresses)
++    if (a->is_ip6 == is_ip6 && ip46_address_is_equal (&a->address, address))
++      break;
++  if (a < vec_end (dpdk_l2tp_addresses))
++    {
++      if (is_add)
++	{
++	  a->n_users++;
++	  return;
++	}
++      if (--a->n_users)
++	return;
++      vec_del1 (dpdk_l2tp_addresses, a - dpdk_l2tp_addresses);
++    }
++  else if (is_add)
++    {
++      dpdk_l2tp_address_t one = { .address = *address,
++				  .n_users = 1,
++				  .is_ip6 = is_ip6 };
++      vec_add1 (dpdk_l2tp_addresses, one);
++    }
++  else
++    return;
++  dpdk_l2tp_spread_again ();
++}
++
+ void
+ dpdk_device_start (dpdk_device_t * xd)
+ {
+@@ -863,6 +1318,9 @@
+ 
+   dpdk_device_spread (xd);
+   dpdk_device_double_vlan (xd, 1);
++  xd->l2tp_generation++;
++  if (xd->driver && xd->driver->l2tp_spread)
++    dpdk_l2tp_spread_again ();
+ 
+   dpdk_log_info ("Interface %U started", format_dpdk_device_name,
+ 		 xd->device_index);
+@@ -876,6 +1334,7 @@
+ 
+   rte_eth_allmulticast_disable (xd->port_id);
+   dpdk_device_unspread (xd, 0);
++  dpdk_device_unspread_l2tp (xd);
+   rte_eth_dev_stop (xd->port_id);
+   clib_memset (&xd->link, 0, sizeof (struct rte_eth_link));
+ 
+--- a/src/plugins/dpdk/device/dpdk.h
++++ b/src/plugins/dpdk/device/dpdk.h
+@@ -130,6 +130,10 @@
+    * it finds no IP header in, which it otherwise delivers to one queue
+    * (common.c, dpdk_device_spread). 0, it is not told. */
+   u32 l2_spread : 2;
++  /* How the device is told to give each receive queue its calls of an
++   * L2TP tunnel, which it otherwise delivers to one queue (common.c,
++   * dpdk_device_spread_l2tp). 0, it is not told. */
++  u32 l2tp_spread : 2;
+   /* The device finds the IP header behind two tags, and so hashes such
+    * frames, only in its double VLAN mode, and for one outer TPID at a
+    * time. The mode follows the port's sub-interfaces. */
+@@ -154,6 +158,11 @@
+ #define DPDK_L2_SPREAD_RSS_ETH	 1
+ #define DPDK_L2_SPREAD_MAC_RULES 2
+ 
++/* dpdk_driver_t.l2tp_spread: exact rules on bits of the UDP payload,
++ * or tables that read the header as a VXLAN one. */
++#define DPDK_L2TP_SPREAD_RAW 1
++#define DPDK_L2TP_SPREAD_VNI 2
++
+ dpdk_driver_t *dpdk_driver_find (const char *name, const char **desc);
+ 
+ typedef union
+@@ -234,6 +243,13 @@
+   /* the rules that spread what the device does not hash (vector), made
+    * at each start and destroyed before each stop */
+   struct rte_flow **spread_flows;
++  /* the rules that give each receive queue its calls of an L2TP tunnel
++   * (vector), made by dpdk-l2tp-spread-process after a start and when
++   * the local tunnel addresses change, destroyed before a stop; the
++   * generation moves at each, so a run of the process that yielded
++   * across one stops */
++  struct rte_flow **l2tp_flows;
++  u32 l2tp_generation;
+ 
+   /* set by the PMD's RTE_ETH_EVENT_INTR_RESET (an interrupt thread),
+    * taken by dpdk-process, which restarts the port */
+--- a/src/plugins/dpdk/device/driver.c
++++ b/src/plugins/dpdk/device/driver.c
+@@ -40,6 +40,7 @@
+     .drivers = DPDK_DRIVERS ({ "net_i40e", "Intel X710/XL710 Family" }),
+     .enable_rxq_int = 1,
+     .l2_spread = DPDK_L2_SPREAD_RSS_ETH,
++    .l2tp_spread = DPDK_L2TP_SPREAD_RAW,
+     .supported_flow_actions = DPDK_VNET_FLOW_SUPPORTED_ACTIONS,
+     .use_intel_phdr_cksum = 1,
+     .int_unmaskable = 1,
+@@ -98,6 +99,7 @@
+   {
+     .drivers = DPDK_DRIVERS ({ "mlx5_pci", "Mellanox ConnectX-4/5/6 Family" }),
+     .l2_spread = DPDK_L2_SPREAD_MAC_RULES,
++    .l2tp_spread = DPDK_L2TP_SPREAD_VNI,
+     .supported_flow_actions = DPDK_VNET_FLOW_SUPPORTED_ACTIONS,
+   },
+   {

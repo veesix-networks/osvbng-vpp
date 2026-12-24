@@ -36,11 +36,20 @@
  * packet and a route change or ECMP is followed.
  *
  * WORKER AFFINITY (required per-plugin statement, see
- * plugins/CLAUDE.md): an L2TPv2 tunnel is one outer 5-tuple, so what a
- * peer sends arrives on one worker. A packet is worked on the worker
- * it arrives on, with lookups into state the main thread writes only
- * under the barrier, and is handed off only when its session or
- * tunnel holds state written per packet, each with one writer:
+ * plugins/CLAUDE.md): an L2TPv2 tunnel is one outer 5-tuple, so a card
+ * that reads addresses and ports gives one worker everything a peer
+ * sends. What differs between two calls is the session id, which is
+ * ours in every message we receive (rfc2661 3.1), and its top four
+ * bits are the call's bucket, 1 to 15 (osvbng ADR 0131). A data
+ * message is worked on its bucket's worker: a card that reads the
+ * bucket delivers it there (the dpdk plugin's rules, osvbng-vpp patch
+ * 0021) and nothing is handed off; from a card that cannot, the worker
+ * the tunnel arrives on reads the header and hands the message on
+ * before any lookup. Control, and a session id with no bucket, are
+ * worked where they arrive. On its bucket's worker a packet is worked
+ * with lookups into state the main thread writes only under the
+ * barrier, and is handed off again only when its session or tunnel
+ * holds state written per packet, each with one writer:
  *
  *   a session's policers, scheduler and transmit Ns: the session's
  *     owner, chosen by bng_qos's rule at the add (every worker is a
@@ -100,6 +109,12 @@
  * nibble. Ver is 2; 1 is L2F's and anything else is discarded.
  */
 #define BNG_L2TP_F_T	   0x8000
+/* A session id's bucket (osvbng ADR 0131): its top four bits, 1 to 15,
+ * and 0 for an id given no bucket. A tunnel id's top four bits are 0,
+ * which is how a card's rule tells the two layouts of rfc2661 3.1
+ * apart without reading the L bit. */
+#define BNG_L2TP_BUCKET_SHIFT 12
+#define BNG_L2TP_N_BUCKETS    16
 #define BNG_L2TP_F_L	   0x4000
 #define BNG_L2TP_F_S	   0x0800
 #define BNG_L2TP_F_O	   0x0200
@@ -430,6 +445,15 @@ typedef struct
   u32 cp_encap_node_index;
 
   bng_qos_main_t *qos;
+  /* The thread a bucket's data is worked on, 0 for bucket 0 and with
+   * no workers: 1 + (bucket - 1) % workers, the dpdk plugin's rule too
+   * (dpdk_device_spread_l2tp), so a card's queue and this agree.
+   * Written once at main loop entry, read per packet. */
+  u16 bucket_thread[BNG_L2TP_N_BUCKETS];
+  /* The dpdk plugin's entry for a local address tunnels end at, so its
+   * cards' rules name it (osvbng-vpp patch 0021); 0 without that
+   * plugin or that patch, and then nothing is told. */
+  void (*card_address) (const ip46_address_t *address, u8 is_ip6, u8 is_add);
   u32 fq_input4;
   u32 fq_input6;
   u32 fq_encap4;

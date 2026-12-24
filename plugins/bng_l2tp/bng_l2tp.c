@@ -359,6 +359,17 @@ address_normalize (ip46_address_t *a, int is_ip6)
  * the addresses "static for the life of the tunnel", so a different
  * one names another tunnel whose id collided, and is refused.
  */
+/* A local address tunnels end at, given to the cards or taken back
+ * (bng_l2tp.h, the affinity statement). A tunnel's and a circuit's are
+ * each told: the dpdk plugin counts an address's users. */
+static void
+card_address (const ip46_address_t *local, u8 is_ip6, u8 is_add)
+{
+  bng_l2tp_main_t *lm = &bng_l2tp_main;
+  if (lm->card_address)
+    lm->card_address (local, is_ip6, is_add);
+}
+
 int
 bng_l2tp_tunnel_add (const bng_l2tp_tunnel_args_t *a, u32 *tunnel_index)
 {
@@ -408,6 +419,7 @@ bng_l2tp_tunnel_add (const bng_l2tp_tunnel_args_t *a, u32 *tunnel_index)
   t->flags = a->is_ip6 ? BNG_L2TP_T_IP6 : 0;
   t->control_owner = control_owner (index);
   tunnel_set (t, a);
+  card_address (&local, a->is_ip6, 1);
 
   for (int c = 0; c < BNG_L2TP_TUNNEL_N_COUNTERS; c++)
     {
@@ -465,6 +477,7 @@ bng_l2tp_tunnel_del (u32 vrf_id, const ip46_address_t *local_in, u8 is_ip6,
   fib_entry_untrack (t->fib_entry_index, t->sibling);
   dpo_reset (&t->next_dpo);
   fib_node_deinit (&t->node);
+  card_address (&local, is_ip6, 0);
   pool_put (lm->tunnels, t);
   return 0;
 }
@@ -545,6 +558,7 @@ bng_l2tp_circuit_add (const bng_l2tp_circuit_args_t *a, u32 *circuit_index)
       c->fib_index = fib_index;
       c->is_ip6 = a->is_ip6;
       c->control_owner = control_owner (index);
+      card_address (&local, a->is_ip6, 1);
       for (int k = 0; k < BNG_L2TP_CIRCUIT_N_COUNTERS; k++)
 	{
 	  vlib_validate_simple_counter (&lm->circuit_counters[k], index);
@@ -589,6 +603,7 @@ bng_l2tp_circuit_del (u32 vrf_id, const ip46_address_t *local_in, u8 is_ip6)
   bng_l2tp_make_circuit_key (&kv, &local, fib_index, is_ip6);
   clib_bihash_add_del_24_8 (&lm->circuit_table, &kv, 0);
   vec_free (c->peers);
+  card_address (&local, is_ip6, 0);
   pool_put (lm->circuits, c);
   return 0;
 }
@@ -1475,6 +1490,10 @@ bng_l2tp_main_loop_enter (vlib_main_t *vm)
   lm->fq_bridge =
     vlib_frame_queue_main_init (bng_l2tp_bridge_encap_node.index, 0);
   lm->fq_cp = vlib_frame_queue_main_init (bng_l2tp_cp_encap_node.index, 0);
+  for (u32 i = 1, n = vlib_num_workers (); n && i < BNG_L2TP_N_BUCKETS; i++)
+    lm->bucket_thread[i] = 1 + (i - 1) % n;
+  lm->card_address =
+    vlib_get_plugin_symbol ("dpdk_plugin.so", "dpdk_l2tp_spread_address");
   vlib_log_notice (lm->log_class,
 		   "ready: up to %u tunnels and %u sessions, qos %s, punt %s, "
 		   "lac bridge %s, srg %s",

@@ -438,6 +438,20 @@ bng_l2tp_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  if (PREDICT_FALSE (flags0 & BNG_L2TP_F_T))
 	    goto control;
 
+	  /* A call's data is worked on its bucket's worker (bng_l2tp.h,
+	   * the affinity statement). A card that reads the bucket put the
+	   * packet there and this is not taken; from one that cannot, the
+	   * packet leaves before the lookup, so the worker a tunnel
+	   * arrives on pays the header and the hand-off and no more. */
+	  {
+	    u16 w0 = lm->bucket_thread[sid0 >> BNG_L2TP_BUCKET_SHIFT];
+	    if (PREDICT_FALSE (w0 != thread_index && w0 != 0))
+	      {
+		owner0 = w0;
+		goto handoff;
+	      }
+	  }
+
 	  bng_l2tp_make_key (&kv0, &local0, vnet_buffer (b0)->ip.fib_index,
 			     is_ip6, ids0[0], ids0[1]);
 	  if (PREDICT_FALSE (clib_bihash_search_inline_32_8 (&lm->table, &kv0) ||
