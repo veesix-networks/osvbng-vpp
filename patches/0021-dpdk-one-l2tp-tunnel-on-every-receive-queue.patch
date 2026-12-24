@@ -1,5 +1,5 @@
 Problem: every call of one L2TPv2 tunnel has the tunnel's addresses and ports, so a device gives one receive queue, and one worker, everything a peer sends through it: the upstream of an LNS and the downstream of a LAC, whatever the worker count (osvbng #882). What differs between two calls is the session id, which the receiver assigned (rfc2661 3.1), and osvbng puts a call's bucket, 1 to 15, in its top four bits and 0 in a tunnel id's. Measured with testpmd from this build's DPDK, 26.03, 256 calls of one tunnel: an X710 and a ConnectX-5 each delivered every call to its bucket's queue once told to, IPv4 and IPv6, untagged and behind one tag, with and without the Length, the sequence numbers and the offset, and no frame of 45 other kinds changed queue.
-Fix: an l2tp_spread driver flag and a process, dpdk-l2tp-spread-process, that gives a device its rules after each start and whenever the local tunnel addresses change (dpdk_l2tp_spread_address, which bng_l2tp calls). A call's queue is the one its worker polls: thread 1 + octet % workers of the id's top octet for mlx5_pci, and 1 + (bucket - 1) % workers for net_i40e, which can match no more than the bucket; bng_l2tp takes a call on either. For net_i40e the flow director matches four bits at octets 4 and 6 of the UDP payload: 16 rules a bucket for a session id at 4 and one for a session id at 6 behind a tunnel id, an address. Behind two tags an i40e finds no IP, and the same is matched through its layer 2 payload with the last four octets of the address and the UDP port, for the one layout (outer TPID and family) the port's sub-interfaces ask for: a packet type has one set of offsets. For mlx5_pci the header is read as a VXLAN one, whose VNI is those octets, once UDP port 1701 is registered with the firmware as a VXLAN port (a kernel vxlan device with that dstport): two tables a family on the VNI's first and third octets, whole octets as patch 0018 found the device needs, each ending in a rule that keeps the device's hash, and a rule an address that sends its port 1701 into them. That rule has to come before the IP hash rules of patch 0018, which move to priority 1. For net_ixgbe an exact rule a call: the 82599's flow director compares two whole octets at one offset of the frame, which bng_l2tp says once it has seen where a tunnel's session ids are (dpdk_l2tp_spread_offset), for as many as 2,047 calls over IPv4 behind any tags. The rules name the address so a subscriber's own UDP flow to port 1701 keeps its hash. They are made some at a time with the workers running, are destroyed before a stop, and a refusal is logged and the port forwards as before: bng_l2tp hands a call that arrives off its worker to it. Nothing here runs per packet.
+Fix: an l2tp_spread driver flag and a process, dpdk-l2tp-spread-process, that gives a device its rules after each start and whenever the local tunnel addresses change (dpdk_l2tp_spread_address, which bng_l2tp calls). A call's queue is the one its worker polls: thread 1 + octet % workers of the id's top octet for mlx5_pci, and 1 + (bucket - 1) % workers for net_i40e, which can match no more than the bucket; bng_l2tp takes a call on either. For net_i40e the flow director matches four bits at octets 4 and 6 of the UDP payload: 16 rules a bucket for a session id at 4 and one for a session id at 6 behind a tunnel id, an address. Behind two tags an i40e finds no IP, and the same is matched through its layer 2 payload with the last four octets of the address and the UDP port, for the one layout (outer TPID and family) the port's sub-interfaces ask for: a packet type has one set of offsets. For mlx5_pci the header is read as a VXLAN one, whose VNI is those octets, once UDP port 1701 is registered with the firmware as a VXLAN port (a kernel vxlan device with that dstport): two tables a family on the VNI's first and third octets, whole octets as patch 0018 found the device needs, each ending in a rule that keeps the device's hash, and a rule an address that sends its port 1701 into them. That rule has to come before the IP hash rules of patch 0018, which move to priority 1. For net_ixgbe an exact rule a call: the 82599's flow director compares two whole octets at one offset of the frame, which bng_l2tp says once it has seen where a tunnel's session ids are (dpdk_l2tp_spread_offset), for as many as 2,047 calls over IPv4 behind any tags. The rules name the address so a subscriber's own UDP flow to port 1701 keeps its hash. They are made with the workers running and the main thread yielded after each, since an i40e takes 10 ms for one, are destroyed before a stop, and a refusal is logged and the port forwards as before: bng_l2tp hands a call that arrives off its worker to it. Nothing here runs per packet.
 Upstream: not submitted yet.
 Upstream-Status: pending
 
@@ -135,7 +135,7 @@ Upstream-Status: pending
  	    }
  	  if (n_refused)
  	    dpdk_device_unspread (xd, n_before);
-@@ -824,6 +843,758 @@
+@@ -824,6 +843,763 @@
  		     xd->port_id, n_queues, vec_len (xd->spread_flows));
  }
  
@@ -174,9 +174,11 @@ Upstream-Status: pending
 + * (dpdk_device_spread): a table on the VNI's first, and for a tunnel
 + * id there, a table on its third.
 + *
-+ * An i40e programs a rule in milliseconds and there are hundreds, so
-+ * a process makes them, on the main thread with the workers running,
-+ * some at a time. A device that stops takes its rules with it.
++ * An i40e takes 10 ms for each rule it is given (i40e_fdir.c waits
++ * them out) and there are hundreds, so a process does it, on the main
++ * thread with the workers running, and yields after each: the API and
++ * the CLI answer between two. vlib_process_suspend with no time returns
++ * at once and is no yield. A device that stops takes its rules with it.
 + */
 +#define DPDK_L2TP_PORT	  1701
 +#define DPDK_L2TP_BUCKETS 16
@@ -184,8 +186,6 @@ Upstream-Status: pending
 + * an IPv6 pair, each the table that reads the VNI's first octet and
 + * the one that reads its third */
 +#define DPDK_L2TP_GROUP 60000
-+/* rules between two yields of the main thread */
-+#define DPDK_L2TP_BATCH 16
 +
 +typedef struct
 +{
@@ -220,12 +220,11 @@ Upstream-Status: pending
 +  dpdk_device_t *xd;
 +  vlib_main_t *vm;
 +  u32 generation;
-+  u32 n_made;
 +  u32 n_refused;
 +  char why[DPDK_SPREAD_WHY];
 +} dpdk_l2tp_run_t;
 +
-+/* One rule, and the main thread yielded now and then. 0 when the
++/* One rule, and the main thread yielded. 0 when the
 + * device stopped or started meanwhile: its rules are another run's. */
 +static int
 +dpdk_l2tp_flow (dpdk_l2tp_run_t *r, u32 group, u32 priority,
@@ -234,8 +233,7 @@ Upstream-Status: pending
 +{
 +  dpdk_spread_flow_to (r->xd, &r->xd->l2tp_flows, group, priority, items,
 +		       actions, &r->n_refused, r->why);
-+  if (++r->n_made % DPDK_L2TP_BATCH == 0)
-+    vlib_process_suspend (r->vm, 0);
++  vlib_process_yield (r->vm);
 +  return r->generation == r->xd->l2tp_generation && r->n_refused == 0;
 +}
 +
@@ -522,14 +520,21 @@ Upstream-Status: pending
 +  return dpdk_l2tp_flow (r, 0, 0, items, actions);
 +}
 +
-+/* The newest first: on a device with tables those are the rules that
-+ * send frames into them. */
-+static void
-+dpdk_device_unspread_l2tp (dpdk_device_t *xd)
++/* The device's rules removed down to the first n_keep, the newest
++ * first: on a device with tables those are the rules that send frames
++ * into them. 0 when the device stopped or started meanwhile. */
++static int
++dpdk_l2tp_unspread (dpdk_l2tp_run_t *r, u32 n_keep)
 +{
-+  xd->l2tp_generation++;
-+  while (vec_len (xd->l2tp_flows))
-+    rte_flow_destroy (xd->port_id, vec_pop (xd->l2tp_flows), 0);
++  dpdk_device_t *xd = r->xd;
++
++  while (r->generation == xd->l2tp_generation &&
++	 vec_len (xd->l2tp_flows) > n_keep)
++    {
++      rte_flow_destroy (xd->port_id, vec_pop (xd->l2tp_flows), 0);
++      vlib_process_yield (r->vm);
++    }
++  return r->generation == xd->l2tp_generation;
 +}
 +
 +static void
@@ -542,9 +547,8 @@ Upstream-Status: pending
 +  u16 *queues = 0;
 +  int ok = 1;
 +
-+  dpdk_device_unspread_l2tp (xd);
-+  r.generation = xd->l2tp_generation;
-+  if (vec_len (dpdk_l2tp_addresses) == 0)
++  r.generation = ++xd->l2tp_generation;
++  if (!dpdk_l2tp_unspread (&r, 0) || vec_len (dpdk_l2tp_addresses) == 0)
 +    return;
 +
 +  if (xd->driver->l2tp_spread == DPDK_L2TP_SPREAD_VNI)
@@ -589,8 +593,8 @@ Upstream-Status: pending
 +	return;
 +      if (r.n_refused)
 +	{
-+	  while (vec_len (xd->l2tp_flows) > n_before)
-+	    rte_flow_destroy (xd->port_id, vec_pop (xd->l2tp_flows), 0);
++	  if (!dpdk_l2tp_unspread (&r, n_before))
++	    return;
 +	  r.n_refused = 0;
 +	  dpdk_log_warn ("[%u] a rule for L2TP behind two tags was refused "
 +			 "(%s): such a tunnel arrives on one queue",
@@ -607,7 +611,8 @@ Upstream-Status: pending
 +    return;
 +  if (r.n_refused)
 +    {
-+      dpdk_device_unspread_l2tp (xd);
++      if (!dpdk_l2tp_unspread (&r, 0))
++	return;
 +      dpdk_log_warn ("[%u] a rule that gives each receive queue its calls "
 +		     "of an L2TP tunnel was refused (%s): a tunnel arrives "
 +		     "on one queue and its calls are handed to their workers",
@@ -894,7 +899,7 @@ Upstream-Status: pending
  void
  dpdk_device_start (dpdk_device_t * xd)
  {
-@@ -863,6 +1634,11 @@
+@@ -863,6 +1639,11 @@
  
    dpdk_device_spread (xd);
    dpdk_device_double_vlan (xd, 1);
@@ -906,11 +911,14 @@ Upstream-Status: pending
  
    dpdk_log_info ("Interface %U started", format_dpdk_device_name,
  		 xd->device_index);
-@@ -876,6 +1652,8 @@
+@@ -876,6 +1657,11 @@
  
    rte_eth_allmulticast_disable (xd->port_id);
    dpdk_device_unspread (xd, 0);
-+  dpdk_device_unspread_l2tp (xd);
++  /* No yield here: whoever stops a device has it stopped on return. */
++  xd->l2tp_generation++;
++  while (vec_len (xd->l2tp_flows))
++    rte_flow_destroy (xd->port_id, vec_pop (xd->l2tp_flows), 0);
 +  dpdk_l2tp_call_flows_del (xd);
    rte_eth_dev_stop (xd->port_id);
    clib_memset (&xd->link, 0, sizeof (struct rte_eth_link));
