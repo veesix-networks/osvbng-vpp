@@ -1,0 +1,291 @@
+Problem: equipment older than 802.1ad, and some that is not, sends the outer tag of two as 0x9100 or 0x9200 (osvbng #911; TR-178 [R-37] has an access node's type settable). VPP has a sub-interface with 0x8100 or, by its dot1ad flag, 0x88a8, and what it sends has one of the two. On receive its fast path takes the other two types for no tag at all, and its slow path steps over them and then looks the frame up among the 0x8100 sub-interfaces, whose it is not.
+Fix: a port has one type for its dot1ad sub-interfaces, 0x88a8 until it is told 0x9100 or 0x9200 (sw_interface_set_s_tag_type, set interface s-tag-type). Both paths compare a frame's outer type with it, the header a sub-interface sends has it, and an 82599's double VLAN mode is told it. A frame with an outer tag of a type its port has no circuits of matches no VLAN and is counted as one, or as an unknown type on the fast path. An aggregate's type is its members', one that joins later included. A frame costs a comparison with a value of the port's where it was with a constant.
+Upstream: not submitted yet.
+Upstream-Status: pending
+
+--- a/src/vnet/interface.api
++++ b/src/vnet/interface.api
+@@ -54,6 +54,20 @@
+   bool promisc_on;
+ };
+ 
++/** \brief Set the outer tag type of a port's dot1ad sub-interfaces
++    @param client_index - opaque cookie to identify the sender
++    @param context - sender context, to match reply w/ request
++    @param sw_if_index - the port, or an aggregate
++    @param s_tag_type - 0x88a8, as a port has it until told, 0x9100 or 0x9200
++*/
++autoreply define sw_interface_set_s_tag_type
++{
++  u32 client_index;
++  u32 context;
++  vl_api_interface_index_t sw_if_index;
++  u16 s_tag_type;
++};
++
+ /** \brief Set interface physical MTU
+     @param client_index - opaque cookie to identify the sender
+     @param context - sender context, to match reply w/ request
+--- a/src/vnet/interface_api.c
++++ b/src/vnet/interface_api.c
+@@ -101,6 +101,22 @@
+ }
+ 
+ static void
++vl_api_sw_interface_set_s_tag_type_t_handler (
++  vl_api_sw_interface_set_s_tag_type_t *mp)
++{
++  vl_api_sw_interface_set_s_tag_type_reply_t *rmp;
++  vnet_main_t *vnm = vnet_get_main ();
++  int rv = 0;
++
++  VALIDATE_SW_IF_INDEX (mp);
++  rv = ethernet_set_s_tag_type (
++    vnm, vnet_get_sup_hw_interface (vnm, ntohl (mp->sw_if_index))->hw_if_index,
++    ntohs (mp->s_tag_type));
++  BAD_SW_IF_INDEX_LABEL;
++  REPLY_MACRO (VL_API_SW_INTERFACE_SET_S_TAG_TYPE_REPLY);
++}
++
++static void
+ vl_api_sw_interface_set_promisc_t_handler (
+   vl_api_sw_interface_set_promisc_t *mp)
+ {
+--- a/src/vnet/interface_test.c
++++ b/src/vnet/interface_test.c
+@@ -1229,6 +1229,12 @@
+ }
+ 
+ static int
++api_sw_interface_set_s_tag_type (vat_main_t *vam)
++{
++  return -1;
++}
++
++static int
+ api_sw_interface_set_promisc (vat_main_t *vam)
+ {
+   return -1;
+--- a/src/vnet/bonding/cli.c
++++ b/src/vnet/bonding/cli.c
+@@ -816,6 +816,8 @@
+ 	}
+     }
+ 
++  ethernet_set_s_tag_type (vnm, mif_hw->hw_if_index,
++			   ethernet_get_s_tag_type (bif_hw->hw_if_index));
+   /* if there are secondary/virtual mac addrs, propagate to the member */
+   bond_member_add_del_mac_addrs (bif, mif->sw_if_index, 1 /* is_add */ );
+   bond_member_subifs_add_del (vnm, bif->sw_if_index, mif->sw_if_index,
+--- a/src/vnet/ethernet/ethernet.h
++++ b/src/vnet/ethernet/ethernet.h
+@@ -208,8 +208,18 @@
+   subint_config_t default_subint;
+   u16 dot1q_vlans;		// pool id for vlan table
+   u16 dot1ad_vlans;		// pool id for vlan table
++  /* The type of the outer tag that a dot1ad sub-interface of the port has,
++   * 0 for 0x88a8. Equipment older than 802.1ad sends 0x9100 or 0x9200. */
++  u16 s_tag_type;
+ } main_intf_t;
+ 
++always_inline u16
++ethernet_s_tag_type (const main_intf_t *main_intf)
++{
++  return PREDICT_TRUE (main_intf->s_tag_type == 0) ? ETHERNET_TYPE_DOT1AD :
++						     main_intf->s_tag_type;
++}
++
+ typedef struct
+ {
+   subint_config_t single_tag_subint;
+@@ -329,6 +339,14 @@
+ 
+ void ethernet_delete_interface (vnet_main_t * vnm, u32 hw_if_index);
+ 
++/* The outer tag type of a port's dot1ad sub-interfaces: 0x88a8, 0x9100 or
++ * 0x9200, to be set before the first of them is made, since what was built
++ * to send has the type it was built with. An aggregate's is its members'. */
++int ethernet_set_s_tag_type (vnet_main_t *vnm, u32 hw_if_index, u16 type);
++
++/* The type as it is, of a port that may have had no sub-interface yet. */
++u16 ethernet_get_s_tag_type (u32 hw_if_index);
++
+ /* Register given node index to take input for given ethernet type. */
+ void
+ ethernet_register_input_type (vlib_main_t * vm,
+@@ -470,8 +488,15 @@
+   // Always read the vlan and qinq tables, even if there are not that
+   // many tags on the packet. This makes the lookups and comparisons
+   // easier (and less branchy).
+-  vlan_table_id = (first_ethertype == ETHERNET_TYPE_DOT1AD) ?
+-    (*main_intf)->dot1ad_vlans : (*main_intf)->dot1q_vlans;
++  // An outer tag of a type the port has no circuits of is no other type's:
++  // table 0 has no vlan in it.
++  vlan_table_id =
++    first_ethertype == ethernet_s_tag_type (*main_intf) ?
++      (*main_intf)->dot1ad_vlans :
++      PREDICT_FALSE (first_ethertype != ETHERNET_TYPE_VLAN &&
++		     ethernet_frame_is_tagged (first_ethertype)) ?
++      0 :
++      (*main_intf)->dot1q_vlans;
+   vlan_table = vec_elt_at_index (em->vlan_pool, vlan_table_id);
+   *vlan_intf = &vlan_table->vlans[outer_id];
+ 
+--- a/src/vnet/ethernet/interface.c
++++ b/src/vnet/ethernet/interface.c
+@@ -9,6 +9,7 @@
+ #include <vnet/ip/ip.h>
+ #include <vnet/pg/pg.h>
+ #include <vnet/ethernet/ethernet.h>
++#include <vnet/bonding/node.h>
+ // #include <vnet/ethernet/arp.h>
+ #include <vnet/l2/l2_input.h>
+ #include <vnet/l2/l2_bd.h>
+@@ -47,6 +48,43 @@
+  * @brief build a rewrite string to use for sending packets of type 'link_type'
+  * to 'dst_address'
+  */
++u16
++ethernet_get_s_tag_type (u32 hw_if_index)
++{
++  ethernet_main_t *em = &ethernet_main;
++
++  return hw_if_index < vec_len (em->main_intfs) ?
++	   ethernet_s_tag_type (em->main_intfs + hw_if_index) :
++	   ETHERNET_TYPE_DOT1AD;
++}
++
++int
++ethernet_set_s_tag_type (vnet_main_t *vnm, u32 hw_if_index, u16 type)
++{
++  ethernet_main_t *em = &ethernet_main;
++  bond_if_t *bif;
++  u32 *member;
++
++  if (type != ETHERNET_TYPE_DOT1AD && type != ETHERNET_TYPE_VLAN_9100 &&
++      type != ETHERNET_TYPE_VLAN_9200)
++    return VNET_API_ERROR_INVALID_VALUE;
++  if (!ethernet_get_interface (em, hw_if_index))
++    return VNET_API_ERROR_INVALID_INTERFACE;
++  if (type == ethernet_get_s_tag_type (hw_if_index))
++    return 0;
++  vlib_worker_thread_barrier_sync (vlib_get_main ());
++  vec_validate (em->main_intfs, hw_if_index);
++  em->main_intfs[hw_if_index].s_tag_type = type;
++  vlib_worker_thread_barrier_release (vlib_get_main ());
++  bif = bond_get_bond_if_by_sw_if_index (
++    vnet_get_hw_interface (vnm, hw_if_index)->sw_if_index);
++  if (bif)
++    vec_foreach (member, bif->members)
++      ethernet_set_s_tag_type (
++	vnm, vnet_get_sup_hw_interface (vnm, *member)->hw_if_index, type);
++  return 0;
++}
++
+ u8 *
+ ethernet_build_rewrite (vnet_main_t * vnm,
+ 			u32 sw_if_index,
+@@ -131,7 +169,7 @@
+       ethernet_vlan_header_t *outer = (void *) (h + 1);
+ 
+       h->type = sub_sw->sub.eth.flags.dot1ad ?
+-	clib_host_to_net_u16 (ETHERNET_TYPE_DOT1AD) :
++	clib_host_to_net_u16 (ethernet_get_s_tag_type (hw->hw_if_index)) :
+ 	clib_host_to_net_u16 (ETHERNET_TYPE_VLAN);
+       outer->priority_cfi_and_id =
+ 	clib_host_to_net_u16 (sub_sw->sub.eth.outer_vlan_id);
+@@ -144,7 +182,7 @@
+       ethernet_vlan_header_t *inner = (void *) (outer + 1);
+ 
+       h->type = sub_sw->sub.eth.flags.dot1ad ?
+-	clib_host_to_net_u16 (ETHERNET_TYPE_DOT1AD) :
++	clib_host_to_net_u16 (ethernet_get_s_tag_type (hw->hw_if_index)) :
+ 	clib_host_to_net_u16 (ETHERNET_TYPE_VLAN);
+       outer->priority_cfi_and_id =
+ 	clib_host_to_net_u16 (sub_sw->sub.eth.outer_vlan_id);
+@@ -1217,3 +1255,31 @@
+ }
+ 
+ VLIB_CONFIG_FUNCTION (ethernet_config, "ethernet");
++
++static clib_error_t *
++set_interface_s_tag_type (vlib_main_t *vm, unformat_input_t *input,
++			  vlib_cli_command_t *cmd)
++{
++  vnet_main_t *vnm = vnet_get_main ();
++  u32 hw_if_index = ~0, type = 0;
++
++  if (!unformat (input, "%U 0x%x", unformat_vnet_hw_interface, vnm,
++		 &hw_if_index, &type))
++    return clib_error_return (0, "a port and 0x88a8, 0x9100 or 0x9200");
++  if (ethernet_set_s_tag_type (vnm, hw_if_index, type))
++    return clib_error_return (0, "0x%x is no outer tag type of a port", type);
++  return 0;
++}
++
++/*?
++ * The type of the outer tag of a port's dot1ad sub-interfaces, for equipment
++ * that sends 0x9100 or 0x9200 where 802.1ad has 0x88a8. Set it before the
++ * first of them is created.
++ * @cliexpar
++ * @cliexcmd{set interface s-tag-type TenGigabitEthernet0/0/0 0x9100}
++ ?*/
++VLIB_CLI_COMMAND (set_interface_s_tag_type_command, static) = {
++  .path = "set interface s-tag-type",
++  .short_help = "set interface s-tag-type <port> 0x88a8|0x9100|0x9200",
++  .function = set_interface_s_tag_type,
++};
+--- a/src/vnet/ethernet/node.c
++++ b/src/vnet/ethernet/node.c
+@@ -817,7 +817,8 @@
+   u16 et_ip6 = clib_host_to_net_u16 (ETHERNET_TYPE_IP6);
+   u16 et_mpls = clib_host_to_net_u16 (ETHERNET_TYPE_MPLS);
+   u16 et_vlan = clib_host_to_net_u16 (ETHERNET_TYPE_VLAN);
+-  u16 et_dot1ad = clib_host_to_net_u16 (ETHERNET_TYPE_DOT1AD);
++  u16 et_dot1ad = clib_host_to_net_u16 (
++    ethernet_s_tag_type (vec_elt_at_index (em->main_intfs, hi->hw_if_index)));
+   i32 n_left = n_packets;
+   vlib_buffer_t *bufs[VLIB_FRAME_SIZE];
+   vlib_buffer_t **b = bufs;
+--- a/src/plugins/dpdk/device/common.c
++++ b/src/plugins/dpdk/device/common.c
+@@ -564,7 +564,7 @@
+     return ETHERNET_TYPE_VLAN;
+   if (xd->n_two_tag_subifs[1] &&
+       !(xd->driver->double_vlan_dot1ad_hides_one_tag && xd->n_one_tag_subifs))
+-    return ETHERNET_TYPE_DOT1AD;
++    return ethernet_get_s_tag_type (xd->hw_if_index);
+   return 0;
+ }
+ 
+@@ -585,7 +585,8 @@
+     return;
+ 
+   /* Said when it becomes so, not at each sub-interface. */
+-  left = xd->n_two_tag_subifs[1] && tpid != ETHERNET_TYPE_DOT1AD;
++  left = xd->n_two_tag_subifs[1] &&
++	 tpid != ethernet_get_s_tag_type (xd->hw_if_index);
+   if (left && !xd->double_vlan_left_said)
+     dpdk_log_notice ("[%u] frames with two tags, the outer 0x88a8, arrive on "
+ 		     "one queue beside this port's other sub-interfaces; an "
+--- a/src/plugins/dpdk/device/spread.c
++++ b/src/plugins/dpdk/device/spread.c
+@@ -155,7 +155,8 @@
+     {
+       if (*type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN) &&
+ 	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_DOT1AD) &&
+-	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN_9100))
++	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN_9100) &&
++	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN_9200))
+ 	break;
+       /* the priority of a flow's frames may differ */
+       vlans = vlans << 16 | (type[1] & clib_host_to_net_u16 (0xfff));
+@@ -353,7 +354,7 @@
+   return (xd->n_two_tag_subifs[0] &&
+ 	  xd->double_vlan_tpid != ETHERNET_TYPE_VLAN) ||
+ 	 (xd->n_two_tag_subifs[1] &&
+-	  xd->double_vlan_tpid != ETHERNET_TYPE_DOT1AD);
++	  xd->double_vlan_tpid != ethernet_get_s_tag_type (xd->hw_if_index));
+ }
+ 
+ /* The node on each device that needs it and on no other. */

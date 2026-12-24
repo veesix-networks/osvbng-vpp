@@ -1236,6 +1236,8 @@ bng_ipoe_session_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	a.outer_vlan = tmp;
       else if (unformat (input, "inner-vlan %u", &tmp))
 	a.inner_vlan = tmp;
+      else if (unformat (input, "outer-tpid 0x%x", &tmp))
+	a.outer_tpid = tmp;
       else if (unformat (input, "client-ip6 %U", unformat_ip6_address,
 			 &a.client_ip6))
 	;
@@ -1327,7 +1329,8 @@ VLIB_CLI_COMMAND (bng_ipoe_session_command, static) = {
   .short_help = "bng_ipoe session [del] interface <if> [client-ip <a.b.c.d>] "
 		"[client-ip6 <addr>] [delegated-prefix <prefix>/<len>] "
 		"[link-local <addr>] client-mac <mac> local-mac <mac> "
-		"[outer-vlan <n> [inner-vlan <n>]] [vrf <n>] [mss <v4> <v6>] "
+		"[outer-vlan <n> [inner-vlan <n>] [outer-tpid 0x..]] [vrf <n>] "
+		"[mss <v4> <v6>] "
 		"[framed-route <prefix>/<len>]... "
 		"[up-policer <cir-kbps> <pir-kbps> <cb> <eb>] "
 		"[down-policer <cir-kbps> <pir-kbps> <cb> <eb>] "

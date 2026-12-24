@@ -165,7 +165,7 @@ rewrite_tags (const bng_ipoe_session_t *sess, u16 *outer, u16 *inner,
   const u8 *p = sess->rewrite + 12;
   u16 type = clib_net_to_host_u16 (*(u16 *) p);
   *outer = *inner = *tpid = 0;
-  if (type == ETHERNET_TYPE_VLAN || type == ETHERNET_TYPE_DOT1AD)
+  if (ethernet_frame_is_tagged (type))
     {
       *tpid = type;
       *outer = clib_net_to_host_u16 (*(u16 *) (p + 2)) & 0xfff;

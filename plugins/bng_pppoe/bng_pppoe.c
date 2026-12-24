@@ -1168,6 +1168,8 @@ bng_pppoe_session_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	a.outer_vlan = tmp;
       else if (unformat (input, "inner-vlan %u", &tmp))
 	a.inner_vlan = tmp;
+      else if (unformat (input, "outer-tpid 0x%x", &tmp))
+	a.outer_tpid = tmp;
       /* "client-ip6" before "client-ip": the latter is a prefix. */
       else if (unformat (input, "client-ip6 %U", unformat_ip6_address,
 			 &a.client_ip6))
@@ -1268,7 +1270,8 @@ bng_pppoe_session_command_fn (vlib_main_t *vm, unformat_input_t *input,
 VLIB_CLI_COMMAND (bng_pppoe_session_command, static) = {
   .path = "bng_pppoe session",
   .short_help = "bng_pppoe session [del] id <n> client-mac <mac> local-mac <mac> "
-		"interface <if> [outer-vlan <n> [inner-vlan <n>]] [client-ip <a.b.c.d>] "
+		"interface <if> [outer-vlan <n> [inner-vlan <n>] [outer-tpid 0x..]] "
+		"[client-ip <a.b.c.d>] "
 		"[slaac-prefix <p>/64] [delegated-prefix <p>/<len>] [client-ip6 <addr>] "
 		"[link-local <addr>] [vrf <n>] [mtu <n>] [mss <v4> <v6>] "
 		"[echo <secs> misses <n> [tx-magic 0x..] [rx-magic 0x..]] "

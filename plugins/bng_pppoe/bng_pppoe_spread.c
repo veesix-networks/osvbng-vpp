@@ -88,7 +88,8 @@ spread_owner (bng_pppoe_main_t *pm, const u8 *d, u32 len, u16 *session_id)
     {
       if (*type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN) &&
 	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_DOT1AD) &&
-	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN_9100))
+	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN_9100) &&
+	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN_9200))
 	break;
       type += 2;
     }
