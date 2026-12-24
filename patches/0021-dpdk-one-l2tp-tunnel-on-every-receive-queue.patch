@@ -1,5 +1,5 @@
 Problem: every call of one L2TPv2 tunnel has the tunnel's addresses and ports, so a device gives one receive queue, and one worker, everything a peer sends through it: the upstream of an LNS and the downstream of a LAC, whatever the worker count (osvbng #882). What differs between two calls is the session id, which the receiver assigned (rfc2661 3.1), and osvbng puts a call's bucket, 1 to 15, in its top four bits and 0 in a tunnel id's. Measured with testpmd from this build's DPDK, 26.03, 256 calls of one tunnel: an X710 and a ConnectX-5 each delivered every call to its bucket's queue once told to, IPv4 and IPv6, untagged and behind one tag, with and without the Length, the sequence numbers and the offset, and no frame of 45 other kinds changed queue.
-Fix: an l2tp_spread driver flag and a process, dpdk-l2tp-spread-process, that gives a device its rules after each start and whenever the local tunnel addresses change (dpdk_l2tp_spread_address, which bng_l2tp calls). A call's queue is the one its worker polls: thread 1 + octet % workers of the id's top octet for mlx5_pci, and 1 + (bucket - 1) % workers for net_i40e, which can match no more than the bucket; bng_l2tp takes a call on either. For net_i40e the flow director matches four bits at octets 4 and 6 of the UDP payload: 16 rules a bucket for a session id at 4 and one for a session id at 6 behind a tunnel id, an address. For mlx5_pci the header is read as a VXLAN one, whose VNI is those octets, once UDP port 1701 is registered with the firmware as a VXLAN port (a kernel vxlan device with that dstport): two tables a family on the VNI's first and third octets, whole octets as patch 0018 found the device needs, each ending in a rule that keeps the device's hash, and a rule an address that sends its port 1701 into them. That rule has to come before the IP hash rules of patch 0018, which move to priority 1. The rules name the address so a subscriber's own UDP flow to port 1701 keeps its hash. They are made some at a time with the workers running, are destroyed before a stop, and a refusal is logged and the port forwards as before: bng_l2tp hands a call that arrives off its worker to it. Nothing here runs per packet.
+Fix: an l2tp_spread driver flag and a process, dpdk-l2tp-spread-process, that gives a device its rules after each start and whenever the local tunnel addresses change (dpdk_l2tp_spread_address, which bng_l2tp calls). A call's queue is the one its worker polls: thread 1 + octet % workers of the id's top octet for mlx5_pci, and 1 + (bucket - 1) % workers for net_i40e, which can match no more than the bucket; bng_l2tp takes a call on either. For net_i40e the flow director matches four bits at octets 4 and 6 of the UDP payload: 16 rules a bucket for a session id at 4 and one for a session id at 6 behind a tunnel id, an address. Behind two tags an i40e finds no IP, and the same is matched through its layer 2 payload with the last four octets of the address and the UDP port, for the one layout (outer TPID and family) the port's sub-interfaces ask for: a packet type has one set of offsets. For mlx5_pci the header is read as a VXLAN one, whose VNI is those octets, once UDP port 1701 is registered with the firmware as a VXLAN port (a kernel vxlan device with that dstport): two tables a family on the VNI's first and third octets, whole octets as patch 0018 found the device needs, each ending in a rule that keeps the device's hash, and a rule an address that sends its port 1701 into them. That rule has to come before the IP hash rules of patch 0018, which move to priority 1. The rules name the address so a subscriber's own UDP flow to port 1701 keeps its hash. They are made some at a time with the workers running, are destroyed before a stop, and a refusal is logged and the port forwards as before: bng_l2tp hands a call that arrives off its worker to it. Nothing here runs per packet.
 Upstream: not submitted yet.
 Upstream-Status: pending
 
@@ -135,7 +135,7 @@ Upstream-Status: pending
  	    }
  	  if (n_refused)
  	    dpdk_device_unspread (xd, n_before);
-@@ -824,6 +843,445 @@
+@@ -824,6 +843,558 @@
  		     xd->port_id, n_queues, vec_len (xd->spread_flows));
  }
  
@@ -335,6 +335,84 @@ Upstream-Status: pending
 +  return 1;
 +}
 +
++/*
++ * The same for one address behind two tags. An i40e finds no IP header
++ * there and calls the frame a layer 2 payload, counted from the tag
++ * control behind the first 0x8100 it reads: the inner tag's under an
++ * outer 0x8100, the outer's under an 0x88a8 it does not know. Its flow
++ * director then matches three fields of that payload: the last four
++ * octets of the destination address, the UDP port and the ids.
++ *
++ * All rules of a packet type share their offsets, so a port reads one
++ * such layout: one outer TPID and one family. Another stays on one
++ * queue, and bng_l2tp spreads it at receive.
++ */
++static int
++dpdk_l2tp_spread_raw_two_tags (dpdk_l2tp_run_t *r,
++			       const dpdk_l2tp_address_t *a, int dot1ad)
++{
++  static const u8 ones[4] = { 0xff, 0xff, 0xff, 0xff };
++  static const u8 bucket_bits[4] = { 0xf0, 0, 0xf0, 0 };
++  static const u8 port[2] = { DPDK_L2TP_PORT >> 8, DPDK_L2TP_PORT & 0xff };
++#define RAW_MASK(p)                                                           \
++  {                                                                           \
++    .relative = 1, .search = 1, .offset = -1, .limit = 0xffff,                \
++    .length = 0xffff, .pattern = p                                            \
++  }
++  static const struct rte_flow_item_raw exact = RAW_MASK (ones);
++  static const struct rte_flow_item_raw bits = RAW_MASK (bucket_bits);
++#undef RAW_MASK
++  u8 octets[4] = { 0 };
++  /* the IP header is behind the inner tag's control and the type */
++  u32 ip = dot1ad ? 8 : 4;
++  struct rte_flow_item_raw address = {
++    .relative = 1,
++    .offset = ip + (a->is_ip6 ? 36 : 16),
++    .length = 4,
++    .pattern = a->is_ip6 ? a->address.ip6.as_u8 + 12 : a->address.ip4.as_u8,
++  };
++  /* each from the end of the one before: over the source port, then
++   * over the length, the checksum, L2TP's flags and what follows them */
++  struct rte_flow_item_raw udp = {
++    .relative = 1, .offset = 2, .length = 2, .pattern = port
++  };
++  struct rte_flow_item_raw ids = {
++    .relative = 1, .offset = 8, .length = 4, .pattern = octets
++  };
++  struct rte_flow_action_queue queue;
++  struct rte_flow_action actions[] = {
++    { .type = RTE_FLOW_ACTION_TYPE_QUEUE, .conf = &queue },
++    { .type = RTE_FLOW_ACTION_TYPE_END },
++  };
++  struct rte_flow_item items[] = {
++    { .type = RTE_FLOW_ITEM_TYPE_ETH },
++    { .type = RTE_FLOW_ITEM_TYPE_RAW, .spec = &address, .mask = &exact },
++    { .type = RTE_FLOW_ITEM_TYPE_RAW, .spec = &udp, .mask = &exact },
++    { .type = RTE_FLOW_ITEM_TYPE_RAW, .spec = &ids, .mask = &bits },
++    { .type = RTE_FLOW_ITEM_TYPE_END },
++  };
++
++  for (u32 bucket = 1; bucket < DPDK_L2TP_BUCKETS; bucket++)
++    {
++      u32 q = dpdk_l2tp_queue (r->xd, bucket - 1);
++      if (q == ~0)
++	continue;
++      queue.index = q;
++      octets[0] = bucket << 4;
++      for (u32 after = 0; after < 16; after++)
++	{
++	  octets[2] = after << 4;
++	  if (!dpdk_l2tp_flow (r, 0, 0, items, actions))
++	    return 0;
++	}
++      octets[0] = 0;
++      octets[2] = bucket << 4;
++      if (!dpdk_l2tp_flow (r, 0, 0, items, actions))
++	return 0;
++    }
++  return 1;
++}
++
 +/* The two tables of a family, which every address of it shares. */
 +static int
 +dpdk_l2tp_spread_tables (dpdk_l2tp_run_t *r, u8 is_ip6, u16 *queues,
@@ -490,6 +568,41 @@ Upstream-Status: pending
 +	     dpdk_l2tp_spread_raw (&r, &one);
 +    }
 +
++  /* Behind two tags, the layout the port's sub-interfaces ask for: the
++   * outer TPID as the double VLAN mode picks its own, the family of the
++   * first address. A refusal costs this layout alone. */
++  if (ok && xd->driver->l2tp_spread == DPDK_L2TP_SPREAD_RAW &&
++      (xd->n_two_tag_subifs[0] || xd->n_two_tag_subifs[1]) &&
++      vec_len (dpdk_l2tp_addresses))
++    {
++      int dot1ad = xd->n_two_tag_subifs[0] == 0;
++      u8 is_ip6 = dpdk_l2tp_addresses[0].is_ip6;
++      u32 n_before = vec_len (xd->l2tp_flows);
++
++      for (u32 i = 0; ok && i < vec_len (dpdk_l2tp_addresses); i++)
++	{
++	  dpdk_l2tp_address_t one = dpdk_l2tp_addresses[i];
++	  if (one.is_ip6 == is_ip6)
++	    ok = dpdk_l2tp_spread_raw_two_tags (&r, &one, dot1ad);
++	}
++      if (r.generation != xd->l2tp_generation)
++	return;
++      if (r.n_refused)
++	{
++	  while (vec_len (xd->l2tp_flows) > n_before)
++	    rte_flow_destroy (xd->port_id, vec_pop (xd->l2tp_flows), 0);
++	  r.n_refused = 0;
++	  dpdk_log_warn ("[%u] a rule for L2TP behind two tags was refused "
++			 "(%s): such a tunnel arrives on one queue",
++			 xd->port_id, r.why);
++	}
++      else
++	dpdk_log_notice ("[%u] L2TP over IPv%u behind two tags, the outer "
++			 "0x%x, is spread by the device; behind any other two "
++			 "tags it is not",
++			 xd->port_id, is_ip6 ? 6 : 4,
++			 dot1ad ? ETHERNET_TYPE_DOT1AD : ETHERNET_TYPE_VLAN);
++    }
 +  if (r.generation != xd->l2tp_generation)
 +    return;
 +  if (r.n_refused)
@@ -537,7 +650,7 @@ Upstream-Status: pending
 +  .name = "dpdk-l2tp-spread-process",
 +};
 +
-+static void
++void
 +dpdk_l2tp_spread_again (void)
 +{
 +  vlib_main_t *vm = vlib_get_main ();
@@ -581,7 +694,7 @@ Upstream-Status: pending
  void
  dpdk_device_start (dpdk_device_t * xd)
  {
-@@ -863,6 +1321,9 @@
+@@ -863,6 +1434,9 @@
  
    dpdk_device_spread (xd);
    dpdk_device_double_vlan (xd, 1);
@@ -591,13 +704,38 @@ Upstream-Status: pending
  
    dpdk_log_info ("Interface %U started", format_dpdk_device_name,
  		 xd->device_index);
-@@ -876,6 +1337,7 @@
+@@ -876,6 +1450,7 @@
  
    rte_eth_allmulticast_disable (xd->port_id);
    dpdk_device_unspread (xd, 0);
 +  dpdk_device_unspread_l2tp (xd);
    rte_eth_dev_stop (xd->port_id);
    clib_memset (&xd->link, 0, sizeof (struct rte_eth_link));
+ 
+--- a/src/plugins/dpdk/device/device.c
++++ b/src/plugins/dpdk/device/device.c
+@@ -565,7 +565,8 @@
+   else if (xd->num_subifs)
+     xd->num_subifs--;
+ 
+-  if (xd->driver->double_vlan_for_rss)
++  if (xd->driver->double_vlan_for_rss ||
++      xd->driver->l2tp_spread == DPDK_L2TP_SPREAD_RAW)
+     {
+       u16 *n = 0;
+ 
+@@ -576,7 +577,11 @@
+       if (n && (is_add || *n))
+ 	{
+ 	  *n += is_add ? 1 : -1;
+-	  dpdk_device_double_vlan (xd, 0);
++	  if (xd->driver->double_vlan_for_rss)
++	    dpdk_device_double_vlan (xd, 0);
++	  else if (t->sub.eth.flags.two_tags && *n == (is_add ? 1 : 0))
++	    /* the tag stack its L2TP rules read may be another now */
++	    dpdk_l2tp_spread_again ();
+ 	}
+     }
  
 --- a/src/plugins/dpdk/device/dpdk.h
 +++ b/src/plugins/dpdk/device/dpdk.h
@@ -638,6 +776,14 @@ Upstream-Status: pending
  
    /* set by the PMD's RTE_ETH_EVENT_INTR_RESET (an interrupt thread),
     * taken by dpdk-process, which restarts the port */
+@@ -426,6 +442,7 @@
+ void dpdk_device_start (dpdk_device_t * xd);
+ void dpdk_device_stop (dpdk_device_t * xd);
+ void dpdk_device_double_vlan (dpdk_device_t *xd, int force);
++void dpdk_l2tp_spread_again (void);
+ int dpdk_port_state_callback (dpdk_portid_t port_id,
+ 			      enum rte_eth_event_type type,
+ 			      void *param, void *ret_param);
 --- a/src/plugins/dpdk/device/driver.c
 +++ b/src/plugins/dpdk/device/driver.c
 @@ -40,6 +40,7 @@

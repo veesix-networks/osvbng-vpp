@@ -396,8 +396,8 @@ typedef struct
    * a fragmented packet's fragments share a value no other packet of
    * this thread has. */
   u16 ip4_id;
-  /* Data messages this thread handed off because they arrived off their
-   * bucket's worker, a receiving port (bng_l2tp_spread.c); and what the
+  /* Data messages that reached this thread though it is not their
+   * call's by any card's rule, a receiving port (bng_l2tp_spread.c); and what the
    * main thread read last. Sized as interfaces are added. */
   u32 *off_worker;
   u32 *off_worker_was;
@@ -417,6 +417,8 @@ typedef struct
   u32 port;		  /* the interface it is a sub-interface of, or itself */
   u8 spread;		  /* its calls are spread at receive */
   clib_bitmap_t *arrives_on; /* threads its tunnels arrive on */
+  clib_bitmap_t *spared;     /* those of them given none of its calls */
+  u8 *idle; /* by thread: seconds since a tunnel arrived there */
   /* The worker of a call by its session id's top octet, the bucket and
    * four of the random bits below it: fifteen buckets do not divide
    * over seven workers and 240 slots nearly do. 0 with no bucket. */
