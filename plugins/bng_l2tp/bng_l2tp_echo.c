@@ -239,6 +239,8 @@ bng_l2tp_echo_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
 	}
       vec_free (event_data);
 
+      bng_l2tp_spread_tick ();
+
       u32 *expired =
 	tw_timer_expire_timers_1t_3w_1024sl_ov (&lm->tw, vlib_time_now (vm));
       if (vec_len (expired))

@@ -366,8 +366,26 @@ static void
 card_address (const ip46_address_t *local, u8 is_ip6, u8 is_add)
 {
   bng_l2tp_main_t *lm = &bng_l2tp_main;
+  bng_l2tp_local_t *l;
+
   if (lm->card_address)
     lm->card_address (local, is_ip6, is_add);
+  /* The spread at receive reads the vector on the workers; every caller
+   * is a binapi handler or the CLI, under the barrier. */
+  vec_foreach (l, lm->locals)
+    if (ip46_address_is_equal (&l->address, local))
+      {
+	if (is_add)
+	  l->n_users++;
+	else if (--l->n_users == 0)
+	  vec_del1 (lm->locals, l - lm->locals);
+	return;
+      }
+  if (is_add)
+    {
+      bng_l2tp_local_t one = { .address = *local, .n_users = 1 };
+      vec_add1 (lm->locals, one);
+    }
 }
 
 int
@@ -1492,6 +1510,7 @@ bng_l2tp_main_loop_enter (vlib_main_t *vm)
   lm->fq_cp = vlib_frame_queue_main_init (bng_l2tp_cp_encap_node.index, 0);
   for (u32 i = 1, n = vlib_num_workers (); n && i < BNG_L2TP_N_BUCKETS; i++)
     lm->bucket_thread[i] = 1 + (i - 1) % n;
+  bng_l2tp_spread_enter ();
   lm->card_address =
     vlib_get_plugin_symbol ("dpdk_plugin.so", "dpdk_l2tp_spread_address");
   vlib_log_notice (lm->log_class,

@@ -44,7 +44,9 @@
  * message is worked on its bucket's worker: a card that reads the
  * bucket delivers it there (the dpdk plugin's rules, osvbng-vpp patch
  * 0021) and nothing is handed off; from a card that cannot, the worker
- * the tunnel arrives on reads the header and hands the message on
+ * the tunnel arrives on hands the message on at receive, ahead of
+ * ethernet-input, and is given none of the port's calls itself
+ * (bng_l2tp_spread.c). Until that is on, the input node hands it on
  * before any lookup. Control, and a session id with no bucket, are
  * worked where they arrive. On its bucket's worker a packet is worked
  * with lookups into state the main thread writes only under the
@@ -394,7 +396,32 @@ typedef struct
    * a fragmented packet's fragments share a value no other packet of
    * this thread has. */
   u16 ip4_id;
+  /* Data messages this thread handed off because they arrived off their
+   * bucket's worker, a receiving port (bng_l2tp_spread.c); and what the
+   * main thread read last. Sized as interfaces are added. */
+  u32 *off_worker;
+  u32 *off_worker_was;
 } bng_l2tp_per_thread_t;
+
+/* A local address tunnels end at, and how many tunnels and circuits. */
+typedef struct
+{
+  ip46_address_t address;
+  u32 n_users;
+} bng_l2tp_local_t;
+
+/* What the spread at receive keeps of an interface, by sw_if_index
+ * (bng_l2tp_spread.c). Written under the barrier. */
+typedef struct
+{
+  u32 port;		  /* the interface it is a sub-interface of, or itself */
+  u8 spread;		  /* its calls are spread at receive */
+  clib_bitmap_t *arrives_on; /* threads its tunnels arrive on */
+  /* The worker of a call by its session id's top octet, the bucket and
+   * four of the random bits below it: fifteen buckets do not divide
+   * over seven workers and 240 slots nearly do. 0 with no bucket. */
+  u16 slot_thread[256];
+} bng_l2tp_port_t;
 
 typedef struct
 {
@@ -454,6 +481,11 @@ typedef struct
    * cards' rules name it (osvbng-vpp patch 0021); 0 without that
    * plugin or that patch, and then nothing is told. */
   void (*card_address) (const ip46_address_t *address, u8 is_ip6, u8 is_add);
+  /* The same addresses, for the spread at receive, and what it keeps of
+   * each interface (bng_l2tp_spread.c). */
+  bng_l2tp_local_t *locals;
+  bng_l2tp_port_t *ports;
+  u32 fq_spread;
   u32 fq_input4;
   u32 fq_input6;
   u32 fq_encap4;
@@ -572,6 +604,10 @@ const fib_prefix_t *bng_l2tp_session_framed_routes (u32 session_index);
 int bng_l2tp_framed_normalize (fib_prefix_t *pfx);
 void bng_l2tp_send_keepalive_event (u32 session_index);
 void bng_l2tp_echo_tick (vlib_main_t *vm, u32 *expired);
+void bng_l2tp_spread_tick (void);
+void bng_l2tp_spread_enter (void);
+extern vlib_node_registration_t bng_l2tp_spread_handoff_node;
+extern vlib_node_registration_t bng_l2tp_spread_node;
 /* Restacks the tunnels at n pool indices from first. */
 void bng_l2tp_tunnels_restack (u32 first, u32 n);
 u32 bng_l2tp_table_id (u32 fib_index, int is_ip6);

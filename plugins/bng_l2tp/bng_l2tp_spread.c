@@ -1,0 +1,438 @@
+/*
+ * Copyright 2026 The osvbng Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * One L2TP tunnel's calls spread over the workers at receive (osvbng
+ * ADR 0131), for a port whose card does not deliver each call to its
+ * bucket's worker: a card with no rule that reads the session id, a tag
+ * stack the card does not read past, a port with no card behind it.
+ *
+ * bng-l2tp-spread is a feature of the port's receive arc, ahead of
+ * ethernet-input, so the worker a tunnel arrives on pays the receive,
+ * this node and the hand-off for a frame and the call's worker pays the
+ * rest. It reads the Ethernet header, up to two tags, the outer IP
+ * header, the UDP port and the session id, and needs no table for the
+ * worker: the bucket is in the id.
+ *
+ * The worker a tunnel arrives on is given none of the port's calls. It
+ * is the one that every call depends on, so a call of its own that
+ * grows (one subscriber's long download) would take the clocks the
+ * others' frames are shared out with, and all of them would lose. The
+ * port's own map (bng_l2tp_port_t) says which workers its buckets are
+ * on; bng-l2tp-input works a frame from such a port where it is.
+ *
+ * Only a frame for a local tunnel address is touched. A UDP flow of a
+ * subscriber's own to port 1701 has payload where the ids are, and
+ * moving it by that would reorder it.
+ *
+ * The node costs a port that needs it nothing it was not paying, and
+ * one that does not need it a header read a frame, so it runs only
+ * where calls arrive off their worker: bng-l2tp-input counts those a
+ * port and bng-l2tp-spread-process turns the node on.
+ */
+
+#include <vlib/vlib.h>
+#include <vnet/vnet.h>
+#include <vnet/ethernet/ethernet.h>
+#include <vnet/feature/feature.h>
+#include <vnet/bonding/node.h>
+
+#include <bng_l2tp/bng_l2tp.h>
+
+typedef struct
+{
+  u16 session_id;
+  u16 thread;
+} bng_l2tp_spread_trace_t;
+
+#ifndef CLIB_MARCH_VARIANT
+static u8 *
+format_bng_l2tp_spread_trace (u8 *s, va_list *args)
+{
+  CLIB_UNUSED (vlib_main_t * vm) = va_arg (*args, vlib_main_t *);
+  CLIB_UNUSED (vlib_node_t * node) = va_arg (*args, vlib_node_t *);
+  bng_l2tp_spread_trace_t *t = va_arg (*args, bng_l2tp_spread_trace_t *);
+  return format (s, "l2tp-spread session id %u to thread %u", t->session_id,
+		 t->thread);
+}
+#endif
+
+#define foreach_bng_l2tp_spread_error                                         \
+  _ (SPREAD, spread, INFO, "frames handed to their call's worker")            \
+  _ (CONGESTION, congestion, ERROR,                                           \
+     "frames dropped, the call's worker's frame queue is full")
+
+typedef enum
+{
+#define _(sym, name, sev, str) BNG_L2TP_SPREAD_ERROR_##sym,
+  foreach_bng_l2tp_spread_error
+#undef _
+    BNG_L2TP_SPREAD_N_ERROR,
+} bng_l2tp_spread_error_t;
+
+#ifndef CLIB_MARCH_VARIANT
+static vlib_error_desc_t bng_l2tp_spread_error_counters[] = {
+#define _(sym, name, sev, str) { #name, str, VL_COUNTER_SEVERITY_##sev },
+  foreach_bng_l2tp_spread_error
+#undef _
+};
+#endif
+
+/* Whether tunnels end at an outer destination address. The last one
+ * found is remembered across the vector: a port has a tunnel or a few. */
+static_always_inline int
+spread_is_local (bng_l2tp_main_t *lm, const ip46_address_t *dst,
+		 ip46_address_t *last)
+{
+  bng_l2tp_local_t *l;
+
+  if (PREDICT_TRUE (ip46_address_is_equal (dst, last)))
+    return 1;
+  vec_foreach (l, lm->locals)
+    if (ip46_address_is_equal (&l->address, dst))
+      {
+	*last = *dst;
+	return 1;
+      }
+  return 0;
+}
+
+/* The session id of a data message for a local tunnel address, 0 for
+ * any other frame. d is the Ethernet header, len what the buffer holds. */
+static_always_inline u16
+spread_session_id (bng_l2tp_main_t *lm, const u8 *d, u32 len,
+		   ip46_address_t *last)
+{
+  const u16 *type = &((const ethernet_header_t *) d)->type;
+  const udp_header_t *udp;
+  ip46_address_t dst;
+  const u8 *h, *l;
+
+  for (int tags = 0; tags < 2; tags++)
+    {
+      if (*type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN) &&
+	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_DOT1AD) &&
+	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN_9100))
+	break;
+      type += 2;
+    }
+  h = (const u8 *) (type + 1);
+  if (*type == clib_host_to_net_u16 (ETHERNET_TYPE_IP4))
+    {
+      const ip4_header_t *ip = (const ip4_header_t *) h;
+      /* the UDP header and the longer of the two id layouts */
+      if (h + sizeof (*ip) + sizeof (*udp) + 8 > d + len ||
+	  ip->ip_version_and_header_length != 0x45 ||
+	  ip->protocol != IP_PROTOCOL_UDP || ip4_is_fragment (ip))
+	return 0;
+      ip46_address_set_ip4 (&dst, &ip->dst_address);
+      udp = (const udp_header_t *) (ip + 1);
+    }
+  else if (*type == clib_host_to_net_u16 (ETHERNET_TYPE_IP6))
+    {
+      const ip6_header_t *ip = (const ip6_header_t *) h;
+      if (h + sizeof (*ip) + sizeof (*udp) + 8 > d + len ||
+	  ip->protocol != IP_PROTOCOL_UDP)
+	return 0;
+      dst.ip6 = ip->dst_address;
+      udp = (const udp_header_t *) (ip + 1);
+    }
+  else
+    return 0;
+  if (udp->dst_port != clib_host_to_net_u16 (BNG_L2TP_UDP_PORT))
+    return 0;
+  l = (const u8 *) (udp + 1);
+  /* control, and anything that is not version 2, is not spread */
+  if ((l[0] & (BNG_L2TP_F_T >> 8)) || (l[1] & BNG_L2TP_VER_MASK) != BNG_L2TP_VER)
+    return 0;
+  if (!spread_is_local (lm, &dst, last))
+    return 0;
+  return clib_net_to_host_u16 (
+    *(const u16 *) (l + ((l[0] & (BNG_L2TP_F_L >> 8)) ? 6 : 4)));
+}
+
+VLIB_NODE_FN (bng_l2tp_spread_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  bng_l2tp_main_t *lm = &bng_l2tp_main;
+  clib_thread_index_t thread_index = vm->thread_index;
+  u32 *from = vlib_frame_vector_args (frame);
+  u32 n_left = frame->n_vectors;
+  vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
+  u32 stay[VLIB_FRAME_SIZE], n_stay = 0;
+  u16 nexts[VLIB_FRAME_SIZE];
+  bng_qos_handoff_t ho = { .n = 0 };
+  ip46_address_t last;
+
+  /* no address a tunnel ends at */
+  clib_memset (&last, 0xff, sizeof (last));
+  vlib_get_buffers (vm, from, bufs, n_left);
+
+  while (n_left > 0)
+    {
+      vlib_buffer_t *b0 = b[0];
+      u16 sid0, t0 = 0;
+
+      if (PREDICT_TRUE (n_left >= 5))
+	{
+	  vlib_prefetch_buffer_header (b[4], LOAD);
+	  CLIB_PREFETCH (b[4]->data, 2 * CLIB_CACHE_LINE_BYTES, LOAD);
+	}
+      sid0 = spread_session_id (lm, vlib_buffer_get_current (b0),
+				b0->current_length, &last);
+      if (sid0)
+	{
+	  const bng_l2tp_port_t *p =
+	    vec_elt_at_index (lm->ports, vnet_buffer (b0)->sw_if_index[VLIB_RX]);
+	  u32 bucket0 = sid0 >> BNG_L2TP_BUCKET_SHIFT;
+	  /* Delivered by the card (it reads some tag stacks and not
+	   * others): on the bucket's worker, which no tunnel lands on. */
+	  if (lm->bucket_thread[bucket0] != thread_index ||
+	      clib_bitmap_get (p->arrives_on, thread_index))
+	    t0 = p->slot_thread[sid0 >> 8];
+	}
+      if (t0 != 0 && t0 != thread_index)
+	{
+	  ho.bi[ho.n] = from[0];
+	  ho.ti[ho.n] = t0;
+	  ho.n++;
+	  if (PREDICT_FALSE (b0->flags & VLIB_BUFFER_IS_TRACED))
+	    {
+	      bng_l2tp_spread_trace_t *t =
+		vlib_add_trace (vm, node, b0, sizeof (*t));
+	      t->session_id = sid0;
+	      t->thread = t0;
+	    }
+	}
+      else
+	{
+	  vnet_feature_next_u16 (&nexts[n_stay], b0);
+	  stay[n_stay++] = from[0];
+	}
+      from += 1;
+      b += 1;
+      n_left -= 1;
+    }
+
+  if (n_stay)
+    vlib_buffer_enqueue_to_next (vm, node, stay, nexts, n_stay);
+  if (ho.n)
+    {
+      u32 n_enq = bng_qos_handoff_flush (vm, node, lm->fq_spread, &ho);
+      vlib_node_increment_counter (vm, node->node_index,
+				   BNG_L2TP_SPREAD_ERROR_SPREAD, n_enq);
+      if (PREDICT_FALSE (n_enq < ho.n))
+	vlib_node_increment_counter (vm, node->node_index,
+				     BNG_L2TP_SPREAD_ERROR_CONGESTION,
+				     ho.n - n_enq);
+    }
+  return frame->n_vectors;
+}
+
+/* The call's worker's end of the hand-off: the frame goes on along the
+ * arc it was taken off, to ethernet-input. */
+VLIB_NODE_FN (bng_l2tp_spread_handoff_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  u32 *from = vlib_frame_vector_args (frame);
+  u32 n = frame->n_vectors;
+  vlib_buffer_t *bufs[VLIB_FRAME_SIZE];
+  u16 nexts[VLIB_FRAME_SIZE];
+
+  vlib_get_buffers (vm, from, bufs, n);
+  for (u32 i = 0; i < n; i++)
+    {
+      if (PREDICT_TRUE (i + 4 < n))
+	{
+	  vlib_prefetch_buffer_header (bufs[i + 4], LOAD);
+	  CLIB_PREFETCH (bufs[i + 4]->data, CLIB_CACHE_LINE_BYTES, LOAD);
+	}
+      vnet_feature_next_u16 (&nexts[i], bufs[i]);
+    }
+  vlib_buffer_enqueue_to_next (vm, node, from, nexts, n);
+  return n;
+}
+
+#ifndef CLIB_MARCH_VARIANT
+VLIB_REGISTER_NODE (bng_l2tp_spread_node) = {
+  .name = "bng-l2tp-spread",
+  .vector_size = sizeof (u32),
+  .format_trace = format_bng_l2tp_spread_trace,
+  .type = VLIB_NODE_TYPE_INTERNAL,
+  .n_errors = BNG_L2TP_SPREAD_N_ERROR,
+  .error_counters = bng_l2tp_spread_error_counters,
+};
+
+VLIB_REGISTER_NODE (bng_l2tp_spread_handoff_node) = {
+  .name = "bng-l2tp-spread-handoff",
+  .vector_size = sizeof (u32),
+  .sibling_of = "bng-l2tp-spread",
+  .type = VLIB_NODE_TYPE_INTERNAL,
+};
+
+VNET_FEATURE_INIT (bng_l2tp_spread_feature, static) = {
+  .arc_name = "device-input",
+  .node_name = "bng-l2tp-spread",
+  .runs_before = VNET_FEATURES ("ethernet-input"),
+};
+
+/* A port's calls on every worker but those its tunnels arrive on.
+ * With one worker, or when every worker is one of those, a call
+ * keeps its bucket's. */
+static void
+port_map (bng_l2tp_main_t *lm, bng_l2tp_port_t *p)
+{
+  u32 n = vlib_num_workers (), k = 0, n_free;
+  u16 free_threads[256];
+
+  for (u32 t = 1; t <= n && k < ARRAY_LEN (free_threads); t++)
+    if (!clib_bitmap_get (p->arrives_on, t))
+      free_threads[k++] = t;
+  n_free = k;
+  for (u32 i = 0; i < ARRAY_LEN (p->slot_thread); i++)
+    {
+      u32 bucket = i >> (BNG_L2TP_BUCKET_SHIFT - 8);
+      p->slot_thread[i] = bucket == 0 ? 0 :
+			  n_free      ? free_threads[i % n_free] :
+					lm->bucket_thread[bucket];
+    }
+}
+
+static void
+spread_port_one (bng_l2tp_main_t *lm, u32 sw_if_index, clib_bitmap_t *on)
+{
+  bng_l2tp_port_t *p = vec_elt_at_index (lm->ports, sw_if_index);
+
+  p->arrives_on = clib_bitmap_or (p->arrives_on, on);
+  port_map (lm, p);
+  if (p->spread)
+    return;
+  if (vnet_feature_enable_disable ("device-input", "bng-l2tp-spread",
+				   sw_if_index, 1, 0, 0))
+    return;
+  p->spread = 1;
+}
+
+/* The port's receive arc gains the node, or its map leaves out one more
+ * worker a tunnel arrives on: an aggregate's on each member, whose
+ * frames are received there. The arc and the map are the workers' to
+ * read, so the barrier is held; a port changes once a tunnel's path
+ * does, not per packet or session. A call whose bucket moves has the
+ * frames already queued behind its old worker overtaken for the length
+ * of that queue, once. */
+static void
+spread_port (bng_l2tp_main_t *lm, u32 sw_if_index, clib_bitmap_t *on)
+{
+  bond_if_t *bif = bond_get_bond_if_by_sw_if_index (sw_if_index);
+  u32 *member;
+
+  vlib_worker_thread_barrier_sync (lm->vlib_main);
+  if (bif)
+    {
+      vec_foreach (member, bif->members)
+	spread_port_one (lm, *member, on);
+      /* what bng-l2tp-input sees is the aggregate */
+      lm->ports[sw_if_index].arrives_on =
+	clib_bitmap_or (lm->ports[sw_if_index].arrives_on, on);
+      lm->ports[sw_if_index].spread = 1;
+    }
+  else
+    spread_port_one (lm, sw_if_index, on);
+  vlib_worker_thread_barrier_release (lm->vlib_main);
+  vlib_log_notice (lm->log_class,
+		   "%U: its card leaves an L2TP tunnel on one queue (thread "
+		   "%U); its calls are spread over the other workers at receive",
+		   format_vnet_sw_if_index_name, lm->vnet_main, sw_if_index,
+		   format_bitmap_list, lm->ports[sw_if_index].arrives_on);
+}
+
+/* Every interface has its entries before a frame of it is received. */
+static void
+spread_interface (bng_l2tp_main_t *lm, u32 sw_if_index)
+{
+  vec_validate (lm->ports, sw_if_index);
+  lm->ports[sw_if_index].port =
+    vnet_get_sup_sw_interface (lm->vnet_main, sw_if_index)->sw_if_index;
+  for (u32 t = 0; t < vec_len (lm->per_thread); t++)
+    {
+      vec_validate (lm->per_thread[t].off_worker, sw_if_index);
+      vec_validate (lm->per_thread[t].off_worker_was, sw_if_index);
+    }
+}
+
+static walk_rc_t
+spread_interface_walk (vnet_main_t *vnm, vnet_sw_interface_t *si, void *arg)
+{
+  spread_interface (&bng_l2tp_main, si->sw_if_index);
+  return WALK_CONTINUE;
+}
+
+/* At main loop entry, once the per thread data is there. */
+void
+bng_l2tp_spread_enter (void)
+{
+  bng_l2tp_main_t *lm = &bng_l2tp_main;
+  lm->fq_spread =
+    vlib_frame_queue_main_init (bng_l2tp_spread_handoff_node.index, 0);
+  vnet_sw_interface_walk (lm->vnet_main, spread_interface_walk, 0);
+}
+
+/* An index given again is another interface: its spread went with the
+ * interface that had it. */
+static clib_error_t *
+spread_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_add)
+{
+  bng_l2tp_main_t *lm = &bng_l2tp_main;
+
+  if (vec_len (lm->per_thread) == 0)
+    return 0;
+  vlib_worker_thread_barrier_sync (lm->vlib_main);
+  if (is_add)
+    spread_interface (lm, sw_if_index);
+  else if (sw_if_index < vec_len (lm->ports))
+    {
+      clib_bitmap_free (lm->ports[sw_if_index].arrives_on);
+      clib_memset (&lm->ports[sw_if_index], 0, sizeof (lm->ports[0]));
+    }
+  vlib_worker_thread_barrier_release (lm->vlib_main);
+  return 0;
+}
+
+VNET_SW_INTERFACE_ADD_DEL_FUNCTION (spread_interface_add_del);
+
+/* Calls a second handed off by bng-l2tp-input before a port gains the
+ * node: a card's rules take a moment to be made, and what arrives in it
+ * is not the port's way. */
+#define SPREAD_ON_PPS 1000
+
+/* Once a second, from the plugin's process. */
+void
+bng_l2tp_spread_tick (void)
+{
+  bng_l2tp_main_t *lm = &bng_l2tp_main;
+  u32 n_ports = 0;
+
+  for (u32 t = 0; t < vec_len (lm->per_thread); t++)
+    n_ports = clib_max (n_ports, vec_len (lm->per_thread[t].off_worker));
+  for (u32 i = 0; i < n_ports; i++)
+    {
+      clib_bitmap_t *on = 0;
+      for (u32 t = 0; t < vec_len (lm->per_thread); t++)
+	{
+	  bng_l2tp_per_thread_t *pt = lm->per_thread + t;
+	  u32 now;
+	  if (i >= vec_len (pt->off_worker))
+	    continue;
+	  now = clib_atomic_load_relax_n (&pt->off_worker[i]);
+	  if (now - pt->off_worker_was[i] >= SPREAD_ON_PPS)
+	    on = clib_bitmap_set (on, t, 1);
+	  pt->off_worker_was[i] = now;
+	}
+      if (on)
+	spread_port (lm, i, on);
+      clib_bitmap_free (on);
+    }
+}
+#endif

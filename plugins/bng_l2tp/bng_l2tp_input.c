@@ -441,14 +441,22 @@ bng_l2tp_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  /* A call's data is worked on its bucket's worker (bng_l2tp.h,
 	   * the affinity statement). A card that reads the bucket put the
 	   * packet there and this is not taken; from one that cannot, the
-	   * packet leaves before the lookup, so the worker a tunnel
-	   * arrives on pays the header and the hand-off and no more. */
+	   * packet leaves before the lookup, until the port's spread at
+	   * receive is on. */
 	  {
 	    u16 w0 = lm->bucket_thread[sid0 >> BNG_L2TP_BUCKET_SHIFT];
 	    if (PREDICT_FALSE (w0 != thread_index && w0 != 0))
 	      {
-		owner0 = w0;
-		goto handoff;
+		u32 port0 =
+		  lm->ports[vnet_buffer (b0)->sw_if_index[VLIB_RX]].port;
+		/* Spread at receive already (bng_l2tp_spread.c): it is
+		 * where the port's own map puts it. */
+		if (PREDICT_FALSE (!lm->ports[port0].spread))
+		  {
+		    lm->per_thread[thread_index].off_worker[port0]++;
+		    owner0 = w0;
+		    goto handoff;
+		  }
 	      }
 	  }
 
