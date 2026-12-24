@@ -16,7 +16,7 @@
  * session id, finds the session's owner in the session table (the
  * owner rides in the high half of the entry, so no session line is
  * read here) and hands the frame to it; bng-pppoe-spread-handoff
- * resumes the arc there. Every frame of a session takes the same path
+ * gives it to ethernet-input there. Every frame of a session takes the same path
  * to the same worker, so a session's frames stay in order.
  *
  * What is not a session's (another ethertype, a PPPoE frame of no
@@ -178,37 +178,44 @@ VLIB_REGISTER_NODE (bng_pppoe_spread_node) = {
   .error_counters = bng_pppoe_spread_error_counters,
 };
 
-/* The owner's end of the hand-off: the frame goes on along the arc it
- * was taken off, to ethernet-input. */
+/* The owner's end of the hand-off: to ethernet-input, and not along the
+ * arc the frame was taken off. Its place there is an index of the port's
+ * feature configuration, which any change of the port's features frees
+ * while the frame is in the ring, and bng_l2tp's spread comes onto a
+ * port and leaves it with subscribers up: a worker that resumed from an
+ * index so freed ends VPP. Nothing on the arc behind this node has a
+ * PPPoE session frame to work on. */
 VLIB_NODE_FN (bng_pppoe_spread_handoff_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
   u32 *from = vlib_frame_vector_args (frame);
   u32 n = frame->n_vectors;
-  vlib_buffer_t *bufs[VLIB_FRAME_SIZE];
-  u16 nexts[VLIB_FRAME_SIZE];
+  vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
 
+  /* The Ethernet header is on the core that received it. */
   vlib_get_buffers (vm, from, bufs, n);
   for (u32 i = 0; i < n; i++)
     {
-      if (PREDICT_TRUE (i + 2 < n))
-	vlib_prefetch_buffer_header (bufs[i + 2], LOAD);
-      vnet_feature_next_u16 (&nexts[i], bufs[i]);
+      vlib_prefetch_buffer_header (b[i], LOAD);
+      CLIB_PREFETCH (b[i]->data, CLIB_CACHE_LINE_BYTES, LOAD);
     }
-  vlib_buffer_enqueue_to_next (vm, node, from, nexts, n);
+  vlib_buffer_enqueue_to_single_next (vm, node, from, 0, n);
   return n;
 }
 
 VLIB_REGISTER_NODE (bng_pppoe_spread_handoff_node) = {
   .name = "bng-pppoe-spread-handoff",
   .vector_size = sizeof (u32),
-  .sibling_of = "bng-pppoe-spread",
   .type = VLIB_NODE_TYPE_INTERNAL,
+  .n_next_nodes = 1,
+  .next_nodes = { [0] = "ethernet-input" },
 };
 
 VNET_FEATURE_INIT (bng_pppoe_spread_feature, static) = {
   .arc_name = "device-input",
   .node_name = "bng-pppoe-spread",
+  /* Behind bond-input, which makes a member's frame the aggregate's. */
+  .runs_after = VNET_FEATURES ("bond-input"),
   .runs_before = VNET_FEATURES ("ethernet-input"),
 };
 

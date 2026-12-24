@@ -359,6 +359,36 @@ address_normalize (ip46_address_t *a, int is_ip6)
  * the addresses "static for the life of the tunnel", so a different
  * one names another tunnel whose id collided, and is refused.
  */
+/* A local address tunnels end at, given to the cards or taken back
+ * (bng_l2tp.h, the affinity statement). A tunnel's and a circuit's are
+ * each told: the plugins count an address's users. */
+static void
+card_address (const ip46_address_t *local, u8 is_ip6, u8 is_add)
+{
+  bng_l2tp_main_t *lm = &bng_l2tp_main;
+  bng_l2tp_local_t *l;
+
+  for (int i = 0; i < ARRAY_LEN (lm->card_address); i++)
+    if (lm->card_address[i])
+      lm->card_address[i](local, is_ip6, is_add);
+  /* The spread at receive reads the vector on the workers; every caller
+   * is a binapi handler or the CLI, under the barrier. */
+  vec_foreach (l, lm->locals)
+    if (ip46_address_is_equal (&l->address, local))
+      {
+	if (is_add)
+	  l->n_users++;
+	else if (--l->n_users == 0)
+	  vec_del1 (lm->locals, l - lm->locals);
+	return;
+      }
+  if (is_add)
+    {
+      bng_l2tp_local_t one = { .address = *local, .n_users = 1 };
+      vec_add1 (lm->locals, one);
+    }
+}
+
 int
 bng_l2tp_tunnel_add (const bng_l2tp_tunnel_args_t *a, u32 *tunnel_index)
 {
@@ -408,6 +438,7 @@ bng_l2tp_tunnel_add (const bng_l2tp_tunnel_args_t *a, u32 *tunnel_index)
   t->flags = a->is_ip6 ? BNG_L2TP_T_IP6 : 0;
   t->control_owner = control_owner (index);
   tunnel_set (t, a);
+  card_address (&local, a->is_ip6, 1);
 
   for (int c = 0; c < BNG_L2TP_TUNNEL_N_COUNTERS; c++)
     {
@@ -465,6 +496,7 @@ bng_l2tp_tunnel_del (u32 vrf_id, const ip46_address_t *local_in, u8 is_ip6,
   fib_entry_untrack (t->fib_entry_index, t->sibling);
   dpo_reset (&t->next_dpo);
   fib_node_deinit (&t->node);
+  card_address (&local, is_ip6, 0);
   pool_put (lm->tunnels, t);
   return 0;
 }
@@ -545,6 +577,7 @@ bng_l2tp_circuit_add (const bng_l2tp_circuit_args_t *a, u32 *circuit_index)
       c->fib_index = fib_index;
       c->is_ip6 = a->is_ip6;
       c->control_owner = control_owner (index);
+      card_address (&local, a->is_ip6, 1);
       for (int k = 0; k < BNG_L2TP_CIRCUIT_N_COUNTERS; k++)
 	{
 	  vlib_validate_simple_counter (&lm->circuit_counters[k], index);
@@ -589,6 +622,7 @@ bng_l2tp_circuit_del (u32 vrf_id, const ip46_address_t *local_in, u8 is_ip6)
   bng_l2tp_make_circuit_key (&kv, &local, fib_index, is_ip6);
   clib_bihash_add_del_24_8 (&lm->circuit_table, &kv, 0);
   vec_free (c->peers);
+  card_address (&local, is_ip6, 0);
   pool_put (lm->circuits, c);
   return 0;
 }
@@ -1269,6 +1303,9 @@ bng_l2tp_session_add (bng_l2tp_session_args_t *a, u32 *session_index)
   framed_store (index, a->bridged ? NULL : a->framed_routes);
   group_count (sess->group, 1);
   t->n_sessions++;
+  if (lm->card_call)
+    lm->card_call (&t->local, (t->flags & BNG_L2TP_T_IP6) != 0,
+		   a->local_session_id, 1);
 
   vec_validate_aligned (lm->echoes, index, CLIB_CACHE_LINE_BYTES);
   echo = &lm->echoes[index];
@@ -1338,6 +1375,9 @@ bng_l2tp_session_del (u32 tunnel_index, u16 local_session_id)
   if (sess->flags & BNG_L2TP_S_SCHED)
     bng_qos_sched_free_of (lm->qos, sess->scheduler);
   t->n_sessions--;
+  if (lm->card_call)
+    lm->card_call (&t->local, (t->flags & BNG_L2TP_T_IP6) != 0,
+		   local_session_id, 0);
   /* The slot no longer says "bridged": the bridge node tests the flag
    * of whatever index it is handed, and one that outlived its session
    * must fail there. */
@@ -1475,6 +1515,20 @@ bng_l2tp_main_loop_enter (vlib_main_t *vm)
   lm->fq_bridge =
     vlib_frame_queue_main_init (bng_l2tp_bridge_encap_node.index, 0);
   lm->fq_cp = vlib_frame_queue_main_init (bng_l2tp_cp_encap_node.index, 0);
+  for (u32 i = 1, n = vlib_num_workers (); n && i < BNG_L2TP_N_BUCKETS; i++)
+    lm->bucket_thread[i] = 1 + (i - 1) % n;
+  for (u32 i = 1 << (BNG_L2TP_BUCKET_SHIFT - 8), n = vlib_num_workers ();
+       n && i < ARRAY_LEN (lm->slot_thread); i++)
+    lm->slot_thread[i] = 1 + i % n;
+  bng_l2tp_spread_enter ();
+  lm->card_address[0] =
+    vlib_get_plugin_symbol ("dpdk_plugin.so", "dpdk_l2tp_spread_address");
+  lm->card_call =
+    vlib_get_plugin_symbol ("dpdk_plugin.so", "dpdk_l2tp_spread_call");
+  lm->card_offset =
+    vlib_get_plugin_symbol ("dpdk_plugin.so", "dpdk_l2tp_spread_offset");
+  lm->card_address[1] = vlib_get_plugin_symbol (
+    "af_packet_plugin.so", "af_packet_l2tp_spread_address");
   vlib_log_notice (lm->log_class,
 		   "ready: up to %u tunnels and %u sessions, qos %s, punt %s, "
 		   "lac bridge %s, srg %s",

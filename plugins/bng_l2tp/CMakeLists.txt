@@ -11,6 +11,7 @@ add_vpp_plugin(bng_l2tp
   bng_l2tp_bridge.c
   bng_l2tp_cp.c
   bng_l2tp_echo.c
+  bng_l2tp_spread.c
 
   # The packet path's node functions, one build per CPU variant with the
   # one that fits picked at startup, as VPP builds its own.
@@ -19,6 +20,7 @@ add_vpp_plugin(bng_l2tp
   bng_l2tp_encap.c
   bng_l2tp_bridge.c
   bng_l2tp_cp.c
+  bng_l2tp_spread.c
 
   API_FILES
   bng_l2tp.api

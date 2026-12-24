@@ -438,6 +438,40 @@ bng_l2tp_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  if (PREDICT_FALSE (flags0 & BNG_L2TP_F_T))
 	    goto control;
 
+	  /* A call's data is worked on its bucket's worker (bng_l2tp.h,
+	   * the affinity statement). A card that reads the bucket put the
+	   * packet there and this is not taken; from one that cannot, the
+	   * packet leaves before the lookup, until the port's spread at
+	   * receive is on. */
+	  {
+	    u16 w0 = lm->slot_thread[sid0 >> 8];
+	    if (PREDICT_FALSE (
+		  w0 != thread_index && w0 != 0 &&
+		  lm->bucket_thread[sid0 >> BNG_L2TP_BUCKET_SHIFT] !=
+		    thread_index))
+	      {
+		u32 port0 =
+		  lm->ports[vnet_buffer (b0)->sw_if_index[VLIB_RX]].port;
+		/* Spread at receive already (bng_l2tp_spread.c): it is
+		 * where the port's own map puts it. */
+		if (PREDICT_FALSE (!lm->ports[port0].spread))
+		  {
+		    /* The spread is turned on at once and not at the next
+		     * second: this is what a member of a group receives
+		     * when the calls move to it. */
+		    if (PREDICT_FALSE (
+			  ++lm->per_thread[thread_index].off_worker[port0] %
+			    BNG_L2TP_SPREAD_ON ==
+			  0))
+		      vlib_process_signal_event_mt (
+			vm, bng_l2tp_echo_process_node.index,
+			BNG_L2TP_ECHO_EVENT_SPREAD, 0);
+		    owner0 = w0;
+		    goto handoff;
+		  }
+	      }
+	  }
+
 	  bng_l2tp_make_key (&kv0, &local0, vnet_buffer (b0)->ip.fib_index,
 			     is_ip6, ids0[0], ids0[1]);
 	  if (PREDICT_FALSE (clib_bihash_search_inline_32_8 (&lm->table, &kv0) ||
