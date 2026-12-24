@@ -41,6 +41,15 @@ side), the outer VLAN's arming (access side). A frame none of them
 claims goes on to ethernet-input untouched, so one interface carries
 subscriber circuits beside wholesale lines.
 
+`bng-l2gw-input-handed` is the same work for a frame that another worker
+received. Some devices hash nothing in a line's frames and deliver a
+port's to one receive queue; the worker that polls it shares them out by
+MAC addresses and VLANs (dpdk-spread, core patch 0023), and a frame
+handed over is on no feature arc, so it comes here first. bng_l2gw tells
+the dpdk plugin when a port gets its first line or loses its last
+(`dpdk_spread_lines`). Without that plugin, or on a device that spreads
+the frames itself, this node never runs.
+
 A VXLAN tunnel reaches the node the same way: osvbng-vpp's vxlan patch
 starts the device-input arc on the tunnel's frames when a feature is
 enabled on it (patch 0009, `vxlan-device-input`).

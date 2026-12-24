@@ -61,6 +61,7 @@ typedef enum
 {
   BNG_L2GW_INPUT_NEXT_DROP,
   BNG_L2GW_INPUT_NEXT_OUTPUT,
+  BNG_L2GW_INPUT_NEXT_ETHERNET,
   BNG_L2GW_INPUT_N_NEXT,
 } bng_l2gw_input_next_t;
 
@@ -152,8 +153,12 @@ is_dhcp_to_server (u8 *l3, u16 type, u32 room)
   return 0;
 }
 
-VLIB_NODE_FN (bng_l2gw_input_node)
-(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+/* is_handed: the frame came from the worker that receives its port's
+ * lines and is on no feature arc, so one of no line goes to
+ * ethernet-input, which is what is left of the arc behind this node. */
+static_always_inline uword
+bng_l2gw_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
+		       vlib_frame_t *frame, int is_handed)
 {
   bng_l2gw_main_t *gm = &bng_l2gw_main;
   bng_l2gw_per_thread_t *pt = vec_elt_at_index (gm->per_thread,
@@ -186,7 +191,10 @@ VLIB_NODE_FN (bng_l2gw_input_node)
       if (PREDICT_FALSE (!is_tpid (type)))
 	{
 	  /* Untagged: no line or arming names an untagged tuple. */
-	  vnet_feature_next (&next0, b0);
+	  if (is_handed)
+	    next0 = BNG_L2GW_INPUT_NEXT_ETHERNET;
+	  else
+	    vnet_feature_next (&next0, b0);
 	  goto enqueue;
 	}
       outer = clib_net_to_host_u16 (*(u16 *) (e + 14)) & 0xfff;
@@ -208,7 +216,10 @@ VLIB_NODE_FN (bng_l2gw_input_node)
 	      kv.key = bng_l2gw_key (sw0, BNG_L2GW_KEY_ARM, outer, 0);
 	      if (clib_bihash_search_8_8 (&gm->table, &kv, &kv) < 0)
 		{
-		  vnet_feature_next (&next0, b0);
+		  if (is_handed)
+		    next0 = BNG_L2GW_INPUT_NEXT_ETHERNET;
+		  else
+		    vnet_feature_next (&next0, b0);
 		  goto enqueue;
 		}
 	      goto trigger;
@@ -323,6 +334,20 @@ VLIB_NODE_FN (bng_l2gw_input_node)
   return frame->n_vectors;
 }
 
+VLIB_NODE_FN (bng_l2gw_input_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  return bng_l2gw_input_inline (vm, node, frame, 0);
+}
+
+/* A line's frames shared out over the workers by dpdk-spread, where the
+ * port's device hashes none of them (osvbng #909). */
+VLIB_NODE_FN (bng_l2gw_input_handed_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  return bng_l2gw_input_inline (vm, node, frame, 1);
+}
+
 VLIB_REGISTER_NODE (bng_l2gw_input_node) = {
   .name = "bng-l2gw-input",
   .vector_size = sizeof (u32),
@@ -335,7 +360,18 @@ VLIB_REGISTER_NODE (bng_l2gw_input_node) = {
   .next_nodes = {
     [BNG_L2GW_INPUT_NEXT_DROP] = "error-drop",
     [BNG_L2GW_INPUT_NEXT_OUTPUT] = "interface-output",
+    [BNG_L2GW_INPUT_NEXT_ETHERNET] = "ethernet-input",
   },
+};
+
+VLIB_REGISTER_NODE (bng_l2gw_input_handed_node) = {
+  .name = "bng-l2gw-input-handed",
+  .vector_size = sizeof (u32),
+  .format_trace = format_bng_l2gw_input_trace,
+  .type = VLIB_NODE_TYPE_INTERNAL,
+  .n_errors = BNG_L2GW_INPUT_N_ERROR,
+  .error_counters = bng_l2gw_input_error_counters,
+  .sibling_of = "bng-l2gw-input",
 };
 
 VNET_FEATURE_INIT (bng_l2gw_input_feature, static) = {

@@ -58,10 +58,12 @@ bng_l2gw_use (u32 sw_if_index, int delta)
   u32 before = gm->users_by_sw_if_index[sw_if_index];
   u32 after = before + delta;
   gm->users_by_sw_if_index[sw_if_index] = after;
-  if (before == 0 && after > 0)
-    bng_l2gw_feature (sw_if_index, 1);
-  else if (before > 0 && after == 0)
-    bng_l2gw_feature (sw_if_index, 0);
+  if ((before == 0) == (after == 0))
+    return;
+  bng_l2gw_feature (sw_if_index, after > 0);
+  if (gm->device_lines)
+    gm->device_lines (sw_if_index, bng_l2gw_input_handed_node.index,
+		      after > 0);
 }
 
 static int
@@ -508,6 +510,8 @@ bng_l2gw_main_loop_enter (vlib_main_t *vm)
 		   "bng_punt is not loaded: an armed tuple's frames drop");
   n = vlib_get_node_by_name (vm, (u8 *) "interface-output");
   gm->interface_output_node_index = n->index;
+  gm->device_lines =
+    vlib_get_plugin_symbol ("dpdk_plugin.so", "dpdk_spread_lines");
   return 0;
 }
 

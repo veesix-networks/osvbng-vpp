@@ -1,0 +1,707 @@
+Problem: one worker receives every frame of a kind its device does not hash, whatever the worker count (osvbng #908, #909). An 82599 gives queue 0 all MPLS, all a layer 2 line carries, and IP behind two tags with another outer TPID than the one it is told; its virtual function IP behind any two tags as well; an af_packet port hashed the MAC addresses of MPLS, which from one core router are one pair. None has a flow rule for such a frame.
+Fix: af_packet's fanout program (patch 0022) steps over a stack of up to four labels (rfc3032 2.1) and hashes what is under it by the first nibble (rfc4928), or a pseudowire by its label. For a DPDK device a node ahead of ethernet-input, dpdk-spread, hands each frame to the worker its flow hashes to, over every worker but the one the frames arrive on: IP by addresses and ports, behind tags and under labels, and the rest by MAC addresses and VLANs on a port with layer 2 lines, whose frames go to bng-l2gw-input-handed there. A driver that marks what it hashed (marks_hashed: net_ixgbe, net_ixgbe_vf, net_iavf) has those frames left alone; for another only MPLS is handed over, and not where hashes_mpls says the device does it. PPPoE sessions and L2TP calls keep to bng-pppoe-spread and bng-l2tp-spread, which know their workers. The node is on a port only while it has MPLS, circuits of two tags the device does not read, or a line (dpdk_spread_lines, which bng_l2gw calls), and on each member of an aggregate. Measured, 128 flows of each kind, eight workers: every one on seven where it was on one, and what the device hashes untouched. An 82599 at 10G, label to IP: 9 Mpps through one worker before, 12.5 Mpps of 78 octet frames, the port's rate, held for 30 seconds with none lost.
+Upstream: not submitted yet.
+Upstream-Status: pending
+
+--- a/src/plugins/af_packet/af_packet.c
++++ b/src/plugins/af_packet/af_packet.c
+@@ -623,7 +623,7 @@
+  * own choice for one is a hash of what its flow dissector finds: every
+  * call of an L2TP tunnel is one flow to it. The group runs this program
+  * instead. It hashes the addresses and ports of IPv4 and IPv6 behind up
+- * to two tags, and the MAC addresses of any other frame, so a
++ * to two tags and a stack of up to four MPLS labels, and the MAC addresses of any other frame, so a
+  * subscriber's PPPoE session or a layer 2 line keeps to one queue and
+  * its order. A data message for an address L2TP tunnels end at goes by
+  * the top octet of its session id, to the queue that the call's worker
+@@ -651,6 +651,12 @@
+ {
+   AP_LABEL_TYPED,
+   AP_LABEL_NOT_IP4,
++  AP_LABEL_NOT_IP6,
++  AP_LABEL_STACK_1, /* the bottom of an MPLS stack, by its depth */
++  AP_LABEL_STACK_2,
++  AP_LABEL_STACK_3,
++  AP_LABEL_STACK_4,
++  AP_LABEL_UNDER_STACK,
+   AP_LABEL_HASH4,
+   AP_LABEL_HASH6,
+   AP_LABEL_LOCAL4,
+@@ -800,7 +806,7 @@
+   ap_goto (&p, AP_LABEL_IDS);
+ 
+   ap_here (&p, AP_LABEL_NOT_IP4);
+-  ap_unless (&p, BPF_JEQ, ETHERNET_TYPE_IP6, AP_LABEL_MACS);
++  ap_unless (&p, BPF_JEQ, ETHERNET_TYPE_IP6, AP_LABEL_NOT_IP6);
+   ap_load (&p, BPF_B, 20);
+   ap_unless (&p, BPF_JEQ, IP_PROTOCOL_UDP, AP_LABEL_HASH6);
+   ap_load (&p, BPF_H, 56);
+@@ -853,6 +859,37 @@
+     }
+   ap_goto (&p, AP_LABEL_MACS);
+ 
++  /* MPLS, rfc3032 2.1: four octets an entry, the bottom of stack bit the
++   * low one of the third. The entries are then more tags to the hashes
++   * below, and the packet's first nibble says what it is (rfc4928). */
++  ap_here (&p, AP_LABEL_NOT_IP6);
++  ap_unless (&p, BPF_JEQ, ETHERNET_TYPE_MPLS, AP_LABEL_MACS);
++  for (u32 depth = 0; depth < 4; depth++)
++    {
++      ap_load (&p, BPF_B, 14 + 4 * depth + 2);
++      ap_if (&p, BPF_JSET, 1, AP_LABEL_STACK_1 + depth);
++    }
++  ap_goto (&p, AP_LABEL_MACS);
++  for (u32 depth = 0; depth < 4; depth++)
++    {
++      ap_here (&p, AP_LABEL_STACK_1 + depth);
++      ap_op (&p, BPF_LD | BPF_W | BPF_MEM, AP_M_TAGS);
++      ap_op (&p, BPF_ALU | BPF_ADD | BPF_K, 4 * (depth + 1));
++      ap_goto (&p, AP_LABEL_UNDER_STACK);
++    }
++  ap_here (&p, AP_LABEL_UNDER_STACK);
++  ap_op (&p, BPF_ST, AP_M_TAGS);
++  ap_op (&p, BPF_MISC | BPF_TAX, 0);
++  ap_load (&p, BPF_B, 14);
++  ap_op (&p, BPF_ALU | BPF_RSH | BPF_K, 4);
++  ap_if (&p, BPF_JEQ, 4, AP_LABEL_HASH4);
++  ap_if (&p, BPF_JEQ, 6, AP_LABEL_HASH6);
++  /* a pseudowire: its own label, the last entry, less its TTL */
++  ap_load (&p, BPF_W, 10);
++  ap_op (&p, BPF_ALU | BPF_RSH | BPF_K, 12);
++  ap_op (&p, BPF_ST, AP_M_HASH);
++  ap_goto (&p, AP_LABEL_MIX);
++
+   /* the addresses, and the ports of a packet that is no fragment */
+   ap_here (&p, AP_LABEL_HASH4);
+   ap_op (&p, BPF_LD | BPF_W | BPF_IMM, 0);
+--- a/src/plugins/dpdk/CMakeLists.txt
++++ b/src/plugins/dpdk/CMakeLists.txt
+@@ -138,12 +138,14 @@
+   device/flow.c
+   device/format.c
+   device/init.c
++  device/spread.c
+   device/node.c
+   ${DPDK_CRYPTODEV_SOURCE}
+ 
+   MULTIARCH_SOURCES
+   buffer.c
+   device/device.c
++  device/spread.c
+   device/node.c
+ 
+   INSTALL_HEADERS
+--- a/src/plugins/dpdk/device/common.c
++++ b/src/plugins/dpdk/device/common.c
+@@ -1639,6 +1639,7 @@
+ 
+   dpdk_device_spread (xd);
+   dpdk_device_double_vlan (xd, 1);
++  dpdk_spread_update ();
+   xd->l2tp_generation++;
+   if (xd->driver && xd->driver->l2tp_spread == DPDK_L2TP_SPREAD_EXACT)
+     dpdk_l2tp_call_flows_add (xd);
+--- a/src/plugins/dpdk/device/device.c
++++ b/src/plugins/dpdk/device/device.c
+@@ -73,6 +73,8 @@
+     {
+       vec_reset_length (xd->default_mac_address);
+       vec_add (xd->default_mac_address, address, sizeof (mac_address_t));
++      /* A port that leaves an aggregate gets its own address back. */
++      dpdk_spread_update ();
+       return NULL;
+     }
+ }
+@@ -558,6 +560,7 @@
+   int r, vlan_offload;
+   u32 prev_subifs = xd->num_subifs;
+   u16 vlan_id = t->sub.eth.outer_vlan_id;
++  u16 *counted = 0;
+   clib_error_t *err = 0;
+ 
+   if (is_add)
+@@ -565,7 +568,7 @@
+   else if (xd->num_subifs)
+     xd->num_subifs--;
+ 
+-  if (xd->driver->double_vlan_for_rss ||
++  if (xd->driver->marks_hashed || xd->driver->double_vlan_for_rss ||
+       xd->driver->l2tp_spread == DPDK_L2TP_SPREAD_RAW)
+     {
+       u16 *n = 0;
+@@ -577,14 +580,17 @@
+       if (n && (is_add || *n))
+ 	{
+ 	  *n += is_add ? 1 : -1;
++	  counted = is_add ? n : 0;
+ 	  if (xd->driver->double_vlan_for_rss)
+ 	    dpdk_device_double_vlan (xd, 0);
+-	  else if (t->sub.eth.flags.two_tags && *n == (is_add ? 1 : 0))
++	  else if (xd->driver->l2tp_spread == DPDK_L2TP_SPREAD_RAW &&
++		   t->sub.eth.flags.two_tags && *n == (is_add ? 1 : 0))
+ 	    /* the tag stack its L2TP rules read may be another now */
+ 	    dpdk_l2tp_spread_again ();
+ 	}
+     }
+ 
++
+   /* currently we program VLANS only for IXGBE VF */
+   if (xd->driver->program_vlans == 0)
+     goto done;
+@@ -672,6 +678,12 @@
+   else
+     xd->flags &= ~DPDK_DEVICE_FLAG_HAVE_SUBIF;
+ 
++  /* A refused add is not followed by a delete. An aggregate tells a
++   * member that joins of its sub-interfaces, so this is its event too. */
++  if (err && counted)
++    *counted -= 1;
++  dpdk_spread_update ();
++
+   return err;
+ }
+ 
+--- a/src/plugins/dpdk/device/init.c
++++ b/src/plugins/dpdk/device/init.c
+@@ -129,6 +129,8 @@
+ 	rte_eth_promiscuous_disable (xd->port_id);
+     }
+ 
++  /* A port that joins an aggregate is given the aggregate's flags. */
++  dpdk_spread_update ();
+   return old;
+ }
+ 
+--- a/src/plugins/dpdk/device/dpdk.h
++++ b/src/plugins/dpdk/device/dpdk.h
+@@ -134,6 +134,13 @@
+    * L2TP tunnel, which it otherwise delivers to one queue (common.c,
+    * dpdk_device_spread_l2tp). 0, it is not told. */
+   u32 l2tp_spread : 2;
++  /* The device hashes the packet under MPLS labels; without this one
++   * worker receives a port's MPLS and shares it out (spread.c). */
++  u32 hashes_mpls : 1;
++  /* The driver marks each frame the device hashed, and the device leaves
++   * kinds of frame unhashed that no rule spreads: a worker shares those
++   * without the mark out, on a port that has them (spread.c). */
++  u32 marks_hashed : 1;
+   /* The device finds the IP header behind two tags, and so hashes such
+    * frames, only in its double VLAN mode, and for one outer TPID at a
+    * time. The mode follows the port's sub-interfaces. */
+@@ -258,6 +265,8 @@
+   u32 l2tp_sid_offset;
+   struct rte_flow **l2tp_call_flows;
+   u32 n_l2tp_call_flows;
++  /* dpdk-spread is on the receive arc */
++  u8 spread_on;
+ 
+   /* set by the PMD's RTE_ETH_EVENT_INTR_RESET (an interrupt thread),
+    * taken by dpdk-process, which restarts the port */
+@@ -451,6 +460,7 @@
+ void dpdk_device_stop (dpdk_device_t * xd);
+ void dpdk_device_double_vlan (dpdk_device_t *xd, int force);
+ void dpdk_l2tp_spread_again (void);
++void dpdk_spread_update (void);
+ int dpdk_port_state_callback (dpdk_portid_t port_id,
+ 			      enum rte_eth_event_type type,
+ 			      void *param, void *ret_param);
+--- a/src/plugins/dpdk/device/driver.c
++++ b/src/plugins/dpdk/device/driver.c
+@@ -33,6 +33,7 @@
+     .enable_rxq_int = 1,
+     .l2tp_spread = DPDK_L2TP_SPREAD_EXACT,
+     .double_vlan_for_rss = 1,
++    .marks_hashed = 1,
+     .double_vlan_dot1ad_hides_one_tag = 1,
+     .supported_flow_actions = DPDK_VNET_FLOW_SUPPORTED_ACTIONS,
+     .use_intel_phdr_cksum = 1,
+@@ -42,6 +43,7 @@
+     .enable_rxq_int = 1,
+     .l2_spread = DPDK_L2_SPREAD_RSS_ETH,
+     .l2tp_spread = DPDK_L2TP_SPREAD_RAW,
++    .hashes_mpls = 1,
+     .supported_flow_actions = DPDK_VNET_FLOW_SUPPORTED_ACTIONS,
+     .use_intel_phdr_cksum = 1,
+     .int_unmaskable = 1,
+@@ -54,6 +56,7 @@
+   {
+     .drivers =
+       DPDK_DRIVERS ({ "net_iavf", "Intel iAVF" }, { "net_i40e_vf", "Intel X710/XL710 Family VF" }),
++    .marks_hashed = 1,
+     .interface_name_prefix = "VirtualFunctionEthernet",
+     .supported_flow_actions = DPDK_VNET_FLOW_SUPPORTED_ACTIONS,
+     .use_intel_phdr_cksum = 1,
+@@ -67,6 +70,7 @@
+   },
+   {
+     .drivers = DPDK_DRIVERS ({ "net_ixgbe_vf", "Intel 82599 VF" }),
++    .marks_hashed = 1,
+     .interface_name_prefix = "VirtualFunctionEthernet",
+     .use_intel_phdr_cksum = 1,
+     .program_vlans = 1,
+@@ -101,6 +105,7 @@
+     .drivers = DPDK_DRIVERS ({ "mlx5_pci", "Mellanox ConnectX-4/5/6 Family" }),
+     .l2_spread = DPDK_L2_SPREAD_MAC_RULES,
+     .l2tp_spread = DPDK_L2TP_SPREAD_VNI,
++    .hashes_mpls = 1,
+     .supported_flow_actions = DPDK_VNET_FLOW_SUPPORTED_ACTIONS,
+   },
+   {
+--- /dev/null
++++ b/src/plugins/dpdk/device/spread.c
+@@ -0,0 +1,455 @@
++/*
++ * Copyright (c) 2026 The osvbng Authors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/*
++ * What a device does not hash, over the workers (osvbng #908, #909). An
++ * 82599 finds no IP header behind an MPLS label or two tags of a kind it
++ * was not told of, and nothing it hashes in a layer 2 line's frames; a
++ * virtual function finds none behind any two tags. It delivers every such
++ * frame of a port to one receive queue, and has no rule for one either.
++ *
++ * dpdk-spread is a feature of the port's receive arc, ahead of
++ * ethernet-input. A frame the device hashed says so, and goes on
++ * untouched. For any other the node hands it to the worker its flow
++ * hashes to, in order: by the addresses and ports of IP, behind tags and
++ * under labels, and on a port with layer 2 lines by the MAC addresses and
++ * VLANs of the rest. The worker the frames arrive on is given none of
++ * them, with three workers or more, so a flow that grows does not take
++ * the clocks the others are shared out with.
++ *
++ * PPPoE sessions and the calls of an L2TP tunnel have a worker of their
++ * own, which bng-pppoe-spread and bng-l2tp-spread know, ahead of this
++ * node: it leaves them, but for PPPoE on a port with lines, where a line
++ * may carry it. There a session of the box's own arrives at its worker
++ * by one more hand-off, as it does behind a device that spreads by MAC.
++ *
++ * The node is on a port while it carries something the device leaves:
++ * MPLS on it or on a sub-interface, circuits of two tags the device does
++ * not read, a layer 2 line; an aggregate's, on each member. That is
++ * decided when one of them comes or goes, a device starts, and a port
++ * joins an aggregate or leaves it; nothing polls.
++ */
++
++#include <vlib/vlib.h>
++#include <vnet/vnet.h>
++#include <vnet/ethernet/ethernet.h>
++#include <vnet/feature/feature.h>
++#include <vnet/bonding/node.h>
++#include <vnet/mpls/mpls.h>
++#include <vnet/mpls/packet.h>
++#include <vnet/ip/ip.h>
++#include <dpdk/buffer.h>
++#include <dpdk/device/dpdk.h>
++#include <dpdk/device/dpdk_priv.h>
++
++#define foreach_dpdk_spread_error                                        \
++  _ (SPREAD, spread, INFO, "frames handed to their flow's worker")       \
++  _ (CONGESTION, congestion, ERROR,                                           \
++     "frames dropped, the worker's frame queue is full")
++
++typedef enum
++{
++#define _(sym, name, sev, str) DPDK_SPREAD_ERROR_##sym,
++  foreach_dpdk_spread_error
++#undef _
++    DPDK_SPREAD_N_ERROR,
++} dpdk_spread_error_t;
++
++typedef struct
++{
++  u32 fq_index;
++  /* enabled MPLS interfaces, by the port they are on; main thread */
++  u32 *n_mpls_by_port;
++  /* by port, the next of dpdk-spread-handoff that takes the frames of its
++   * lines, 0 for a port without; written behind the barrier */
++  u16 *lines_next_by_port;
++  /* by DPDK port, what the node may hand out there: DPDK_SPREAD_F_* */
++  u8 flags_by_port_id[RTE_MAX_ETHPORTS];
++} dpdk_spread_main_t;
++
++extern dpdk_spread_main_t dpdk_spread_main;
++extern vlib_node_registration_t dpdk_spread_node;
++extern vlib_node_registration_t dpdk_spread_handoff_node;
++
++typedef struct
++{
++  u32 hash;
++  u16 thread;
++} dpdk_spread_trace_t;
++
++/* the device marks the frames it hashed: any without the mark is ours */
++#define DPDK_SPREAD_F_MARKS 1
++/* the port has layer 2 lines */
++#define DPDK_SPREAD_F_LINES 2
++
++/* L2TP, whose calls bng_l2tp gives their workers */
++#define DPDK_SPREAD_L2TP_PORT 1701
++
++/* MurmurHash3's 64 bit finalizer: addresses that differ in a few low bits
++ * have to differ in the high ones, which choose the worker. Never 0. */
++static_always_inline u32
++flow_mix (u64 h)
++{
++  h = (h ^ (h >> 33)) * 0xff51afd7ed558ccdULL;
++  h = (h ^ (h >> 33)) * 0xc4ceb9fe1a85ec53ULL;
++  return (u32) (h >> 32) | 1;
++}
++
++/* The flow of the IP packet at l, 0 for one that is cut short, is not of
++ * the version, or is L2TP outside labels. */
++static_always_inline u32
++ip_flow_hash (const u8 *l, const u8 *end, int is_ip6, int leave_l2tp)
++{
++  const u16 l2tp = clib_host_to_net_u16 (DPDK_SPREAD_L2TP_PORT);
++  const udp_header_t *l4;
++  u64 h = 0;
++  u8 proto;
++
++  if (!is_ip6)
++    {
++      const ip4_header_t *ip = (const ip4_header_t *) l;
++      if (l + sizeof (*ip) + 4 > end || (l[0] >> 4) != 4)
++	return 0;
++      proto = ip->protocol;
++      h = clib_mem_unaligned (&ip->address_pair, u64) ^ proto;
++      if (ip->ip_version_and_header_length != 0x45 || ip4_is_fragment (ip))
++	return flow_mix (h);
++      l4 = (const udp_header_t *) (ip + 1);
++    }
++  else
++    {
++      const ip6_header_t *ip = (const ip6_header_t *) l;
++      if (l + sizeof (*ip) + 4 > end || (l[0] >> 4) != 6)
++	return 0;
++      proto = ip->protocol;
++      for (int i = 0; i < 4; i++)
++	h = rotate_left (h, 13) ^
++	    clib_mem_unaligned (&ip->src_address.as_u64[0] + i, u64);
++      h ^= proto;
++      l4 = (const udp_header_t *) (ip + 1);
++    }
++  if (proto == IP_PROTOCOL_UDP && leave_l2tp &&
++      PREDICT_FALSE (l4->dst_port == l2tp))
++    return 0;
++  if (proto == IP_PROTOCOL_TCP || proto == IP_PROTOCOL_UDP)
++    h ^= (u64) clib_mem_unaligned (l4, u32) << 16;
++  return flow_mix (h);
++}
++
++/* The flow of a frame the device did not hash, 0 for one to leave where
++ * it is. */
++static_always_inline u32
++frame_flow_hash (const u8 *d, u32 len, u8 flags)
++{
++  const u8 *end = d + len, *l;
++  const u16 *type = &((const ethernet_header_t *) d)->type;
++  u64 vlans = 0;
++  u32 hash;
++  int is_ip6;
++
++  if (PREDICT_FALSE (d + sizeof (ethernet_header_t) + 8 > end))
++    return 0;
++  for (int tags = 0; tags < 2; tags++)
++    {
++      if (*type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN) &&
++	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_DOT1AD) &&
++	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN_9100))
++	break;
++      /* the priority of a flow's frames may differ */
++      vlans = vlans << 16 | (type[1] & clib_host_to_net_u16 (0xfff));
++      type += 2;
++    }
++  l = (const u8 *) (type + 1);
++
++  if (*type == clib_host_to_net_u16 (ETHERNET_TYPE_MPLS))
++    {
++      for (int depth = 0;; l += 4, depth++)
++	{
++	  if (PREDICT_FALSE (l + 4 > end || depth == 8))
++	    return 0;
++	  /* rfc3032 2.1: the bottom of stack bit */
++	  if (l[2] & 1)
++	    break;
++	}
++      if (PREDICT_FALSE (l + 5 > end))
++	return 0;
++      /* rfc4928: the first nibble under the stack says IPv4 or IPv6; a
++       * pseudowire goes by its label */
++      hash = (l[4] >> 4) == 4 ? ip_flow_hash (l + 4, end, 0, 0) :
++	     (l[4] >> 4) == 6 ? ip_flow_hash (l + 4, end, 1, 0) :
++				0;
++      return hash ? hash :
++		    flow_mix (clib_net_to_host_u32 (
++				clib_mem_unaligned (l, u32)) >>
++			      12);
++    }
++  if (!(flags & DPDK_SPREAD_F_MARKS))
++    return 0;
++  is_ip6 = *type == clib_host_to_net_u16 (ETHERNET_TYPE_IP6);
++  if (is_ip6 || *type == clib_host_to_net_u16 (ETHERNET_TYPE_IP4))
++    return ip_flow_hash (l, end, is_ip6, 1);
++  if (!(flags & DPDK_SPREAD_F_LINES))
++    return 0;
++  return flow_mix (clib_mem_unaligned (d, u64) ^
++		   rotate_left ((u64) clib_mem_unaligned (d + 8, u32), 29) ^
++		   vlans << 16);
++}
++
++VLIB_NODE_FN (dpdk_spread_node)
++(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
++{
++  dpdk_spread_main_t *mm = &dpdk_spread_main;
++  const u64 hashed = RTE_MBUF_F_RX_RSS_HASH | RTE_MBUF_F_RX_FDIR;
++  u32 self = vm->thread_index, n_workers = vlib_num_workers ();
++  int spare = n_workers >= 3;
++  u32 *from = vlib_frame_vector_args (frame), n_left = frame->n_vectors;
++  vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
++  u32 stay[VLIB_FRAME_SIZE], go[VLIB_FRAME_SIZE], n_stay = 0, n_go = 0;
++  u16 nexts[VLIB_FRAME_SIZE], threads[VLIB_FRAME_SIZE];
++
++  vlib_get_buffers (vm, from, bufs, n_left);
++  for (; n_left > 0; from++, b++, n_left--)
++    {
++      struct rte_mbuf *mb = rte_mbuf_from_vlib_buffer (b[0]);
++      u32 hash = 0, t;
++      u8 flags;
++
++      if (PREDICT_TRUE (n_left >= 5))
++	{
++	  vlib_prefetch_buffer_header (b[4], LOAD);
++	  CLIB_PREFETCH (rte_mbuf_from_vlib_buffer (b[4]),
++			 CLIB_CACHE_LINE_BYTES, LOAD);
++	  CLIB_PREFETCH (b[4]->data, 2 * CLIB_CACHE_LINE_BYTES, LOAD);
++	}
++      flags = mm->flags_by_port_id[mb->port];
++      if (!(flags & DPDK_SPREAD_F_MARKS) || !(mb->ol_flags & hashed))
++	hash = frame_flow_hash (vlib_buffer_get_current (b[0]),
++				b[0]->current_length, flags);
++      if (hash)
++	{
++	  /* over every worker but this one, or over all */
++	  t = 1 + (u32) (((u64) hash * (n_workers - spare)) >> 32);
++	  t += spare && t >= self;
++	  if (PREDICT_FALSE (b[0]->flags & VLIB_BUFFER_IS_TRACED))
++	    {
++	      dpdk_spread_trace_t *tr =
++		vlib_add_trace (vm, node, b[0], sizeof (*tr));
++	      tr->hash = hash;
++	      tr->thread = t;
++	    }
++	  if (t != self)
++	    {
++	      threads[n_go] = t;
++	      go[n_go++] = from[0];
++	      continue;
++	    }
++	}
++      vnet_feature_next_u16 (&nexts[n_stay], b[0]);
++      stay[n_stay++] = from[0];
++    }
++  if (n_stay)
++    vlib_buffer_enqueue_to_next (vm, node, stay, nexts, n_stay);
++  if (n_go)
++    {
++      u32 n = vlib_buffer_enqueue_to_thread (vm, node, mm->fq_index, go,
++					     threads, n_go, 1);
++      vlib_node_increment_counter (vm, node->node_index,
++				   DPDK_SPREAD_ERROR_SPREAD, n);
++      if (PREDICT_FALSE (n < n_go))
++	vlib_node_increment_counter (vm, node->node_index,
++				     DPDK_SPREAD_ERROR_CONGESTION,
++				     n_go - n);
++    }
++  return frame->n_vectors;
++}
++
++/* The flow's worker's end: to ethernet-input and not back along the
++ * receive arc, whose configuration a change of the port's features frees
++ * while the frame is in the ring. On a port with lines to the node that
++ * finds a frame its line first, which that arc would have been. */
++VLIB_NODE_FN (dpdk_spread_handoff_node)
++(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
++{
++  dpdk_spread_main_t *mm = &dpdk_spread_main;
++  u32 *from = vlib_frame_vector_args (frame), n = frame->n_vectors;
++  vlib_buffer_t *bufs[VLIB_FRAME_SIZE];
++  u16 nexts[VLIB_FRAME_SIZE];
++
++  vlib_get_buffers (vm, from, bufs, n);
++  for (u32 i = 0; i < n; i++)
++    {
++      vlib_prefetch_buffer_header (bufs[i], LOAD);
++      CLIB_PREFETCH (bufs[i]->data, CLIB_CACHE_LINE_BYTES, LOAD);
++    }
++  if (PREDICT_TRUE (vec_len (mm->lines_next_by_port) == 0))
++    {
++      vlib_buffer_enqueue_to_single_next (vm, node, from, 0, n);
++      return n;
++    }
++  for (u32 i = 0; i < n; i++)
++    {
++      u32 port = vnet_buffer (bufs[i])->sw_if_index[VLIB_RX];
++      nexts[i] = port < vec_len (mm->lines_next_by_port) ?
++		   mm->lines_next_by_port[port] :
++		   0;
++    }
++  vlib_buffer_enqueue_to_next (vm, node, from, nexts, n);
++  return n;
++}
++
++#ifndef CLIB_MARCH_VARIANT
++dpdk_spread_main_t dpdk_spread_main;
++
++static u8 *
++format_dpdk_spread_trace (u8 *s, va_list *args)
++{
++  CLIB_UNUSED (vlib_main_t * vm) = va_arg (*args, vlib_main_t *);
++  CLIB_UNUSED (vlib_node_t * node) = va_arg (*args, vlib_node_t *);
++  dpdk_spread_trace_t *t = va_arg (*args, dpdk_spread_trace_t *);
++  return format (s, "spread hash 0x%x to thread %u", t->hash, t->thread);
++}
++
++static vlib_error_desc_t dpdk_spread_error_counters[] = {
++#define _(sym, name, sev, str) { #name, str, VL_COUNTER_SEVERITY_##sev },
++  foreach_dpdk_spread_error
++#undef _
++};
++
++VLIB_REGISTER_NODE (dpdk_spread_node) = {
++  .name = "dpdk-spread",
++  .vector_size = sizeof (u32),
++  .format_trace = format_dpdk_spread_trace,
++  .type = VLIB_NODE_TYPE_INTERNAL,
++  .n_errors = DPDK_SPREAD_N_ERROR,
++  .error_counters = dpdk_spread_error_counters,
++};
++
++VLIB_REGISTER_NODE (dpdk_spread_handoff_node) = {
++  .name = "dpdk-spread-handoff",
++  .vector_size = sizeof (u32),
++  .type = VLIB_NODE_TYPE_INTERNAL,
++  .n_next_nodes = 1,
++  .next_nodes = { [0] = "ethernet-input" },
++};
++
++VNET_FEATURE_INIT (dpdk_spread_feature, static) = {
++  .arc_name = "device-input",
++  .node_name = "dpdk-spread",
++  /* bond-input makes a member's frame the aggregate's; the two others
++   * give a session or a call the worker that has it */
++  .runs_after =
++    VNET_FEATURES ("bond-input", "bng-l2tp-spread", "bng-pppoe-spread"),
++  .runs_before = VNET_FEATURES ("bng-l2gw-input", "ethernet-input"),
++};
++
++/* Whether the port has circuits of two tags whose IP header the device
++ * does not find: any on a virtual function, and on an 82599 those with
++ * another outer TPID than its double VLAN mode was told. */
++static int
++dpdk_spread_tags (dpdk_device_t *xd)
++{
++  return (xd->n_two_tag_subifs[0] &&
++	  xd->double_vlan_tpid != ETHERNET_TYPE_VLAN) ||
++	 (xd->n_two_tag_subifs[1] &&
++	  xd->double_vlan_tpid != ETHERNET_TYPE_DOT1AD);
++}
++
++/* The node on each device that needs it and on no other. */
++void
++dpdk_spread_update (void)
++{
++  dpdk_spread_main_t *mm = &dpdk_spread_main;
++  vlib_main_t *vm = vlib_get_main ();
++  dpdk_device_t *xd;
++
++  if (vlib_num_workers () < 2)
++    return;
++  vec_foreach (xd, dpdk_main.devices)
++    {
++      member_if_t *mif = bond_get_member_by_sw_if_index (xd->sw_if_index);
++      u32 port = mif ? bond_get_bond_if_by_dev_instance (mif->bif_dev_instance)
++			 ->sw_if_index :
++		       xd->sw_if_index;
++      int marks = xd->driver && xd->driver->marks_hashed;
++      int mpls = port < vec_len (mm->n_mpls_by_port) &&
++		 mm->n_mpls_by_port[port] > 0 &&
++		 !(xd->driver && xd->driver->hashes_mpls);
++      int tags = marks && dpdk_spread_tags (xd);
++      int lines = marks && port < vec_len (mm->lines_next_by_port) &&
++		  mm->lines_next_by_port[port] != 0;
++      int want = xd->conf.n_rx_queues > 1 && (mpls || tags || lines);
++      u8 flags = !want ? 0 :
++			 (marks ? DPDK_SPREAD_F_MARKS : 0) |
++			   (lines ? DPDK_SPREAD_F_LINES : 0);
++
++      if (want == xd->spread_on && flags == mm->flags_by_port_id[xd->port_id])
++	continue;
++      vlib_worker_thread_barrier_sync (vm);
++      mm->flags_by_port_id[xd->port_id] = flags;
++      if (want != xd->spread_on &&
++	  vnet_feature_enable_disable ("device-input", "dpdk-spread",
++				       xd->sw_if_index, want, 0, 0) == 0)
++	xd->spread_on = want;
++      vlib_worker_thread_barrier_release (vm);
++      if (!want)
++	dpdk_log_notice ("[%u] nothing is left to spread at receive",
++			 xd->port_id);
++      else
++	dpdk_log_notice ("[%u] the device does not hash%s%s%s: the workers "
++			 "share it out at receive",
++			 xd->port_id, mpls ? " MPLS" : "",
++			 tags ? " its circuits of two tags" : "",
++			 lines ? " its layer 2 lines" : "");
++    }
++}
++
++/* A port that has layer 2 lines, or has none any more, from bng_l2gw on
++ * the main thread: their frames go to node_index on their worker. */
++__clib_export void
++dpdk_spread_lines (u32 sw_if_index, u32 node_index, int is_on)
++{
++  dpdk_spread_main_t *mm = &dpdk_spread_main;
++  vlib_main_t *vm = vlib_get_main ();
++  u32 next =
++    is_on ? vlib_node_add_next (vm, dpdk_spread_handoff_node.index, node_index) :
++	    0;
++
++  vlib_worker_thread_barrier_sync (vm);
++  vec_validate (mm->lines_next_by_port, sw_if_index);
++  mm->lines_next_by_port[sw_if_index] = next;
++  vlib_worker_thread_barrier_release (vm);
++  dpdk_spread_update ();
++}
++
++static void
++dpdk_mpls_state_change (mpls_main_t *mpls, uword opaque, u32 sw_if_index,
++			u32 is_enable)
++{
++  dpdk_spread_main_t *mm = &dpdk_spread_main;
++  u32 port =
++    vnet_get_sup_sw_interface (vnet_get_main (), sw_if_index)->sw_if_index;
++
++  vec_validate (mm->n_mpls_by_port, port);
++  if (is_enable)
++    mm->n_mpls_by_port[port]++;
++  else if (mm->n_mpls_by_port[port])
++    mm->n_mpls_by_port[port]--;
++  dpdk_spread_update ();
++}
++
++static clib_error_t *
++dpdk_spread_enter (vlib_main_t *vm)
++{
++  /* 64 elements for each worker that may write a ring, as the other
++   * nodes that spread at receive have it */
++  dpdk_spread_main.fq_index = vlib_frame_queue_main_init (
++    dpdk_spread_handoff_node.index,
++    clib_min (1024, max_pow2 (64 * clib_max (1, vlib_num_workers ()))));
++  mpls_interface_state_change_add_callback (dpdk_mpls_state_change, 0);
++  return 0;
++}
++
++VLIB_MAIN_LOOP_ENTER_FUNCTION (dpdk_spread_enter);
++#endif

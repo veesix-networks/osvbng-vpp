@@ -132,6 +132,11 @@ typedef struct
   /* How many lines and armings name each interface: the feature is on
    * while it is above zero. Main thread only. */
   u32 *users_by_sw_if_index;
+
+  /* dpdk_plugin's dpdk_spread_lines, 0 without it: told of the ports
+   * with lines, since some devices deliver all their frames to one
+   * receive queue and their workers then share them out. */
+  void (*device_lines) (u32 sw_if_index, u32 node_index, int is_on);
   bng_l2gw_per_thread_t *per_thread;
   /* Lines waiting their announce, main thread only. */
   u32 *announce;
@@ -144,6 +149,7 @@ typedef struct
 
 extern bng_l2gw_main_t bng_l2gw_main;
 extern vlib_node_registration_t bng_l2gw_input_node;
+extern vlib_node_registration_t bng_l2gw_input_handed_node;
 extern vlib_node_registration_t bng_l2gw_announce_process_node;
 
 /* The bihash key: the interface, the kind, the outer and inner VIDs. */

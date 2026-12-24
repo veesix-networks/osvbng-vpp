@@ -13,5 +13,5 @@ CLI: `bng_l2gw line ...`, `bng_l2gw arm ...`, `bng_l2gw group <name>
 active|backup`, `show bng_l2gw` (the lines with their counters, the
 armings).
 
-Errors counted by `bng-l2gw-input`: switched, backup, punted, held,
+Errors counted by `bng-l2gw-input` and `bng-l2gw-input-handed`: switched, backup, punted, held,
 not_trigger, shape, no_punt.
