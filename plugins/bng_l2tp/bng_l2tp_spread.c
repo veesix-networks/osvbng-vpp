@@ -304,6 +304,9 @@ VLIB_REGISTER_NODE (bng_l2tp_spread_handoff_node) = {
 VNET_FEATURE_INIT (bng_l2tp_spread_feature, static) = {
   .arc_name = "device-input",
   .node_name = "bng-l2tp-spread",
+  /* Behind bond-input, which makes a member's frame the aggregate's: what
+   * is handed over from here goes straight to ethernet-input. */
+  .runs_after = VNET_FEATURES ("bond-input"),
   .runs_before = VNET_FEATURES ("ethernet-input"),
 };
 
@@ -331,46 +334,45 @@ port_map (bng_l2tp_main_t *lm, bng_l2tp_port_t *p)
   return clib_memcmp (was, p->slot_thread, sizeof (was)) != 0;
 }
 
-static int
-spread_port_one (bng_l2tp_main_t *lm, u32 sw_if_index, clib_bitmap_t *on)
+/* The node on the receive arc of a port, or of each member of an
+ * aggregate, whose frames are received there; those that have it keep
+ * it. The barrier is held. */
+static void
+spread_arc (bng_l2tp_main_t *lm, u32 sw_if_index, int on)
 {
-  bng_l2tp_port_t *p = vec_elt_at_index (lm->ports, sw_if_index);
-  int moved;
+  bond_if_t *bif = bond_get_bond_if_by_sw_if_index (sw_if_index);
+  u32 *devices = 0, *device;
 
-  clib_bitmap_free (p->arrives_on);
-  p->arrives_on = clib_bitmap_dup (on);
-  moved = port_map (lm, p);
-  if (!p->spread &&
-      vnet_feature_enable_disable ("device-input", "bng-l2tp-spread",
-				   sw_if_index, 1, 0, 0) == 0)
-    p->spread = 1;
-  return moved;
+  if (bif)
+    devices = vec_dup (bif->members);
+  else
+    vec_add1 (devices, sw_if_index);
+  vec_foreach (device, devices)
+    if (lm->ports[*device].on_arc != on &&
+	vnet_feature_enable_disable ("device-input", "bng-l2tp-spread",
+				     *device, on, 0, 0) == 0)
+      lm->ports[*device].on_arc = on;
+  vec_free (devices);
 }
 
 /* The port's receive arc gains the node, or its map follows the workers
- * its tunnels arrive on: an aggregate's on each member, whose frames
- * are received there. The arc and the map are the workers' to read, so
- * the barrier is held; a port changes once a tunnel's path does, not
+ * its tunnels arrive on. The arc and the map are the workers' to read,
+ * so the barrier is held; a port changes once a tunnel's path does, not
  * per packet or session. A call whose worker changes has the frames
  * already queued behind its old one overtaken for the length of that
  * queue, once. */
 static void
 spread_port (bng_l2tp_main_t *lm, u32 sw_if_index, clib_bitmap_t *on)
 {
-  bond_if_t *bif = bond_get_bond_if_by_sw_if_index (sw_if_index);
-  int moved = 0, was = lm->ports[sw_if_index].spread;
-  u32 *member;
+  bng_l2tp_port_t *p = vec_elt_at_index (lm->ports, sw_if_index);
+  int moved, was = p->spread;
 
   vlib_worker_thread_barrier_sync (lm->vlib_main);
-  if (bif)
-    {
-      vec_foreach (member, bif->members)
-	moved |= spread_port_one (lm, *member, on);
-      /* what bng-l2tp-input sees is the aggregate */
-      lm->ports[sw_if_index].spread = 1;
-    }
-  else
-    moved = spread_port_one (lm, sw_if_index, on);
+  clib_bitmap_free (p->arrives_on);
+  p->arrives_on = clib_bitmap_dup (on);
+  moved = port_map (lm, p);
+  spread_arc (lm, sw_if_index, 1);
+  p->spread = 1;
   vlib_worker_thread_barrier_release (lm->vlib_main);
   if (!was)
     vlib_log_notice (lm->log_class,
@@ -459,8 +461,7 @@ spread_port_off (bng_l2tp_main_t *lm, u32 sw_if_index)
   bng_l2tp_port_t *p = vec_elt_at_index (lm->ports, sw_if_index);
 
   vlib_worker_thread_barrier_sync (lm->vlib_main);
-  vnet_feature_enable_disable ("device-input", "bng-l2tp-spread", sw_if_index,
-			       0, 0, 0);
+  spread_arc (lm, sw_if_index, 0);
   p->spread = 0;
   p->delivered_secs = 0;
   clib_bitmap_free (p->arrives_on);
@@ -473,33 +474,42 @@ spread_port_off (bng_l2tp_main_t *lm, u32 sw_if_index)
 		   format_vnet_sw_if_index_name, lm->vnet_main, sw_if_index);
 }
 
-/* An aggregate and its members keep the node: what bng-l2tp-input reads
- * is the aggregate's, and the members share it. */
-static int
-spread_is_shared (bng_l2tp_main_t *lm, u32 sw_if_index)
-{
-  return bond_get_bond_if_by_sw_if_index (sw_if_index) != 0 ||
-	 bond_get_member_by_sw_if_index (sw_if_index) != 0;
-}
-
-/* A member that joined an aggregate already spread: bng-l2tp-input reads
+/* An aggregate already spread whose members changed: bng-l2tp-input takes
  * the aggregate's word for it and hands nothing off, so nothing else
- * would ever say that this one is not. */
+ * would ever say that one that joined has not the node. */
 static void
-spread_new_members (bng_l2tp_main_t *lm, u32 sw_if_index)
+spread_members (bng_l2tp_main_t *lm, u32 sw_if_index)
 {
   bond_if_t *bif = bond_get_bond_if_by_sw_if_index (sw_if_index);
   u32 *member;
+  int missing = 0;
 
   if (!bif)
     return;
   vec_foreach (member, bif->members)
-    if (!lm->ports[*member].spread)
-      {
-	vlib_worker_thread_barrier_sync (lm->vlib_main);
-	spread_port_one (lm, *member, 0);
-	vlib_worker_thread_barrier_release (lm->vlib_main);
-      }
+    missing |= !lm->ports[*member].on_arc;
+  if (!missing)
+    return;
+  vlib_worker_thread_barrier_sync (lm->vlib_main);
+  spread_arc (lm, sw_if_index, 1);
+  vlib_worker_thread_barrier_release (lm->vlib_main);
+}
+
+/* The cards of a port, or of an aggregate's members, told where in a
+ * frame the session id is. */
+static void
+spread_card_offset (bng_l2tp_main_t *lm, u32 sw_if_index, u32 offset)
+{
+  bond_if_t *bif = bond_get_bond_if_by_sw_if_index (sw_if_index);
+  u32 *member;
+
+  vlib_worker_thread_barrier_sync (lm->vlib_main);
+  if (bif)
+    vec_foreach (member, bif->members)
+      lm->card_offset (*member, offset);
+  else
+    lm->card_offset (sw_if_index, offset);
+  vlib_worker_thread_barrier_release (lm->vlib_main);
 }
 
 /* From the plugin's process, once a second and when a worker says that
@@ -563,17 +573,11 @@ bng_l2tp_spread_tick (int is_second)
 	  (p->sid_offset == 0 || n_delivered == 0))
 	{
 	  p->sid_offset = offset;
-	  vlib_worker_thread_barrier_sync (lm->vlib_main);
-	  lm->card_offset (i, offset);
-	  vlib_worker_thread_barrier_release (lm->vlib_main);
+	  spread_card_offset (lm, i, offset);
 	}
       if (!p->spread)
 	continue;
-      if (spread_is_shared (lm, i))
-	{
-	  spread_new_members (lm, i);
-	  continue;
-	}
+      spread_members (lm, i);
       if (n_off)
 	p->delivered_secs = 0;
       else if (n_delivered && is_second &&
