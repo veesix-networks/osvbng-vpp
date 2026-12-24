@@ -92,10 +92,11 @@ format_bng_l2gw_input_trace (u8 *s, va_list *args)
   return s;
 }
 
+/* 0x8100, 0x88a8, 0x9100 or 0x9200. */
 static_always_inline int
 is_tpid (u16 t)
 {
-  return t == ETHERNET_TYPE_VLAN || t == ETHERNET_TYPE_DOT1AD;
+  return ethernet_frame_is_tagged (t);
 }
 
 /* Rewrites the frame's n_in tags into n_out, keeping each kept

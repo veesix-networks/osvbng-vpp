@@ -119,7 +119,8 @@ spread_session_id (bng_l2tp_main_t *lm, const u8 *d, u32 len,
     {
       if (*type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN) &&
 	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_DOT1AD) &&
-	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN_9100))
+	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN_9100) &&
+	  *type != clib_host_to_net_u16 (ETHERNET_TYPE_VLAN_9200))
 	break;
       type += 2;
     }

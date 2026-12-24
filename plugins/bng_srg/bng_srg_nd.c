@@ -593,7 +593,7 @@ frame_tags (const ethernet_header_t *eth, u16 *outer, u16 *inner, u16 *tpid)
 {
   u16 type = clib_net_to_host_u16 (eth->type);
   *outer = *inner = *tpid = 0;
-  if (type == ETHERNET_TYPE_VLAN || type == ETHERNET_TYPE_DOT1AD)
+  if (ethernet_frame_is_tagged (type))
     {
       const ethernet_vlan_header_t *tag = (const void *) (eth + 1);
       *tpid = type;

@@ -74,11 +74,8 @@ vl_api_bng_l2gw_line_add_t_handler (vl_api_bng_l2gw_line_add_t *mp)
   l.handoff_outer = ntohs (mp->handoff_outer);
   l.handoff_inner = ntohs (mp->handoff_inner);
   l.handoff_outer_tpid = ntohs (mp->handoff_outer_tpid);
-  if ((l.access_outer_tpid != ETHERNET_TYPE_VLAN &&
-       l.access_outer_tpid != ETHERNET_TYPE_DOT1AD) ||
-      (l.handoff_n_tags &&
-       l.handoff_outer_tpid != ETHERNET_TYPE_VLAN &&
-       l.handoff_outer_tpid != ETHERNET_TYPE_DOT1AD))
+  if (!ethernet_frame_is_tagged (l.access_outer_tpid) ||
+      (l.handoff_n_tags && !ethernet_frame_is_tagged (l.handoff_outer_tpid)))
     {
       rv = VNET_API_ERROR_INVALID_VALUE;
       goto reply;
