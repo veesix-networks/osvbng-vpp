@@ -169,6 +169,10 @@ VLIB_NODE_FN (bng_l2tp_spread_node)
   bng_qos_handoff_t ho = { .n = 0 };
   ip46_address_t last;
   u32 *off = lm->per_thread[thread_index].off_worker;
+  u32 *delivered = lm->per_thread[thread_index].delivered;
+  const bng_l2tp_port_t *p = 0;
+  u32 port = ~0;
+  int spared = 0;
 
   /* no address a tunnel ends at */
   clib_memset (&last, 0xff, sizeof (last));
@@ -189,17 +193,26 @@ VLIB_NODE_FN (bng_l2tp_spread_node)
       if (sid0)
 	{
 	  u32 port0 = vnet_buffer (b0)->sw_if_index[VLIB_RX];
-	  const bng_l2tp_port_t *p = vec_elt_at_index (lm->ports, port0);
-	  /* Delivered by the card (it reads some tag stacks and not
-	   * others): on the call's worker, which no tunnel lands on. */
-	  if ((lm->slot_thread[sid0 >> 8] != thread_index &&
-	       lm->bucket_thread[sid0 >> BNG_L2TP_BUCKET_SHIFT] !=
-		 thread_index) ||
-	      clib_bitmap_get (p->spared, thread_index))
+	  int here0;
+
+	  if (PREDICT_FALSE (port0 != port))
 	    {
-	      t0 = p->slot_thread[sid0 >> 8];
-	      off[port0]++;
+	      port = port0;
+	      p = vec_elt_at_index (lm->ports, port);
+	      spared = clib_bitmap_get (p->spared, thread_index);
 	    }
+	  /* Delivered by the card (it reads some tag stacks and not
+	   * others): on the call's worker already. A worker that is
+	   * spared gives those up too, which says nothing of the card. */
+	  here0 = lm->slot_thread[sid0 >> 8] == thread_index ||
+		  lm->bucket_thread[sid0 >> BNG_L2TP_BUCKET_SHIFT] ==
+		    thread_index;
+	  if (!here0 || spared)
+	    t0 = p->slot_thread[sid0 >> 8];
+	  if (here0)
+	    delivered[port] += !spared;
+	  else
+	    off[port]++;
 	}
       if (t0 != 0 && t0 != thread_index)
 	{
@@ -239,27 +252,27 @@ VLIB_NODE_FN (bng_l2tp_spread_node)
   return frame->n_vectors;
 }
 
-/* The call's worker's end of the hand-off: the frame goes on along the
- * arc it was taken off, to ethernet-input. */
+/* The call's worker's end of the hand-off: to ethernet-input, and not
+ * along the arc the frame was taken off. Its place there is an index of
+ * the port's feature configuration, which any change of the port's
+ * features frees while the frame is in the ring; a worker that resumed
+ * from one so freed ended VPP. Nothing on the arc behind this node has
+ * a call's data message to work on. */
 VLIB_NODE_FN (bng_l2tp_spread_handoff_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
   u32 *from = vlib_frame_vector_args (frame);
   u32 n = frame->n_vectors;
-  vlib_buffer_t *bufs[VLIB_FRAME_SIZE];
-  u16 nexts[VLIB_FRAME_SIZE];
+  vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
 
+  /* The Ethernet header is on the core that received it. */
   vlib_get_buffers (vm, from, bufs, n);
   for (u32 i = 0; i < n; i++)
     {
-      if (PREDICT_TRUE (i + 4 < n))
-	{
-	  vlib_prefetch_buffer_header (bufs[i + 4], LOAD);
-	  CLIB_PREFETCH (bufs[i + 4]->data, CLIB_CACHE_LINE_BYTES, LOAD);
-	}
-      vnet_feature_next_u16 (&nexts[i], bufs[i]);
+      vlib_prefetch_buffer_header (b[i], LOAD);
+      CLIB_PREFETCH (b[i]->data, CLIB_CACHE_LINE_BYTES, LOAD);
     }
-  vlib_buffer_enqueue_to_next (vm, node, from, nexts, n);
+  vlib_buffer_enqueue_to_single_next (vm, node, from, 0, n);
   return n;
 }
 
@@ -276,8 +289,9 @@ VLIB_REGISTER_NODE (bng_l2tp_spread_node) = {
 VLIB_REGISTER_NODE (bng_l2tp_spread_handoff_node) = {
   .name = "bng-l2tp-spread-handoff",
   .vector_size = sizeof (u32),
-  .sibling_of = "bng-l2tp-spread",
   .type = VLIB_NODE_TYPE_INTERNAL,
+  .n_next_nodes = 1,
+  .next_nodes = { [0] = "ethernet-input" },
 };
 
 VNET_FEATURE_INIT (bng_l2tp_spread_feature, static) = {
@@ -374,6 +388,8 @@ spread_interface (bng_l2tp_main_t *lm, u32 sw_if_index)
     {
       vec_validate (lm->per_thread[t].off_worker, sw_if_index);
       vec_validate (lm->per_thread[t].off_worker_was, sw_if_index);
+      vec_validate (lm->per_thread[t].delivered, sw_if_index);
+      vec_validate (lm->per_thread[t].delivered_was, sw_if_index);
     }
 }
 
@@ -384,13 +400,16 @@ spread_interface_walk (vnet_main_t *vnm, vnet_sw_interface_t *si, void *arg)
   return WALK_CONTINUE;
 }
 
-/* At main loop entry, once the per thread data is there. */
+/* At main loop entry, once the per thread data is there. Every worker a
+ * tunnel arrives on writes a call's worker's ring, so it is sized by its
+ * writers as bng-pppoe-spread's is: 64 a worker, 1024 at most. */
 void
 bng_l2tp_spread_enter (void)
 {
   bng_l2tp_main_t *lm = &bng_l2tp_main;
-  lm->fq_spread =
-    vlib_frame_queue_main_init (bng_l2tp_spread_handoff_node.index, 0);
+  lm->fq_spread = vlib_frame_queue_main_init (
+    bng_l2tp_spread_handoff_node.index,
+    clib_min (1024, max_pow2 (64 * clib_max (1, vlib_num_workers ()))));
   vnet_sw_interface_walk (lm->vnet_main, spread_interface_walk, 0);
 }
 
@@ -419,16 +438,46 @@ spread_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_add)
 
 VNET_SW_INTERFACE_ADD_DEL_FUNCTION (spread_interface_add_del);
 
-/* Messages a second off their worker for a tunnel to be said to arrive
- * on a thread: a card's rules take a moment to be made, and what
- * arrives in it is not the port's way. And the seconds without them
- * after which it no longer does, longer than a flow's pause. */
-#define SPREAD_ON_PPS	 1000
+/* Seconds without a message off its worker after which a tunnel no longer
+ * arrives there, longer than a flow's pause. */
 #define SPREAD_IDLE_SECS 30
 
-/* Once a second, from the plugin's process. */
+/* The card delivers every call itself now (its rules were made after the
+ * calls came, or the tunnels moved to tags it reads): the node leaves
+ * the port's arc. */
+static void
+spread_port_off (bng_l2tp_main_t *lm, u32 sw_if_index)
+{
+  bng_l2tp_port_t *p = vec_elt_at_index (lm->ports, sw_if_index);
+
+  vlib_worker_thread_barrier_sync (lm->vlib_main);
+  vnet_feature_enable_disable ("device-input", "bng-l2tp-spread", sw_if_index,
+			       0, 0, 0);
+  p->spread = 0;
+  p->delivered_secs = 0;
+  clib_bitmap_free (p->arrives_on);
+  clib_bitmap_free (p->spared);
+  vec_free (p->idle);
+  vlib_worker_thread_barrier_release (lm->vlib_main);
+  vlib_log_notice (lm->log_class,
+		   "%U: its card delivers every L2TP call to its worker; the "
+		   "spread at receive is off",
+		   format_vnet_sw_if_index_name, lm->vnet_main, sw_if_index);
+}
+
+/* An aggregate and its members keep the node: what bng-l2tp-input reads
+ * is the aggregate's, and the members share it. */
+static int
+spread_is_shared (bng_l2tp_main_t *lm, u32 sw_if_index)
+{
+  return bond_get_bond_if_by_sw_if_index (sw_if_index) != 0 ||
+	 bond_get_member_by_sw_if_index (sw_if_index) != 0;
+}
+
+/* From the plugin's process, once a second and when a worker says that
+ * calls arrive off theirs. */
 void
-bng_l2tp_spread_tick (void)
+bng_l2tp_spread_tick (int is_second)
 {
   bng_l2tp_main_t *lm = &bng_l2tp_main;
 
@@ -436,6 +485,7 @@ bng_l2tp_spread_tick (void)
     {
       bng_l2tp_port_t *p = vec_elt_at_index (lm->ports, i);
       clib_bitmap_t *on = 0;
+      u32 n_off = 0, n_delivered = 0;
       int changed = 0;
 
       for (u32 t = 0; t < vec_len (lm->per_thread); t++)
@@ -449,21 +499,35 @@ bng_l2tp_spread_tick (void)
 	  now = clib_atomic_load_relax_n (&pt->off_worker[i]);
 	  n = now - pt->off_worker_was[i];
 	  pt->off_worker_was[i] = now;
+	  n_off += n;
+	  now = clib_atomic_load_relax_n (&pt->delivered[i]);
+	  n_delivered += now - pt->delivered_was[i];
+	  pt->delivered_was[i] = now;
 	  if (n == 0 && !was)
 	    continue;
 	  vec_validate (p->idle, t);
-	  if (n >= SPREAD_ON_PPS || (was && n))
+	  if (n >= BNG_L2TP_SPREAD_ON || (was && n))
 	    p->idle[t] = 0;
-	  else if (p->idle[t] < SPREAD_IDLE_SECS)
+	  else if (is_second && p->idle[t] < SPREAD_IDLE_SECS)
 	    p->idle[t]++;
-	  is = was ? p->idle[t] < SPREAD_IDLE_SECS : n >= SPREAD_ON_PPS;
+	  is = was ? p->idle[t] < SPREAD_IDLE_SECS : n >= BNG_L2TP_SPREAD_ON;
 	  if (is)
 	    on = clib_bitmap_set (on, t, 1);
 	  changed |= is != was;
 	}
-      if (changed)
+      /* A port that has gone quiet keeps what it had: forgotten, its
+       * tunnels would come back to a worker that takes calls again, and
+       * a second of them at a rate is lost there. */
+      if (changed && !clib_bitmap_is_zero (on))
 	spread_port (lm, i, on);
       clib_bitmap_free (on);
+      if (!p->spread || spread_is_shared (lm, i))
+	continue;
+      if (n_off)
+	p->delivered_secs = 0;
+      else if (n_delivered && is_second &&
+	       ++p->delivered_secs >= SPREAD_IDLE_SECS)
+	spread_port_off (lm, i);
     }
 }
 #endif

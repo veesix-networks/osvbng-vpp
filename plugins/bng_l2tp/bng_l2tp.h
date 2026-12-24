@@ -159,6 +159,7 @@ typedef struct
  * read again. */
 #define BNG_L2TP_ECHO_EVENT_ACTIVATE 1
 #define BNG_L2TP_ECHO_EVENT_PATHS    2
+#define BNG_L2TP_ECHO_EVENT_SPREAD   3 /* calls arrive off their worker */
 
 /* A tunnel's flags. */
 #define BNG_L2TP_T_IP6	       (1 << 0) /* the underlay family */
@@ -401,6 +402,10 @@ typedef struct
    * main thread read last. Sized as interfaces are added. */
   u32 *off_worker;
   u32 *off_worker_was;
+  /* The same for those a card delivered, counted where a port's spread
+   * is on, and so could be off. */
+  u32 *delivered;
+  u32 *delivered_was;
 } bng_l2tp_per_thread_t;
 
 /* A local address tunnels end at, and how many tunnels and circuits. */
@@ -419,6 +424,7 @@ typedef struct
   clib_bitmap_t *arrives_on; /* threads its tunnels arrive on */
   clib_bitmap_t *spared;     /* those of them given none of its calls */
   u8 *idle; /* by thread: seconds since a tunnel arrived there */
+  u8 delivered_secs; /* seconds the card alone has delivered */
   /* The worker of a call by its session id's top octet, the bucket and
    * four of the random bits below it: fifteen buckets do not divide
    * over seven workers and 240 slots nearly do. 0 with no bucket. */
@@ -614,7 +620,9 @@ const fib_prefix_t *bng_l2tp_session_framed_routes (u32 session_index);
 int bng_l2tp_framed_normalize (fib_prefix_t *pfx);
 void bng_l2tp_send_keepalive_event (u32 session_index);
 void bng_l2tp_echo_tick (vlib_main_t *vm, u32 *expired);
-void bng_l2tp_spread_tick (void);
+/* Messages off their worker for a tunnel to be said to arrive there. */
+#define BNG_L2TP_SPREAD_ON 1024
+void bng_l2tp_spread_tick (int is_second);
 void bng_l2tp_spread_enter (void);
 extern vlib_node_registration_t bng_l2tp_spread_handoff_node;
 extern vlib_node_registration_t bng_l2tp_spread_node;

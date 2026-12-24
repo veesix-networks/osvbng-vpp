@@ -237,9 +237,10 @@ bng_l2tp_echo_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
 	      vlib_process_suspend (vm, 1e-3);
 	    }
 	}
+      /* BNG_L2TP_ECHO_EVENT_SPREAD asks for no more than the pass. */
       vec_free (event_data);
 
-      bng_l2tp_spread_tick ();
+      bng_l2tp_spread_tick (event_type == ~0);
 
       u32 *expired =
 	tw_timer_expire_timers_1t_3w_1024sl_ov (&lm->tw, vlib_time_now (vm));

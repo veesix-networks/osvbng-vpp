@@ -456,7 +456,16 @@ bng_l2tp_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		 * where the port's own map puts it. */
 		if (PREDICT_FALSE (!lm->ports[port0].spread))
 		  {
-		    lm->per_thread[thread_index].off_worker[port0]++;
+		    /* The spread is turned on at once and not at the next
+		     * second: this is what a member of a group receives
+		     * when the calls move to it. */
+		    if (PREDICT_FALSE (
+			  ++lm->per_thread[thread_index].off_worker[port0] %
+			    BNG_L2TP_SPREAD_ON ==
+			  0))
+		      vlib_process_signal_event_mt (
+			vm, bng_l2tp_echo_process_node.index,
+			BNG_L2TP_ECHO_EVENT_SPREAD, 0);
 		    owner0 = w0;
 		    goto handoff;
 		  }
