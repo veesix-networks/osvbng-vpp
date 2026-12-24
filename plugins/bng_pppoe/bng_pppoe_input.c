@@ -172,6 +172,16 @@ typedef enum
   BNG_PPPOE_INPUT_N_NEXT,
 } bng_pppoe_input_next_t;
 
+/* The buffer ends where the payload does. Only a frame of 60 octets has
+ * padding behind it (IEEE 802.3 4.2.3.3), and that is one buffer: in a
+ * longer one the first buffer's length is the first buffer's. */
+static_always_inline void
+leave_off_padding (vlib_buffer_t *b, u32 len)
+{
+  if (PREDICT_TRUE (!(b->flags & VLIB_BUFFER_NEXT_PRESENT)))
+    b->current_length = len;
+}
+
 /*
  * A source that is none of the session's own addresses is admitted
  * when it resolves in the session's table to this session's DPO: a
@@ -371,8 +381,11 @@ VLIB_NODE_FN (bng_pppoe_input_node)
 	  len0 = clib_net_to_host_u16 (h0->length);
 	  sid0 = clib_net_to_host_u16 (h0->session_id);
 	  proto0 = clib_net_to_host_u16 (h0->ppp_proto);
-	  /* LENGTH counts from the PPP protocol; padding past it is fine. */
-	  if (PREDICT_FALSE (len0 < 2 || len0 + 6 > b0->current_length))
+	  /* LENGTH counts from the PPP protocol; padding past it is fine. A
+	   * frame over one buffer has the rest of it in the next. */
+	  if (PREDICT_FALSE (len0 < 2 ||
+			     (len0 + 6 > b0->current_length &&
+			      len0 + 6 > vlib_buffer_length_in_chain (vm, b0))))
 	    {
 	      error0 = BNG_PPPOE_INPUT_ERROR_BAD_LENGTH;
 	      goto done;
@@ -464,7 +477,7 @@ VLIB_NODE_FN (bng_pppoe_input_node)
 	       * protocol field; padding behind LENGTH is left off. */
 	      vlib_buffer_advance (b0, STRUCT_OFFSET_OF (bng_pppoe_header_t,
 							 ppp_proto));
-	      b0->current_length = len0;
+	      leave_off_padding (b0, len0);
 	      bng_bridge_handle (b0) = sess0->bridge;
 	      bng_bridge_owner (b0) = sess0->owner;
 	      if (ip_len0)
@@ -546,7 +559,7 @@ VLIB_NODE_FN (bng_pppoe_input_node)
 		  goto done;
 		}
 	      vlib_buffer_advance (b0, sizeof (*h0));
-	      b0->current_length = len0 - 2;
+	      leave_off_padding (b0, len0 - 2);
 	      /* The lookup table is the session's, not the circuit's. */
 	      vnet_buffer (b0)->sw_if_index[VLIB_TX] = sess0->decap_fib_index;
 	      vlib_increment_combined_counter (&pm->rx_counters, thread_index,
@@ -669,7 +682,7 @@ VLIB_NODE_FN (bng_pppoe_input_node)
 		  goto done;
 		}
 	      vlib_buffer_advance (b0, sizeof (*h0));
-	      b0->current_length = len0 - 2;
+	      leave_off_padding (b0, len0 - 2);
 	      /* ip6-input on the circuit with the session's IPv6 table. */
 	      vnet_buffer (b0)->sw_if_index[VLIB_TX] = sess0->decap_fib_index6;
 	      vlib_increment_combined_counter (&pm->rx6_counters, thread_index,
