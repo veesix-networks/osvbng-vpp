@@ -248,7 +248,7 @@ bng_pppoe_steer_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
 	  bng_pppoe_steer_request_t r = pm->steer_requests[i];
 	  steer_serve (&r);
 	  if ((i + 1) % BNG_PPPOE_STEER_BATCH == 0)
-	    vlib_process_suspend (vm, 0);
+	    vlib_process_yield (vm);
 	}
       vec_reset_length (pm->steer_requests);
     }
