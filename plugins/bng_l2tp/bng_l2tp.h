@@ -472,15 +472,23 @@ typedef struct
   u32 cp_encap_node_index;
 
   bng_qos_main_t *qos;
-  /* The thread a bucket's data is worked on, 0 for bucket 0 and with
-   * no workers: 1 + (bucket - 1) % workers, the dpdk plugin's rule too
-   * (dpdk_device_spread_l2tp), so a card's queue and this agree.
-   * Written once at main loop entry, read per packet. */
+  /* The thread a call's data is worked on, by the top octet of its
+   * session id: the bucket and four of the random bits below it, so any
+   * worker count has an even share and more than fifteen have one. 1 +
+   * octet % workers, the rule of whatever delivers by octet (a
+   * ConnectX's tables, af_packet's program). 0 for bucket 0 and with no
+   * workers. Written once at main loop entry, read per packet. */
+  u16 slot_thread[256];
+  /* The same by the bucket alone, 1 + (bucket - 1) % workers, which is
+   * where a card that can match no more than four bits (an X710)
+   * delivers a call. */
   u16 bucket_thread[BNG_L2TP_N_BUCKETS];
-  /* The dpdk plugin's entry for a local address tunnels end at, so its
-   * cards' rules name it (osvbng-vpp patch 0021); 0 without that
-   * plugin or that patch, and then nothing is told. */
-  void (*card_address) (const ip46_address_t *address, u8 is_ip6, u8 is_add);
+  /* The entries of the dpdk and af_packet plugins for a local address
+   * tunnels end at, so a card's rules and the kernel's choice of queue
+   * name it (osvbng-vpp patches 0021 and 0022); 0 for a plugin that is
+   * not loaded, and then it is told nothing. */
+  void (*card_address[2]) (const ip46_address_t *address, u8 is_ip6,
+			   u8 is_add);
   /* The same addresses, for the spread at receive, and what it keeps of
    * each interface (bng_l2tp_spread.c). */
   bng_l2tp_local_t *locals;

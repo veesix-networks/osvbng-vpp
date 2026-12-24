@@ -444,8 +444,11 @@ bng_l2tp_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	   * packet leaves before the lookup, until the port's spread at
 	   * receive is on. */
 	  {
-	    u16 w0 = lm->bucket_thread[sid0 >> BNG_L2TP_BUCKET_SHIFT];
-	    if (PREDICT_FALSE (w0 != thread_index && w0 != 0))
+	    u16 w0 = lm->slot_thread[sid0 >> 8];
+	    if (PREDICT_FALSE (
+		  w0 != thread_index && w0 != 0 &&
+		  lm->bucket_thread[sid0 >> BNG_L2TP_BUCKET_SHIFT] !=
+		    thread_index))
 	      {
 		u32 port0 =
 		  lm->ports[vnet_buffer (b0)->sw_if_index[VLIB_RX]].port;

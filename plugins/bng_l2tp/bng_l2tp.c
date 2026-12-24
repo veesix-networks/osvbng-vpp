@@ -361,15 +361,16 @@ address_normalize (ip46_address_t *a, int is_ip6)
  */
 /* A local address tunnels end at, given to the cards or taken back
  * (bng_l2tp.h, the affinity statement). A tunnel's and a circuit's are
- * each told: the dpdk plugin counts an address's users. */
+ * each told: the plugins count an address's users. */
 static void
 card_address (const ip46_address_t *local, u8 is_ip6, u8 is_add)
 {
   bng_l2tp_main_t *lm = &bng_l2tp_main;
   bng_l2tp_local_t *l;
 
-  if (lm->card_address)
-    lm->card_address (local, is_ip6, is_add);
+  for (int i = 0; i < ARRAY_LEN (lm->card_address); i++)
+    if (lm->card_address[i])
+      lm->card_address[i](local, is_ip6, is_add);
   /* The spread at receive reads the vector on the workers; every caller
    * is a binapi handler or the CLI, under the barrier. */
   vec_foreach (l, lm->locals)
@@ -1510,9 +1511,14 @@ bng_l2tp_main_loop_enter (vlib_main_t *vm)
   lm->fq_cp = vlib_frame_queue_main_init (bng_l2tp_cp_encap_node.index, 0);
   for (u32 i = 1, n = vlib_num_workers (); n && i < BNG_L2TP_N_BUCKETS; i++)
     lm->bucket_thread[i] = 1 + (i - 1) % n;
+  for (u32 i = 1 << (BNG_L2TP_BUCKET_SHIFT - 8), n = vlib_num_workers ();
+       n && i < ARRAY_LEN (lm->slot_thread); i++)
+    lm->slot_thread[i] = 1 + i % n;
   bng_l2tp_spread_enter ();
-  lm->card_address =
+  lm->card_address[0] =
     vlib_get_plugin_symbol ("dpdk_plugin.so", "dpdk_l2tp_spread_address");
+  lm->card_address[1] = vlib_get_plugin_symbol (
+    "af_packet_plugin.so", "af_packet_l2tp_spread_address");
   vlib_log_notice (lm->log_class,
 		   "ready: up to %u tunnels and %u sessions, qos %s, punt %s, "
 		   "lac bridge %s, srg %s",

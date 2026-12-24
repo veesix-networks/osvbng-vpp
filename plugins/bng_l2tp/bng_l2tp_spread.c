@@ -186,10 +186,11 @@ VLIB_NODE_FN (bng_l2tp_spread_node)
 	{
 	  const bng_l2tp_port_t *p =
 	    vec_elt_at_index (lm->ports, vnet_buffer (b0)->sw_if_index[VLIB_RX]);
-	  u32 bucket0 = sid0 >> BNG_L2TP_BUCKET_SHIFT;
 	  /* Delivered by the card (it reads some tag stacks and not
-	   * others): on the bucket's worker, which no tunnel lands on. */
-	  if (lm->bucket_thread[bucket0] != thread_index ||
+	   * others): on the call's worker, which no tunnel lands on. */
+	  if ((lm->slot_thread[sid0 >> 8] != thread_index &&
+	       lm->bucket_thread[sid0 >> BNG_L2TP_BUCKET_SHIFT] !=
+		 thread_index) ||
 	      clib_bitmap_get (p->arrives_on, thread_index))
 	    t0 = p->slot_thread[sid0 >> 8];
 	}
@@ -293,10 +294,9 @@ port_map (bng_l2tp_main_t *lm, bng_l2tp_port_t *p)
   n_free = k;
   for (u32 i = 0; i < ARRAY_LEN (p->slot_thread); i++)
     {
-      u32 bucket = i >> (BNG_L2TP_BUCKET_SHIFT - 8);
-      p->slot_thread[i] = bucket == 0 ? 0 :
-			  n_free      ? free_threads[i % n_free] :
-					lm->bucket_thread[bucket];
+      p->slot_thread[i] = i >> (BNG_L2TP_BUCKET_SHIFT - 8) == 0 ? 0 :
+			  n_free ? free_threads[i % n_free] :
+				   lm->slot_thread[i];
     }
 }
 

@@ -1,5 +1,5 @@
 Problem: every call of one L2TPv2 tunnel has the tunnel's addresses and ports, so a device gives one receive queue, and one worker, everything a peer sends through it: the upstream of an LNS and the downstream of a LAC, whatever the worker count (osvbng #882). What differs between two calls is the session id, which the receiver assigned (rfc2661 3.1), and osvbng puts a call's bucket, 1 to 15, in its top four bits and 0 in a tunnel id's. Measured with testpmd from this build's DPDK, 26.03, 256 calls of one tunnel: an X710 and a ConnectX-5 each delivered every call to its bucket's queue once told to, IPv4 and IPv6, untagged and behind one tag, with and without the Length, the sequence numbers and the offset, and no frame of 45 other kinds changed queue.
-Fix: an l2tp_spread driver flag and a process, dpdk-l2tp-spread-process, that gives a device its rules after each start and whenever the local tunnel addresses change (dpdk_l2tp_spread_address, which bng_l2tp calls). A bucket's queue is the one the thread 1 + (bucket - 1) % workers polls, bng_l2tp's rule. For net_i40e the flow director matches four bits at octets 4 and 6 of the UDP payload: 16 rules a bucket for a session id at 4 and one for a session id at 6 behind a tunnel id, an address. For mlx5_pci the header is read as a VXLAN one, whose VNI is those octets, once UDP port 1701 is registered with the firmware as a VXLAN port (a kernel vxlan device with that dstport): two tables a family on the VNI's first and third octets, whole octets as patch 0018 found the device needs, each ending in a rule that keeps the device's hash, and a rule an address that sends its port 1701 into them. That rule has to come before the IP hash rules of patch 0018, which move to priority 1. The rules name the address so a subscriber's own UDP flow to port 1701 keeps its hash. They are made some at a time with the workers running, are destroyed before a stop, and a refusal is logged and the port forwards as before: bng_l2tp hands a call that arrives off its worker to it. Nothing here runs per packet.
+Fix: an l2tp_spread driver flag and a process, dpdk-l2tp-spread-process, that gives a device its rules after each start and whenever the local tunnel addresses change (dpdk_l2tp_spread_address, which bng_l2tp calls). A call's queue is the one its worker polls: thread 1 + octet % workers of the id's top octet for mlx5_pci, and 1 + (bucket - 1) % workers for net_i40e, which can match no more than the bucket; bng_l2tp takes a call on either. For net_i40e the flow director matches four bits at octets 4 and 6 of the UDP payload: 16 rules a bucket for a session id at 4 and one for a session id at 6 behind a tunnel id, an address. For mlx5_pci the header is read as a VXLAN one, whose VNI is those octets, once UDP port 1701 is registered with the firmware as a VXLAN port (a kernel vxlan device with that dstport): two tables a family on the VNI's first and third octets, whole octets as patch 0018 found the device needs, each ending in a rule that keeps the device's hash, and a rule an address that sends its port 1701 into them. That rule has to come before the IP hash rules of patch 0018, which move to priority 1. The rules name the address so a subscriber's own UDP flow to port 1701 keeps its hash. They are made some at a time with the workers running, are destroyed before a stop, and a refusal is logged and the port forwards as before: bng_l2tp hands a call that arrives off its worker to it. Nothing here runs per packet.
 Upstream: not submitted yet.
 Upstream-Status: pending
 
@@ -135,7 +135,7 @@ Upstream-Status: pending
  	    }
  	  if (n_refused)
  	    dpdk_device_unspread (xd, n_before);
-@@ -824,6 +843,442 @@
+@@ -824,6 +843,445 @@
  		     xd->port_id, n_queues, vec_len (xd->spread_flows));
  }
  
@@ -146,8 +146,10 @@ Upstream-Status: pending
 + * device that hashes those gives one queue the tunnel. What differs is
 + * the session id, which the receiver assigned (rfc2661 3.1), and its
 + * top four bits are the call's bucket, 1 to 15; a tunnel id's are 0.
-+ * bng_l2tp works a call's data on the thread 1 + (bucket - 1) % workers
-+ * and hands a packet that arrives elsewhere to it, so these rules are
++ * bng_l2tp works a call's data on the thread 1 + octet % workers of the
++ * id's top octet, or 1 + (bucket - 1) % workers from a device that can
++ * match only the bucket (an i40e), and hands a packet that arrives
++ * anywhere else to the first, so these rules are
 + * an aid: a device that can read the bucket is told the queue that
 + * thread polls, and the hand-off is never taken.
 + *
@@ -195,19 +197,20 @@ Upstream-Status: pending
 +static dpdk_l2tp_address_t *dpdk_l2tp_addresses;
 +static vlib_node_registration_t dpdk_l2tp_spread_node;
 +
-+/* The queue of a device that a bucket's thread polls, ~0 for none. */
++/* The queue of a device that thread 1 + call % workers polls, ~0 for
++ * none. */
 +static u32
-+dpdk_l2tp_bucket_queue (dpdk_device_t *xd, u32 bucket)
++dpdk_l2tp_queue (dpdk_device_t *xd, u32 call)
 +{
 +  vnet_main_t *vnm = vnet_get_main ();
 +  u32 n = vlib_num_workers ();
 +  dpdk_rx_queue_t *rxq;
 +
-+  if (n == 0 || bucket == 0)
++  if (n == 0)
 +    return ~0;
 +  vec_foreach (rxq, xd->rx_queues)
 +    if (vnet_hw_if_get_rx_queue_thread_index (vnm, rxq->queue_index) ==
-+	1 + (bucket - 1) % n)
++	1 + call % n)
 +      return rxq - xd->rx_queues;
 +  return ~0;
 +}
@@ -311,7 +314,7 @@ Upstream-Status: pending
 +  dpdk_l2tp_ip_item (&items[1], a, &ip4, &ip6);
 +  for (u32 bucket = 1; bucket < DPDK_L2TP_BUCKETS; bucket++)
 +    {
-+      u32 q = dpdk_l2tp_bucket_queue (r->xd, bucket);
++      u32 q = dpdk_l2tp_queue (r->xd, bucket - 1);
 +      if (q == ~0)
 +	continue;
 +      queue.index = q;
@@ -381,7 +384,7 @@ Upstream-Status: pending
 +  any[1] = items[1];
 +  for (u32 octet = 0; octet < 256; octet++)
 +    {
-+      u32 q = dpdk_l2tp_bucket_queue (r->xd, octet >> 4);
++      u32 q = octet >> 4 ? dpdk_l2tp_queue (r->xd, octet) : ~0;
 +
 +      clib_memset (&vni.hdr, 0, sizeof (vni.hdr));
 +      clib_memset (&vni_mask.hdr, 0, sizeof (vni_mask.hdr));
@@ -578,7 +581,7 @@ Upstream-Status: pending
  void
  dpdk_device_start (dpdk_device_t * xd)
  {
-@@ -863,6 +1318,9 @@
+@@ -863,6 +1321,9 @@
  
    dpdk_device_spread (xd);
    dpdk_device_double_vlan (xd, 1);
@@ -588,7 +591,7 @@ Upstream-Status: pending
  
    dpdk_log_info ("Interface %U started", format_dpdk_device_name,
  		 xd->device_index);
-@@ -876,6 +1334,7 @@
+@@ -876,6 +1337,7 @@
  
    rte_eth_allmulticast_disable (xd->port_id);
    dpdk_device_unspread (xd, 0);
