@@ -566,11 +566,11 @@ bng_l2tp_spread_tick (int is_second)
       clib_bitmap_free (on);
       /* The port's card may take a rule a call, once it is told where
        * the id is: in the frames of the busiest tunnel, as they were a
-       * moment ago. One card has one such place, so the first told
-       * stands until no call arrives laid out that way. */
+       * moment ago. One card has one such place, so what it was told
+       * stands while it delivers more than it leaves. */
       if (p->spread && n_most >= BNG_L2TP_SPREAD_ON && offset &&
 	  p->sid_offset != offset && lm->card_offset &&
-	  (p->sid_offset == 0 || n_delivered == 0))
+	  (p->sid_offset == 0 || n_delivered < n_off))
 	{
 	  p->sid_offset = offset;
 	  spread_card_offset (lm, i, offset);
