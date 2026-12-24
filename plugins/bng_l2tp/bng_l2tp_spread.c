@@ -103,10 +103,12 @@ spread_is_local (bng_l2tp_main_t *lm, const ip46_address_t *dst,
 }
 
 /* The session id of a data message for a local tunnel address, 0 for
- * any other frame. d is the Ethernet header, len what the buffer holds. */
+ * any other frame. d is the Ethernet header, len what the buffer holds;
+ * offset is where in the frame it was over IPv4, which is what a card
+ * with a rule a call has to be told, and 0 over IPv6. */
 static_always_inline u16
 spread_session_id (bng_l2tp_main_t *lm, const u8 *d, u32 len,
-		   ip46_address_t *last)
+		   ip46_address_t *last, u16 *offset)
 {
   const u16 *type = &((const ethernet_header_t *) d)->type;
   const udp_header_t *udp;
@@ -152,8 +154,9 @@ spread_session_id (bng_l2tp_main_t *lm, const u8 *d, u32 len,
     return 0;
   if (!spread_is_local (lm, &dst, last))
     return 0;
-  return clib_net_to_host_u16 (
-    *(const u16 *) (l + ((l[0] & (BNG_L2TP_F_L >> 8)) ? 6 : 4)));
+  l += (l[0] & (BNG_L2TP_F_L >> 8)) ? 6 : 4;
+  *offset = *type == clib_host_to_net_u16 (ETHERNET_TYPE_IP4) ? l - d : 0;
+  return clib_net_to_host_u16 (*(const u16 *) l);
 }
 
 VLIB_NODE_FN (bng_l2tp_spread_node)
@@ -170,6 +173,7 @@ VLIB_NODE_FN (bng_l2tp_spread_node)
   ip46_address_t last;
   u32 *off = lm->per_thread[thread_index].off_worker;
   u32 *delivered = lm->per_thread[thread_index].delivered;
+  u16 *sid_offset = lm->per_thread[thread_index].sid_offset;
   const bng_l2tp_port_t *p = 0;
   u32 port = ~0;
   int spared = 0;
@@ -181,7 +185,7 @@ VLIB_NODE_FN (bng_l2tp_spread_node)
   while (n_left > 0)
     {
       vlib_buffer_t *b0 = b[0];
-      u16 sid0, t0 = 0;
+      u16 sid0, t0 = 0, offset0 = 0;
 
       if (PREDICT_TRUE (n_left >= 5))
 	{
@@ -189,7 +193,7 @@ VLIB_NODE_FN (bng_l2tp_spread_node)
 	  CLIB_PREFETCH (b[4]->data, 2 * CLIB_CACHE_LINE_BYTES, LOAD);
 	}
       sid0 = spread_session_id (lm, vlib_buffer_get_current (b0),
-				b0->current_length, &last);
+				b0->current_length, &last, &offset0);
       if (sid0)
 	{
 	  u32 port0 = vnet_buffer (b0)->sw_if_index[VLIB_RX];
@@ -212,7 +216,10 @@ VLIB_NODE_FN (bng_l2tp_spread_node)
 	  if (here0)
 	    delivered[port] += !spared;
 	  else
-	    off[port]++;
+	    {
+	      off[port]++;
+	      sid_offset[port] = offset0;
+	    }
 	}
       if (t0 != 0 && t0 != thread_index)
 	{
@@ -390,6 +397,7 @@ spread_interface (bng_l2tp_main_t *lm, u32 sw_if_index)
       vec_validate (lm->per_thread[t].off_worker_was, sw_if_index);
       vec_validate (lm->per_thread[t].delivered, sw_if_index);
       vec_validate (lm->per_thread[t].delivered_was, sw_if_index);
+      vec_validate (lm->per_thread[t].sid_offset, sw_if_index);
     }
 }
 
@@ -485,7 +493,7 @@ bng_l2tp_spread_tick (int is_second)
     {
       bng_l2tp_port_t *p = vec_elt_at_index (lm->ports, i);
       clib_bitmap_t *on = 0;
-      u32 n_off = 0, n_delivered = 0;
+      u32 n_off = 0, n_delivered = 0, n_most = 0, offset = 0;
       int changed = 0;
 
       for (u32 t = 0; t < vec_len (lm->per_thread); t++)
@@ -500,6 +508,11 @@ bng_l2tp_spread_tick (int is_second)
 	  n = now - pt->off_worker_was[i];
 	  pt->off_worker_was[i] = now;
 	  n_off += n;
+	  if (n > n_most)
+	    {
+	      n_most = n;
+	      offset = pt->sid_offset[i];
+	    }
 	  now = clib_atomic_load_relax_n (&pt->delivered[i]);
 	  n_delivered += now - pt->delivered_was[i];
 	  pt->delivered_was[i] = now;
@@ -521,6 +534,19 @@ bng_l2tp_spread_tick (int is_second)
       if (changed && !clib_bitmap_is_zero (on))
 	spread_port (lm, i, on);
       clib_bitmap_free (on);
+      /* The port's card may take a rule a call, once it is told where
+       * the id is: in the frames of the busiest tunnel, as they were a
+       * moment ago. One card has one such place, so the first told
+       * stands until no call arrives laid out that way. */
+      if (p->spread && n_most >= BNG_L2TP_SPREAD_ON && offset &&
+	  p->sid_offset != offset && lm->card_offset &&
+	  (p->sid_offset == 0 || n_delivered == 0))
+	{
+	  p->sid_offset = offset;
+	  vlib_worker_thread_barrier_sync (lm->vlib_main);
+	  lm->card_offset (i, offset);
+	  vlib_worker_thread_barrier_release (lm->vlib_main);
+	}
       if (!p->spread || spread_is_shared (lm, i))
 	continue;
       if (n_off)

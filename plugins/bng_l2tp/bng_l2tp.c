@@ -1303,6 +1303,9 @@ bng_l2tp_session_add (bng_l2tp_session_args_t *a, u32 *session_index)
   framed_store (index, a->bridged ? NULL : a->framed_routes);
   group_count (sess->group, 1);
   t->n_sessions++;
+  if (lm->card_call)
+    lm->card_call (&t->local, (t->flags & BNG_L2TP_T_IP6) != 0,
+		   a->local_session_id, 1);
 
   vec_validate_aligned (lm->echoes, index, CLIB_CACHE_LINE_BYTES);
   echo = &lm->echoes[index];
@@ -1372,6 +1375,9 @@ bng_l2tp_session_del (u32 tunnel_index, u16 local_session_id)
   if (sess->flags & BNG_L2TP_S_SCHED)
     bng_qos_sched_free_of (lm->qos, sess->scheduler);
   t->n_sessions--;
+  if (lm->card_call)
+    lm->card_call (&t->local, (t->flags & BNG_L2TP_T_IP6) != 0,
+		   local_session_id, 0);
   /* The slot no longer says "bridged": the bridge node tests the flag
    * of whatever index it is handed, and one that outlived its session
    * must fail there. */
@@ -1517,6 +1523,10 @@ bng_l2tp_main_loop_enter (vlib_main_t *vm)
   bng_l2tp_spread_enter ();
   lm->card_address[0] =
     vlib_get_plugin_symbol ("dpdk_plugin.so", "dpdk_l2tp_spread_address");
+  lm->card_call =
+    vlib_get_plugin_symbol ("dpdk_plugin.so", "dpdk_l2tp_spread_call");
+  lm->card_offset =
+    vlib_get_plugin_symbol ("dpdk_plugin.so", "dpdk_l2tp_spread_offset");
   lm->card_address[1] = vlib_get_plugin_symbol (
     "af_packet_plugin.so", "af_packet_l2tp_spread_address");
   vlib_log_notice (lm->log_class,

@@ -406,6 +406,9 @@ typedef struct
    * is on, and so could be off. */
   u32 *delivered;
   u32 *delivered_was;
+  /* Where the session id was in the last such frame over IPv4 that was
+   * off its worker, from the frame's start. */
+  u16 *sid_offset;
 } bng_l2tp_per_thread_t;
 
 /* A local address tunnels end at, and how many tunnels and circuits. */
@@ -424,6 +427,7 @@ typedef struct
   clib_bitmap_t *arrives_on; /* threads its tunnels arrive on */
   clib_bitmap_t *spared;     /* those of them given none of its calls */
   u8 *idle; /* by thread: seconds since a tunnel arrived there */
+  u16 sid_offset; /* what its card was last told */
   u8 delivered_secs; /* seconds the card alone has delivered */
   /* The worker of a call by its session id's top octet, the bucket and
    * four of the random bits below it: fifteen buckets do not divide
@@ -497,6 +501,11 @@ typedef struct
    * not loaded, and then it is told nothing. */
   void (*card_address[2]) (const ip46_address_t *address, u8 is_ip6,
 			   u8 is_add);
+  /* The dpdk plugin's entries for a card that takes a rule a call and
+   * has to be told where in the frame the session id is; 0 as above. */
+  void (*card_call) (const ip46_address_t *address, u8 is_ip6,
+		     u16 session_id, u8 is_add);
+  void (*card_offset) (u32 sw_if_index, u32 offset);
   /* The same addresses, for the spread at receive, and what it keeps of
    * each interface (bng_l2tp_spread.c). */
   bng_l2tp_local_t *locals;
