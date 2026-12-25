@@ -1478,10 +1478,10 @@ static clib_error_t *
 bng_ipoe_main_loop_enter (vlib_main_t *vm)
 {
   bng_ipoe_main_t *pm = &bng_ipoe_main;
-  pm->fq_input = vlib_frame_queue_main_init (bng_ipoe_input_node.index, 0);
-  pm->fq_input6 = vlib_frame_queue_main_init (bng_ipoe_input6_node.index, 0);
-  pm->fq_encap4 = vlib_frame_queue_main_init (bng_ipoe_encap4_node.index, 0);
-  pm->fq_encap6 = vlib_frame_queue_main_init (bng_ipoe_encap6_node.index, 0);
+  pm->fq_input = vlib_frame_queue_main_init (bng_ipoe_input_node.index, bng_qos_handoff_nelts ());
+  pm->fq_input6 = vlib_frame_queue_main_init (bng_ipoe_input6_node.index, bng_qos_handoff_nelts ());
+  pm->fq_encap4 = vlib_frame_queue_main_init (bng_ipoe_encap4_node.index, bng_qos_handoff_nelts ());
+  pm->fq_encap6 = vlib_frame_queue_main_init (bng_ipoe_encap6_node.index, bng_qos_handoff_nelts ());
   /* The workers' queue to the main thread's BFD node (bng_ipoe_bfd.h). */
   pm->bfd_fq = vlib_frame_queue_main_init (bng_ipoe_bfd_main_node.index, 0);
   /* bng_punt has registered its nodes by now, if it is loaded: the

@@ -551,7 +551,7 @@ cgnat_pool_command_fn (vlib_main_t *vm, unformat_input_t *input,
 			  .icmp_timeout = 60,
 			  .port_key = 0x5eed5eed5eed5eedULL };
   int del = 0, rv;
-  u32 v;
+  u32 v, w;
   ip4_address_t addr;
 
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
@@ -577,13 +577,16 @@ cgnat_pool_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	  if (v < 32)
 	    pfx->fp_addr.ip4.as_u32 &= clib_host_to_net_u32 (~0u << (32 - v));
 	}
-      else if (unformat (input, "ports %u-%u", &a.port_range_start,
-			 &a.port_range_end))
-	;
-      else if (unformat (input, "block-size %u", &a.block_size))
-	;
-      else if (unformat (input, "max-blocks %u", &a.max_blocks))
-	;
+      /* %u writes four octets, more than these fields have. */
+      else if (unformat (input, "ports %u-%u", &v, &w))
+	{
+	  a.port_range_start = v;
+	  a.port_range_end = w;
+	}
+      else if (unformat (input, "block-size %u", &v))
+	a.block_size = v;
+      else if (unformat (input, "max-blocks %u", &v))
+	a.max_blocks = v;
       else if (unformat (input, "max-sessions-per-subscriber %u",
 			 &a.max_sessions_per_subscriber))
 	;
@@ -826,8 +829,8 @@ cgnat_main_loop_enter (vlib_main_t *vm)
   /* in2out hands off into itself on the owner (the feature node, so
    * vnet_feature_next holds there; cgnat.h CGNAT_BUFFER_F_HANDED_OFF);
    * out2in into its owner copy, which leaves by explicit nexts. */
-  cm->fq_in2out = vlib_frame_queue_main_init (cgnat_in2out_node.index, 0);
-  cm->fq_out2in = vlib_frame_queue_main_init (cgnat_out2in_owner_node.index, 0);
+  cm->fq_in2out = vlib_frame_queue_main_init (cgnat_in2out_node.index, bng_qos_handoff_nelts ());
+  cm->fq_out2in = vlib_frame_queue_main_init (cgnat_out2in_owner_node.index, bng_qos_handoff_nelts ());
   cm->apply_node_index = cgnat_mapping_apply_node.index;
   cm->sweep_node_index = cgnat_sweep_node.index;
   return 0;

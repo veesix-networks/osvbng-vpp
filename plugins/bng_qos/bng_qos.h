@@ -734,6 +734,16 @@ bng_qos_owner_seed (u32 fib_index, u32 ip4_net)
   return (u32) clib_xxhash (((u64) fib_index << 32) | ip4_net);
 }
 
+/* The places in a queue that hands packets to their owner: 64, VPP's
+ * default, for each worker that may write it. With one such share between
+ * them all eight workers filled it in a burst, and a box of rate limited
+ * subscribers began to lose packets at a third of what it carries. */
+static inline u32
+bng_qos_handoff_nelts (void)
+{
+  return clib_min (1024, max_pow2 (64 * clib_max (1, vlib_num_workers ())));
+}
+
 /* A session plugin's reads of a policer it may not have (qm NULL when
  * bng_qos is absent, the index BNG_QOS_NO_POLICER for none). */
 static inline const bng_qos_policer_cfg_t *
