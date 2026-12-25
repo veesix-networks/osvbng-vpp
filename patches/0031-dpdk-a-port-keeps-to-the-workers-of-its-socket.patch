@@ -1,0 +1,146 @@
+Problem: on a machine with two CPU sockets a port's frames were shared over the workers of both (osvbng #933). A frame then crosses between the sockets, and is handed back over when its subscriber's limit, shaper or CGNAT is worked, which bng_qos keeps on the port's socket. Six workers on the card's socket carried more than those and six on the other: 25.0 million packets a second to subscribers with a rate limit each, against 17.8.
+Fix: osvbng names each port's workers in its dev section, those of the port's own socket. dpdk-spread, which shares out what a device does not hash, hands to the workers of the device's NUMA node, or to all where it has none there. A dev section's list may name more workers than the device has receive queues, which wrote past the end of them, and each port's first queue is another worker's as patch 0025 has it for a port without a list. Nothing changes on a machine with one socket.
+Upstream: the list longer than the queues is worth proposing to FD.io.
+Upstream-Status: pending
+
+--- a/src/plugins/dpdk/device/init.c
++++ b/src/plugins/dpdk/device/init.c
+@@ -371,12 +371,28 @@ dpdk_restart_pending (vlib_main_t *vm, dpdk_main_t *dm)
+     }
+ }
+ 
++/* The threads that poll a port's first queue. */
++static uword *taken;
++
++/* Which of a port's named workers is to poll its first queue: the first that
++ * polls no other port's yet, or the first of all when each does. */
++static u32
++dpdk_first_queue_of (const u32 *named)
++{
++  u32 at = 0;
++
++  while (at < vec_len (named) && clib_bitmap_get (taken, named[at]))
++    at++;
++  at %= vec_len (named);
++  taken = clib_bitmap_set (taken, named[at], 1);
++  return at;
++}
++
+ /* The next worker VPP gives a queue to moved to one that polls no port's
+  * first queue yet, or left where it is when each does. */
+ static void
+ dpdk_first_queue_thread (vnet_device_main_t *vdm)
+ {
+-  static uword *taken;
+   u32 first = vdm->first_worker_thread_index;
+   u32 n = vdm->last_worker_thread_index - first + 1;
+ 
+@@ -705,14 +721,24 @@ dpdk_lib_init (dpdk_main_t * dm)
+       vnet_hw_if_set_input_node (vnm, xd->hw_if_index, dpdk_input_node.index);
+       if (devconf->workers)
+ 	{
++	  /* A device may have fewer queues than workers were named. The
++	   * first queue, where what the device does not hash arrives, is
++	   * another worker's for each port here as well. */
++	  u32 *named = 0, at = 0, n;
+ 	  int j;
+-	  q = 0;
++
+ 	  clib_bitmap_foreach (j, devconf->workers)
++	    vec_add1 (named, vdm->first_worker_thread_index + j);
++	  n = vec_len (named);
++	  if (xd->conf.n_rx_queues > 1)
++	    at = dpdk_first_queue_of (named);
++	  for (q = 0; q < clib_min (xd->conf.n_rx_queues, n); q++)
+ 	    {
+ 	      dpdk_rx_queue_t *rxq = vec_elt_at_index (xd->rx_queues, q);
+ 	      rxq->queue_index = vnet_hw_if_register_rx_queue (
+-		vnm, xd->hw_if_index, q++, vdm->first_worker_thread_index + j);
++		vnm, xd->hw_if_index, q, named[(at + q) % n]);
+ 	    }
++	  vec_free (named);
+ 	}
+       else
+ 	{
+--- a/src/plugins/dpdk/device/spread.c
++++ b/src/plugins/dpdk/device/spread.c
+@@ -68,6 +68,10 @@ typedef struct
+   u16 *lines_next_by_port;
+   /* by DPDK port, what the node may hand out there: DPDK_SPREAD_F_* */
+   u8 flags_by_port_id[RTE_MAX_ETHPORTS];
++  /* by DPDK port, the threads it hands to: the workers of the device's own
++   * NUMA node, or all of them where it has none. A vector is made before the
++   * node is first on the port and is not written again. */
++  u16 *workers_by_port_id[RTE_MAX_ETHPORTS];
+ } dpdk_spread_main_t;
+ 
+ extern dpdk_spread_main_t dpdk_spread_main;
+@@ -204,8 +208,9 @@ VLIB_NODE_FN (dpdk_spread_node)
+ {
+   dpdk_spread_main_t *mm = &dpdk_spread_main;
+   const u64 hashed = RTE_MBUF_F_RX_RSS_HASH | RTE_MBUF_F_RX_FDIR;
+-  u32 self = vm->thread_index, n_workers = vlib_num_workers ();
+-  int spare = n_workers >= 3;
++  u32 self = vm->thread_index, port = ~0, self_at = 0, n_workers = 0;
++  const u16 *workers = 0;
++  int spare = 0;
+   u32 *from = vlib_frame_vector_args (frame), n_left = frame->n_vectors;
+   vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
+   u32 stay[VLIB_FRAME_SIZE], go[VLIB_FRAME_SIZE], n_stay = 0, n_go = 0;
+@@ -231,9 +236,17 @@ VLIB_NODE_FN (dpdk_spread_node)
+ 				b[0]->current_length, flags);
+       if (hash)
+ 	{
+-	  /* over every worker but this one, or over all */
+-	  t = 1 + (u32) (((u64) hash * (n_workers - spare)) >> 32);
+-	  t += spare && t >= self;
++	  if (PREDICT_FALSE (mb->port != port))
++	    {
++	      port = mb->port;
++	      workers = mm->workers_by_port_id[port];
++	      n_workers = vec_len (workers);
++	      self_at = vec_search (workers, self);
++	      spare = n_workers >= 3 && self_at != ~0;
++	    }
++	  /* over every worker of the port's but this one, or over all */
++	  t = (u32) (((u64) hash * (n_workers - spare)) >> 32);
++	  t = workers[t + (spare && t >= self_at)];
+ 	  if (PREDICT_FALSE (b[0]->flags & VLIB_BUFFER_IS_TRACED))
+ 	    {
+ 	      dpdk_spread_trace_t *tr =
+@@ -376,6 +389,26 @@ dpdk_device_refused_rule (dpdk_device_t *xd)
+   dpdk_device_say (xd, &xd->said_refused, "rules-refused", ++xd->n_rules_refused);
+ }
+ 
++/* The workers a device's frames are handed to. One on another socket than
++ * the device costs the box more than it carries (osvbng #933). */
++static u16 *
++dpdk_spread_workers (dpdk_device_t *xd)
++{
++  u8 numa = vnet_get_hw_interface (vnet_get_main (), xd->hw_if_index)->numa_node;
++  u16 *near = 0, *all = 0;
++
++  for (u32 t = 1; t <= vlib_num_workers (); t++)
++    {
++      vec_add1 (all, t);
++      if (vlib_get_main_by_index (t)->numa_node == numa)
++	vec_add1 (near, t);
++    }
++  if (vec_len (near) == 0)
++    return all;
++  vec_free (all);
++  return near;
++}
++
+ /* The node on each device that needs it and on no other. */
+ void
+ dpdk_spread_update (void)
+@@ -406,6 +439,8 @@ dpdk_spread_update (void)
+ 
+       if (want == xd->spread_on && flags == mm->flags_by_port_id[xd->port_id])
+ 	continue;
++      if (!mm->workers_by_port_id[xd->port_id])
++	mm->workers_by_port_id[xd->port_id] = dpdk_spread_workers (xd);
+       vlib_worker_thread_barrier_sync (vm);
+       mm->flags_by_port_id[xd->port_id] = flags;
+       if (want != xd->spread_on &&
