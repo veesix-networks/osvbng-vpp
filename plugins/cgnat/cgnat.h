@@ -57,7 +57,7 @@
 #include <cgnat/cgnat_ref.h>
 
 #define CGNAT_API_MAJOR 1
-#define CGNAT_API_MINOR 4
+#define CGNAT_API_MINOR 5
 
 /* The arrays of cgnat.api. */
 #define CGNAT_MAX_INSIDE_VRFS	   16
@@ -473,7 +473,8 @@ typedef struct
 
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline1);
   /* The control plane's view. */
-  u32 max_sessions;
+  u32 max_sessions; /* as asked, 0 for as many as there is room for */
+  u32 capacity;	    /* what the pool was made for (cgnat_store_fit) */
   u32 inside_fib_indices[CGNAT_MAX_INSIDE_VRFS];
   u8 n_inside;
   u8 valid;
@@ -521,6 +522,8 @@ typedef struct
   /* The in2out owner table: (fib << 32 | inside addr) to (owner << 32 |
    * mapping index on that owner). Owners write their own entries. */
   clib_bihash_8_8_t owner_table;
+  /* The mappings' memory, 0 before the first pool (cgnat_mappings_make). */
+  clib_mem_heap_t *mapping_heap;
   cgnat_per_thread_t *per_thread;
 
   /* The interfaces cgnat-in2out is enabled on, for the dump. */
@@ -658,6 +661,8 @@ typedef struct
   u8 remake; /* with new session tables */
 } cgnat_store_t;
 
+u32 cgnat_store_fit (u32 pool_index, u32 asked, u64 outside_ports, int *again);
+int cgnat_mappings_make (void);
 int cgnat_store_make (u32 pool_index, u32 max_sessions, cgnat_store_t **out);
 void cgnat_store_swap (u32 pool_index, cgnat_store_t *st, f64 now);
 void cgnat_store_free (cgnat_store_t *st);

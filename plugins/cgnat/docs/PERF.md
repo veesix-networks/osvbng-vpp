@@ -439,3 +439,17 @@ packets a second: one worker 3.75 up and 6.05 down with both; eight workers
 12.38 and 16.34 against 12.66 and 16.79, where a rate limit each, which has
 nothing of this plugin, read 16.44 and 21.41 against 16.85 and 21.73 in the same
 two runs.
+
+## A pool that sizes itself (osvbng ADR 0139), 2026-12-25
+
+VPP in a container of 8 GB, four workers, a pool of a /20, resident memory:
+
+| | sessions made for | time | memory |
+| - | - | - | - |
+| no pool | - | - | 98 MB, 63 MB of VPP's heap, where it was 249 |
+| `max_sessions` 0 | 3,933,456 | 0.30 s | 1.4 GB |
+| `max_sessions` 40 million | 16,205,333, and the log says so | 1.0 s | 5.5 GB |
+| the pool deleted | - | - | 120 MB |
+
+A pool of a /28 under traffic, 37,000 sessions, given a second prefix: 37,000
+sessions, none made again. The same two prefixes in the other order: no barrier.

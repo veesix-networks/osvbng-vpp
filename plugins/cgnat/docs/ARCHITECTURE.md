@@ -157,8 +157,8 @@ check comes first and a full pool is a counted refusal, never a
 `pool_get` past the end from a worker. All of a pool's memory is made
 with it (`cgnat_memory.c`, osvbng ADR 0138): the sessions and the EIM
 entries in a heap of their own, never VPP's, the tables in mappings of
-their own, every page written before the barrier, and a pool the
-machine has not the memory for refused. Per worker, the first two also
+their own, every page written before the barrier, for as many sessions as
+there is memory for (`cgnat_store_fit`, osvbng ADR 0139). Per worker, the first two also
 per pool:
 
 - the EIM index (`cgnat_ref.h`), (fib, protocol, inside address, inside port) to the

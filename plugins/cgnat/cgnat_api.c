@@ -118,6 +118,7 @@ send_pool_details (vl_api_registration_t *reg, u32 context, cgnat_pool_t *p)
   rmp->max_sessions_per_subscriber = htonl (p->max_sessions_per_subscriber);
   rmp->session_rate_limit = htonl (p->session_rate_limit);
   rmp->max_sessions = htonl (p->max_sessions);
+  rmp->session_capacity = htonl (p->capacity);
   rmp->port_reuse_timeout = htonl ((u32) p->port_reuse_timeout);
   rmp->udp_timeout = htonl ((u32) p->timeout[CGNAT_LRU_UDP]);
   rmp->tcp_established_timeout =
