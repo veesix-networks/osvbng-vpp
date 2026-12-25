@@ -413,3 +413,29 @@ API handlers would have run under the API framework's barrier for the
 same reason, which would have put a barrier under every mapping call
 without the plugin counting it. The 1.1 debug run with four workers
 caught the owner copy's arc next (above).
+
+## A pool's memory (osvbng ADR 0138), 2026-12-25
+
+On a DL360 Gen10 (Xeon Gold 5120, 2.2 GHz), the pool made by the CLI:
+
+| `max_sessions` | before | after |
+| - | - | - |
+| 1 million | made, from VPP's 4 GB heap | 0.17 s, 0.4 GB of its own |
+| 8 million | made, 1.2 GB of the heap | 1.0 s, 2.7 GB of its own |
+| 40 million | VPP aborts | 5.8 s, 17 GB of its own |
+| 400 million | not tried | refused: 147 GB needed, 146 GB there |
+
+VPP's heap did not move while 6.5 million sessions were opened, where it had
+grown by 0.7 GB.
+
+With a ConnectX-5, 61,440 IPoE subscribers and eight workers (osvbng
+`tests/hw/qualify.py run nat`), 128 byte frames, none lost: 10.2 million packets
+a second from subscribers with 430,080 sessions and with 10,014,720, and 12.2
+and 12.0 million to them. 7 million sessions a second opened. A pool of 10
+million sessions emptied and made again in 1.7 s.
+
+Against the build before, 3,840 subscribers and 142,080 sessions, millions of
+packets a second: one worker 3.75 up and 6.05 down with both; eight workers
+12.38 and 16.34 against 12.66 and 16.79, where a rate limit each, which has
+nothing of this plugin, read 16.44 and 21.41 against 16.85 and 21.73 in the same
+two runs.
