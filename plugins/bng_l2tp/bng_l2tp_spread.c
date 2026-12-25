@@ -220,6 +220,15 @@ VLIB_NODE_FN (bng_l2tp_spread_node)
 	    {
 	      off[port]++;
 	      sid_offset[port] = offset0;
+	      /* The port's card is told where the id is at once and not at
+	       * the next second: until it has its rules one worker hands
+	       * out every call, and loses what is over its rate. */
+	      if (PREDICT_FALSE (p->sid_offset == 0 && offset0 &&
+				 lm->card_offset &&
+				 off[port] % BNG_L2TP_SPREAD_ON == 0))
+		vlib_process_signal_event_mt (vm,
+					      bng_l2tp_echo_process_node.index,
+					      BNG_L2TP_ECHO_EVENT_SPREAD, 0);
 	    }
 	}
       if (t0 != 0 && t0 != thread_index)
@@ -497,20 +506,20 @@ spread_members (bng_l2tp_main_t *lm, u32 sw_if_index)
 }
 
 /* The cards of a port, or of an aggregate's members, told where in a
- * frame the session id is. */
+ * frame the session id is. The workers run meanwhile: a card may make two
+ * thousand rules here, and an 82599 has to see its rings read to make its
+ * first (dpdk patch 0029). Its rules are the main thread's alone. */
 static void
 spread_card_offset (bng_l2tp_main_t *lm, u32 sw_if_index, u32 offset)
 {
   bond_if_t *bif = bond_get_bond_if_by_sw_if_index (sw_if_index);
   u32 *member;
 
-  vlib_worker_thread_barrier_sync (lm->vlib_main);
   if (bif)
     vec_foreach (member, bif->members)
       lm->card_offset (*member, offset);
   else
     lm->card_offset (sw_if_index, offset);
-  vlib_worker_thread_barrier_release (lm->vlib_main);
 }
 
 /* From the plugin's process, once a second and when a worker says that
