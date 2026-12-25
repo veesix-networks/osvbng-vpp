@@ -425,6 +425,7 @@ typedef struct
   u32 port;		  /* the interface it is a sub-interface of, or itself */
   u8 spread;		  /* its calls are spread at receive */
   u8 on_arc; /* the node is on this device's arc: a port, or a member */
+  u32 said;  /* the statistics entry that says so, 0 for none yet */
   clib_bitmap_t *arrives_on; /* threads its tunnels arrive on */
   clib_bitmap_t *spared;     /* those of them given none of its calls */
   u8 *idle; /* by thread: seconds since a tunnel arrived there */

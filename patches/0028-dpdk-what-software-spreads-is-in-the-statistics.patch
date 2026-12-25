@@ -1,0 +1,116 @@
+Problem: which kinds of traffic a device leaves to software to share over the workers, and whether it refused a rule, was said once in the log. A control plane that wants to show it would have to read the log or ask, and an operator could not see why one worker carries a port.
+Fix: each is a value in the statistics segment, /receive-spread/<sw_if_index>/ software-mpls, software-two-tags, software-lines and rules-refused, written by the main thread when it changes. Reading one holds no worker.
+Upstream: not submitted yet; the nodes it reports on are patches 0018 to 0025.
+Upstream-Status: pending
+
+--- a/src/plugins/dpdk/device/common.c
++++ b/src/plugins/dpdk/device/common.c
+@@ -827,10 +827,13 @@ dpdk_device_spread (dpdk_device_t *xd)
+     }
+ 
+   if (n_refused)
+-    dpdk_log_warn ("[%u] a rule that spreads frames over the receive queues "
+-		   "was refused (%s): frames the device does not hash may "
+-		   "arrive on one queue",
+-		   xd->port_id, why);
++    {
++      dpdk_log_warn ("[%u] a rule that spreads frames over the receive queues "
++		     "was refused (%s): frames the device does not hash may "
++		     "arrive on one queue",
++		     xd->port_id, why);
++      dpdk_device_refused_rule (xd);
++    }
+   else if (no_tables[0])
+     dpdk_log_notice ("[%u] frames the device does not hash are spread over "
+ 		     "its %u receive queues by source MAC address (%u rules); "
+@@ -1304,6 +1307,7 @@ dpdk_device_spread_l2tp (vlib_main_t *vm, dpdk_device_t *xd)
+ 	  dpdk_log_warn ("[%u] a rule for L2TP behind two tags was refused "
+ 			 "(%s): such a tunnel arrives on one queue",
+ 			 xd->port_id, r.why);
++	  dpdk_device_refused_rule (xd);
+ 	}
+       else
+ 	dpdk_log_notice ("[%u] L2TP over IPv%u behind two tags, the outer "
+@@ -1322,6 +1326,7 @@ dpdk_device_spread_l2tp (vlib_main_t *vm, dpdk_device_t *xd)
+ 		     "of an L2TP tunnel was refused (%s): a tunnel arrives "
+ 		     "on one queue and its calls are handed to their workers",
+ 		     xd->port_id, r.why);
++      dpdk_device_refused_rule (xd);
+     }
+   else
+     dpdk_log_notice ("[%u] the calls of an L2TP tunnel to %u local "
+@@ -1454,6 +1459,7 @@ dpdk_l2tp_call_flow_add (dpdk_device_t *xd, u32 index)
+   dpdk_log_warn ("[%u] a rule that gives a queue its call of an L2TP tunnel "
+ 		 "was refused (%s): its calls are handed to their workers",
+ 		 xd->port_id, e.message ? e.message : "no reason given");
++  dpdk_device_refused_rule (xd);
+   xd->l2tp_sid_offset = 0;
+ }
+ 
+--- a/src/plugins/dpdk/device/dpdk.h
++++ b/src/plugins/dpdk/device/dpdk.h
+@@ -267,6 +267,10 @@ typedef struct
+   u32 n_l2tp_call_flows;
+   /* dpdk-spread is on the receive arc */
+   u8 spread_on;
++  /* the statistics entries that say what software shares out for the device
++   * and how many rules it refused (dpdk_device_say); 0, not made yet */
++  u32 said_mpls, said_two_tags, said_lines, said_refused;
++  u32 n_rules_refused;
+ 
+   /* set by the PMD's RTE_ETH_EVENT_INTR_RESET (an interrupt thread),
+    * taken by dpdk-process, which restarts the port */
+@@ -461,6 +465,8 @@ void dpdk_device_stop (dpdk_device_t * xd);
+ void dpdk_device_double_vlan (dpdk_device_t *xd, int force);
+ void dpdk_l2tp_spread_again (void);
+ void dpdk_spread_update (void);
++void dpdk_device_say (dpdk_device_t *xd, u32 *entry, char *what, u64 value);
++void dpdk_device_refused_rule (dpdk_device_t *xd);
+ int dpdk_port_state_callback (dpdk_portid_t port_id,
+ 			      enum rte_eth_event_type type,
+ 			      void *param, void *ret_param);
+--- a/src/plugins/dpdk/device/spread.c
++++ b/src/plugins/dpdk/device/spread.c
+@@ -41,6 +41,7 @@
+ #include <vnet/mpls/packet.h>
+ #include <vnet/ip/ip.h>
+ #include <dpdk/buffer.h>
++#include <vlib/stats/stats.h>
+ #include <dpdk/device/dpdk.h>
+ #include <dpdk/device/dpdk_priv.h>
+ 
+@@ -357,6 +358,24 @@ dpdk_spread_tags (dpdk_device_t *xd)
+ 	  xd->double_vlan_tpid != ethernet_get_s_tag_type (xd->hw_if_index));
+ }
+ 
++/* What is so of a device, as a value in the statistics segment: read from
++ * there by whoever wants to know, with no message and no worker held. Only
++ * the main thread writes one, when it changes. */
++void
++dpdk_device_say (dpdk_device_t *xd, u32 *entry, char *what, u64 value)
++{
++  if (*entry == 0)
++    *entry = vlib_stats_add_gauge ("/receive-spread/%u/%s", xd->sw_if_index, what);
++  if (*entry != CLIB_U32_MAX)
++    vlib_stats_set_gauge (*entry, value);
++}
++
++void
++dpdk_device_refused_rule (dpdk_device_t *xd)
++{
++  dpdk_device_say (xd, &xd->said_refused, "rules-refused", ++xd->n_rules_refused);
++}
++
+ /* The node on each device that needs it and on no other. */
+ void
+ dpdk_spread_update (void)
+@@ -394,6 +413,9 @@ dpdk_spread_update (void)
+ 				       xd->sw_if_index, want, 0, 0) == 0)
+ 	xd->spread_on = want;
+       vlib_worker_thread_barrier_release (vm);
++      dpdk_device_say (xd, &xd->said_mpls, "software-mpls", want && mpls);
++      dpdk_device_say (xd, &xd->said_two_tags, "software-two-tags", want && tags);
++      dpdk_device_say (xd, &xd->said_lines, "software-lines", want && lines);
+       if (!want)
+ 	dpdk_log_notice ("[%u] nothing is left to spread at receive",
+ 			 xd->port_id);
