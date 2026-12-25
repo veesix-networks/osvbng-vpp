@@ -67,8 +67,9 @@ cgnat_table_bytes (const cgnat_table_t *t)
   return ((uword) t->mask + 1) * sizeof (cgnat_slot_t);
 }
 
-/* A table for `capacity` entries, empty, every page present. */
-static inline void
+/* A table for `capacity` entries, empty, every page present; 0 when the
+ * kernel gives no memory for it. */
+static inline int
 cgnat_table_init (cgnat_table_t *t, u32 capacity)
 {
   u32 log2 = CGNAT_TABLE_MIN_LOG2;
@@ -80,7 +81,8 @@ cgnat_table_init (cgnat_table_t *t, u32 capacity)
   t->n_entries = 0;
   bytes = cgnat_table_bytes (t);
   t->slots = clib_mem_vm_alloc (bytes);
-  ASSERT (t->slots);
+  if (!t->slots)
+    return 0;
   /* Transparent huge pages where the kernel grants them (a random
    * slot in a table of tens of megabytes is a TLB miss on 4 KB pages),
    * and every page written now, under the pool change's barrier: left
@@ -88,9 +90,18 @@ cgnat_table_init (cgnat_table_t *t, u32 capacity)
    * row, which read 1180 clocks cold on the dev box against the
    * bihash's 912 (the hash scatters the first touches over every page
    * of the table). 64 MB a table at a million sessions, written once
-   * per pool change. */
+   * per pool change, before the barrier (cgnat_memory.c). */
   madvise (t->slots, bytes, MADV_HUGEPAGE);
   clib_memset (t->slots, 0, bytes);
+  return 1;
+}
+
+/* Every entry gone, the memory kept. */
+static inline void
+cgnat_table_reset (cgnat_table_t *t)
+{
+  clib_memset (t->slots, 0, cgnat_table_bytes (t));
+  t->n_entries = 0;
 }
 
 static inline void

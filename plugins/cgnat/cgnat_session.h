@@ -170,17 +170,70 @@ cgnat_port_release (cgnat_mapping_t *m, const cgnat_pool_t *p, u32 block,
   m->ports_in_use--;
 }
 
+/* The hashes of an endpoint entry's two keys. */
+static_always_inline u32
+cgnat_eim_hash (u32 fib_index, u8 proto, u32 inside_net, u16 inside_port)
+{
+  u64 key[2];
+  cgnat_eim_key (key, fib_index, proto, inside_net, inside_port);
+  return cgnat_table_hash (key);
+}
+
+static_always_inline u32
+cgnat_outside_hash (u32 outside_net, u16 outside_port, u8 proto)
+{
+  u64 key[2] = { cgnat_reverse_key (outside_net, outside_port, proto), 0 };
+  return cgnat_table_hash (key);
+}
+
 /* The EIM entry of an inside endpoint, or 0. */
 static_always_inline cgnat_eim_t *
 cgnat_eim_find (cgnat_per_thread_t *pt, const cgnat_mapping_t *m, u8 proto,
 		u16 inside_port, u32 *eim_index)
 {
-  clib_bihash_kv_16_8_t kv;
-  cgnat_eim_key (&kv, m->fib_index, proto, m->inside.as_u32, inside_port);
-  if (clib_bihash_search_inline_16_8 (&pt->eim_table, &kv))
-    return 0;
-  *eim_index = (u32) kv.value;
-  return pool_elt_at_index (pt->eims, *eim_index);
+  cgnat_pool_per_thread_t *pp = &pt->pools[m->pool_index];
+  u32 hash = cgnat_eim_hash (m->fib_index, proto, m->inside.as_u32, inside_port);
+  for (u32 i = hash & pp->eim_refs.mask;; i = (i + 1) & pp->eim_refs.mask)
+    {
+      cgnat_ref_t r = pp->eim_refs.slots[i];
+      if (!r.ref)
+	return 0;
+      if (r.hash == hash)
+	{
+	  cgnat_eim_t *e = pool_elt_at_index (pp->eims, r.ref - 1);
+	  if (e->inside.as_u32 == m->inside.as_u32 && e->inside_port == inside_port &&
+	      e->proto == proto && e->fib_index == m->fib_index)
+	    {
+	      *eim_index = r.ref - 1;
+	      return e;
+	    }
+	}
+    }
+}
+
+/* The EIM entry an outside port of a pool was given to, or 0. */
+static_always_inline cgnat_eim_t *
+cgnat_eim_of_outside (cgnat_per_thread_t *pt, u32 pool_index, u32 outside_net,
+		      u16 outside_port, u8 proto, u32 *eim_index)
+{
+  cgnat_pool_per_thread_t *pp = &pt->pools[pool_index];
+  u32 hash = cgnat_outside_hash (outside_net, outside_port, proto);
+  for (u32 i = hash & pp->outside_refs.mask;; i = (i + 1) & pp->outside_refs.mask)
+    {
+      cgnat_ref_t r = pp->outside_refs.slots[i];
+      if (!r.ref)
+	return 0;
+      if (r.hash == hash)
+	{
+	  cgnat_eim_t *e = pool_elt_at_index (pp->eims, r.ref - 1);
+	  if (e->outside.as_u32 == outside_net && e->outside_port == outside_port &&
+	      e->proto == proto)
+	    {
+	      *eim_index = r.ref - 1;
+	      return e;
+	    }
+	}
+    }
 }
 
 /* The EIM entry of an inside endpoint, or a fresh one with a port
@@ -190,7 +243,7 @@ cgnat_eim_get (cgnat_per_thread_t *pt, const cgnat_pool_t *p,
 	       cgnat_mapping_t *m, u32 mapping_index, u8 proto,
 	       u16 inside_port, f64 now, u32 *eim_index)
 {
-  clib_bihash_kv_16_8_t kv;
+  cgnat_pool_per_thread_t *pp = &pt->pools[m->pool_index];
   cgnat_eim_t *e;
   u16 outside_port;
   u32 block;
@@ -201,9 +254,8 @@ cgnat_eim_get (cgnat_per_thread_t *pt, const cgnat_pool_t *p,
   block = cgnat_port_take (m, p, proto, inside_port, now, &outside_port);
   if (block == ~0)
     return 0;
-  pool_get_zero (pt->eims, e);
-  *eim_index = e - pt->eims;
-  cgnat_eim_key (&kv, m->fib_index, proto, m->inside.as_u32, inside_port);
+  pool_get_zero (pp->eims, e);
+  *eim_index = e - pp->eims;
   e->fib_index = m->fib_index;
   e->inside = m->inside;
   e->outside = m->blocks[block].outside;
@@ -212,13 +264,11 @@ cgnat_eim_get (cgnat_per_thread_t *pt, const cgnat_pool_t *p,
   e->proto = proto;
   e->block = block;
   e->mapping_index = mapping_index;
-  kv.value = *eim_index;
-  clib_bihash_add_del_16_8 (&pt->eim_table, &kv, 1);
-  clib_bihash_kv_8_8_t rkv = {
-    .key = cgnat_reverse_key (e->outside.as_u32, outside_port, proto),
-    .value = *eim_index,
-  };
-  clib_bihash_add_del_8_8 (&pt->reverse_table, &rkv, 1);
+  cgnat_ref_add (&pp->eim_refs,
+		 cgnat_eim_hash (m->fib_index, proto, m->inside.as_u32, inside_port),
+		 *eim_index);
+  cgnat_ref_add (&pp->outside_refs,
+		 cgnat_outside_hash (e->outside.as_u32, outside_port, proto), *eim_index);
   return e;
 }
 
@@ -227,17 +277,17 @@ cgnat_eim_free (cgnat_per_thread_t *pt, const cgnat_pool_t *p,
 		cgnat_mapping_t *m, cgnat_eim_t *e, int closed_cleanly,
 		f64 now)
 {
-  clib_bihash_kv_16_8_t kv;
-  clib_bihash_kv_8_8_t rkv = {
-    .key = cgnat_reverse_key (e->outside.as_u32, e->outside_port, e->proto),
-  };
-  cgnat_eim_key (&kv, e->fib_index, e->proto, e->inside.as_u32,
-		 e->inside_port);
-  clib_bihash_add_del_16_8 (&pt->eim_table, &kv, 0);
-  clib_bihash_add_del_8_8 (&pt->reverse_table, &rkv, 0);
+  cgnat_pool_per_thread_t *pp = &pt->pools[m->pool_index];
+  u32 index = e - pp->eims;
+
+  cgnat_ref_del (&pp->eim_refs,
+		 cgnat_eim_hash (e->fib_index, e->proto, e->inside.as_u32, e->inside_port),
+		 index);
+  cgnat_ref_del (&pp->outside_refs,
+		 cgnat_outside_hash (e->outside.as_u32, e->outside_port, e->proto), index);
   cgnat_port_release (m, p, e->block, e->proto, e->outside_port, closed_cleanly,
 		      now);
-  pool_put (pt->eims, e);
+  pool_put (pp->eims, e);
 }
 
 /* A remote address noted on the EIM entry for address-dependent
@@ -306,7 +356,7 @@ cgnat_session_free (cgnat_per_thread_t *pt, const cgnat_pool_t *p,
 {
   cgnat_pool_per_thread_t *pp = &pt->pools[s->pool_index];
   cgnat_mapping_t *m = pool_elt_at_index (pt->mappings, s->mapping_index);
-  cgnat_eim_t *e = pool_elt_at_index (pt->eims, s->eim_index);
+  cgnat_eim_t *e = pool_elt_at_index (pp->eims, s->eim_index);
   u64 k_in[2], k_out[2];
   u32 index = s - pp->sessions;
 

@@ -48,13 +48,13 @@
 #include <vnet/ip/ip4_packet.h>
 #include <vnet/dpo/dpo.h>
 #include <vnet/fib/fib_source.h>
-#include <vppinfra/bihash_16_8.h>
 #include <vppinfra/bihash_8_8.h>
 #include <vppinfra/bitmap.h>
 #include <vppinfra/xxhash.h>
 #include <vlib/log.h>
 #include <bng_qos/bng_qos.h>
 #include <cgnat/cgnat_table.h>
+#include <cgnat/cgnat_ref.h>
 
 #define CGNAT_API_MAJOR 1
 #define CGNAT_API_MINOR 4
@@ -348,6 +348,14 @@ typedef struct
   cgnat_session_t *sessions;
   u32 capacity;
   u32 n_sessions;
+  /* The endpoint entries, never more than the sessions, by the inside
+   * endpoint (table, protocol, inside address, inside port) and by the
+   * outside one: an inbound packet with no session finds its mapping by
+   * the second. All of it made with the pool (cgnat_memory.c). */
+  cgnat_eim_t *eims;
+  cgnat_refs_t eim_refs;
+  cgnat_refs_t outside_refs;
+  clib_mem_heap_t *heap; /* the two pools' own; 0 for no pool here */
 } cgnat_pool_per_thread_t;
 
 typedef struct
@@ -387,17 +395,11 @@ typedef struct
   /* (fib, inside addr) to mapping index, this worker's own view; the
    * shared owner table carries the same with the owner packed in. */
   clib_bihash_8_8_t mapping_table;
-  /* (fib, proto, inside addr, inside port) to EIM entry. */
-  clib_bihash_16_8_t eim_table;
-  cgnat_eim_t *eims;
-  /* (outside addr, outside port, proto) to EIM entry: an inbound
-   * packet with no session finds its mapping here. */
-  clib_bihash_8_8_t reverse_table;
   /* The inside 6-tuple to session; the outside 5-tuple to session. The
    * value packs the pool index (high 32) and the session index. This
    * worker's own open-addressing tables (cgnat_table.h, ADR 0064),
-   * sized to the sum of its pool shares and remade under the barrier
-   * a pool change takes (cgnat_mapping.c cgnat_tables_remake_thread). */
+   * sized to the sum of its pool shares and remade when a pool changes
+   * (cgnat_memory.c). */
   cgnat_table_t in2out_table;
   cgnat_table_t out2in_table;
   /* Per pool index, this worker's session pool. */
@@ -562,10 +564,10 @@ typedef struct
 
   u32 max_pools;
   u32 max_mappings;
-  /* The sessions each worker's tables are sized for (startup.conf
-   * cgnat { max-sessions }): the bucket counts, fixed at init; the
-   * entries grow on the heap as sessions appear. */
-  u32 max_sessions;
+  /* What the mappings' port bitmaps and rest rings take of VPP's heap,
+   * and what they may (cgnat_mapping_upsert). */
+  u64 port_bytes;
+  u64 max_port_bytes;
   u32 ring_size;
   u16 msg_id_base;
   vlib_log_class_t log_class;
@@ -640,12 +642,25 @@ int cgnat_mapping_find (u32 fib_index, ip4_address_t inside, u16 *owner,
 			u32 *index);
 void cgnat_pool_counters_sum (u32 pool_index, cgnat_pool_counters_t *out,
 			      u64 *sessions);
-void cgnat_pool_sessions_clear (u32 pool_index);
 void cgnat_pool_block_owners_rebuild (u32 pool_index);
-int cgnat_pool_resize (u32 pool_index, u32 max_sessions);
+int cgnat_pool_holds (u32 pool_index, u32 max_sessions);
 void cgnat_mapping_init_thread (cgnat_per_thread_t *pt, u32 thread_index);
-void cgnat_pool_init_thread (cgnat_per_thread_t *pt, u32 pool_index,
-			     u32 capacity);
+
+/* What a pool's change gives a worker, and once it is made what the worker
+ * had (cgnat_memory.c): made beside the traffic, swapped under the barrier,
+ * freed beside the traffic. */
+typedef struct
+{
+  cgnat_pool_per_thread_t pool;
+  cgnat_table_t in2out, out2in;
+  u64 capacity; /* the worker's, over all its pools */
+  u32 thread;
+  u8 remake; /* with new session tables */
+} cgnat_store_t;
+
+int cgnat_store_make (u32 pool_index, u32 max_sessions, cgnat_store_t **out);
+void cgnat_store_swap (u32 pool_index, cgnat_store_t *st, f64 now);
+void cgnat_store_free (cgnat_store_t *st);
 void cgnat_pool_free_thread (cgnat_per_thread_t *pt, u32 pool_index);
 void cgnat_events_drain (void);
 void cgnat_rings_drain_under_barrier (void);
@@ -662,11 +677,11 @@ cgnat_owner_key (u32 fib_index, u32 inside_net)
 }
 
 static_always_inline void
-cgnat_eim_key (clib_bihash_kv_16_8_t *kv, u32 fib_index, u8 proto,
-	       u32 inside_net, u16 inside_port)
+cgnat_eim_key (u64 key[2], u32 fib_index, u8 proto, u32 inside_net,
+	       u16 inside_port)
 {
-  kv->key[0] = ((u64) fib_index << 8) | proto;
-  kv->key[1] = ((u64) inside_net << 16) | inside_port;
+  key[0] = ((u64) fib_index << 8) | proto;
+  key[1] = ((u64) inside_net << 16) | inside_port;
 }
 
 static_always_inline u64

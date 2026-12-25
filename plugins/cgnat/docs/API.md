@@ -27,7 +27,8 @@ Refusals: a pool without bng_qos is FEATURE_DISABLED; an unknown table
 NO_SUCH_FIB; a range the block size does not divide, an empty prefix
 or table list, a zero limit or timeout, a prefix shorter than /16, or
 a filtering value outside the enum is INVALID_VALUE; more pools than
-`max_pools` LIMIT_EXCEEDED; a `max_sessions` below a worker's live
+`max_pools` LIMIT_EXCEEDED; a `max_sessions` the machine has not
+the memory for INVALID_MEMORY_SIZE; one below a worker's live
 sessions TABLE_TOO_BIG with the worker and counts in the log. A
 mapping on an unknown pool is NO_SUCH_ENTRY; a table the pool does not
 translate NO_SUCH_FIB; a block outside the pool's prefixes, not
@@ -55,9 +56,8 @@ INVALID_VALUE.
 
 ## startup.conf
 
-`cgnat { max-pools N max-mappings M max-sessions S command-ring R }`:
-the pool limit (64), the mapping limit over every worker (65536), the
-sessions each worker's EIM and reverse tables are sized for (1048576; a
-bihash's bound is a reservation it grows into, so the tables cost what
-they hold; the two session tables follow the pools' `max_sessions`
-instead, ADR 0064) and the command ring depth per worker (4096).
+`cgnat { max-pools N max-mappings M command-ring R }`: the pool limit
+(64), the mapping limit over every worker (262144; the mappings' ports
+may take a quarter of VPP's heap, 15 bytes a port, and a mapping past
+that is refused) and the command ring depth per worker (4096). What
+sessions need follows the pools' `max_sessions` (osvbng ADR 0138).

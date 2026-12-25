@@ -25,6 +25,22 @@
 #include <cgnat/cgnat.h>
 #include <cgnat/cgnat_session.h>
 
+/* What a mapping's ports take of VPP's heap: a bit and a rest deadline a
+ * port and protocol (block_alloc). */
+static_always_inline u64
+port_bytes (u32 n_ports)
+{
+  return (u64) n_ports * CGNAT_N_PROTO * (sizeof (u32) + 1);
+}
+
+/* The ports of a mapping, high in its owner_pending value. */
+static u32
+ports_of_key (cgnat_main_t *cm, u64 key)
+{
+  uword *p = hash_get (cm->owner_pending, key);
+  return p ? p[0] >> 32 : 0;
+}
+
 /* ---- Context A: the per-worker allocation ---- */
 
 void
@@ -40,20 +56,11 @@ cgnat_mapping_init_thread (cgnat_per_thread_t *pt, u32 thread_index)
     return; /* with workers the main thread owns nothing */
   pt->mapping_capacity = share + (thread_index <= 1 ? cm->max_mappings % workers : 0);
   pool_init_fixed (pt->mappings, pt->mapping_capacity);
-  /* A bihash's memory bound is a reservation it grows into page by
-   * page, not an allocation (bihash_template.c: the arena is mmap'd
-   * and the pages populated on first touch), so the tables are sized
-   * for every mapping's and session's worth and cost what they hold.
-   * The bucket count is fixed at init: a quarter of the entries keeps
+  /* The bucket count is fixed at init: a quarter of the entries keeps
    * the chains short. */
   clib_bihash_init_8_8 (&pt->mapping_table, "cgnat mappings",
 			clib_max (pt->mapping_capacity / 4, 256),
 			clib_max ((u64) pt->mapping_capacity * 64, 2 << 20));
-  u64 sessions = clib_max ((u64) cm->max_sessions, 1 << 16);
-  clib_bihash_init_16_8 (&pt->eim_table, "cgnat eim", sessions / 4,
-			 sessions * 64);
-  clib_bihash_init_8_8 (&pt->reverse_table, "cgnat reverse", sessions / 4,
-			sessions * 32);
   /* The session tables follow the pools (ADR 0064): the smallest table
    * here, remade to the worker's pool shares as pools come and go. */
   cgnat_table_init (&pt->in2out_table, 0);
@@ -62,98 +69,6 @@ cgnat_mapping_init_thread (cgnat_per_thread_t *pt, u32 thread_index)
   vec_validate (pt->ring, pt->ring_size - 1);
   pt->events_size = 256;
   vec_validate (pt->events, pt->events_size - 1);
-}
-
-/*
- * The worker's two session tables sized to the sum of its pool shares
- * (ADR 0064): called from the three paths that change a worker's pools,
- * each under the barrier the pool path takes. When the sum moved, the
- * tables are made again at the new size and the live sessions of the
- * worker's pools reinserted from their own fields, bounded by the sum,
- * one shot per change.
- */
-static void
-cgnat_tables_remake_thread (cgnat_per_thread_t *pt)
-{
-  cgnat_table_t in2out, out2in;
-  u64 capacity = 0;
-  for (u32 i = 0; i < vec_len (pt->pools); i++)
-    capacity += pt->pools[i].capacity;
-  capacity = clib_min (capacity, 0xffffffffULL);
-  if (capacity == pt->in2out_table.capacity)
-    return;
-  cgnat_table_init (&in2out, capacity);
-  cgnat_table_init (&out2in, capacity);
-  for (u32 i = 0; i < vec_len (pt->pools); i++)
-    {
-      cgnat_session_t *s;
-      pool_foreach (s, pt->pools[i].sessions)
-	{
-	  u64 k_in[2], k_out[2];
-	  cgnat_session_keys (s, k_in, k_out);
-	  cgnat_table_add (&in2out, k_in, cgnat_table_hash (k_in),
-			   cgnat_session_value (i, s - pt->pools[i].sessions));
-	  cgnat_table_add (&out2in, k_out, cgnat_table_hash (k_out),
-			   cgnat_session_value (i, s - pt->pools[i].sessions));
-	}
-    }
-  cgnat_table_free (&pt->in2out_table);
-  cgnat_table_free (&pt->out2in_table);
-  pt->in2out_table = in2out;
-  pt->out2in_table = out2in;
-}
-
-/* A pool's session pool on one worker, fixed at the share. */
-void
-cgnat_pool_init_thread (cgnat_per_thread_t *pt, u32 pool_index, u32 capacity)
-{
-  cgnat_pool_per_thread_t *pp;
-  vec_validate (pt->pools, pool_index);
-  vec_validate (pt->counters, pool_index);
-  vec_validate (pt->lru, (pool_index + 1) * CGNAT_N_LRU - 1);
-  pp = &pt->pools[pool_index];
-  clib_memset (pp, 0, sizeof (*pp));
-  clib_memset (&pt->counters[pool_index], 0, sizeof (pt->counters[0]));
-  pp->capacity = clib_max (capacity, 1);
-  pool_init_fixed (pp->sessions, pp->capacity);
-  for (u32 l = 0; l < CGNAT_N_LRU; l++)
-    pt->lru[pool_index * CGNAT_N_LRU + l] = CGNAT_LIST_EMPTY;
-  cgnat_tables_remake_thread (pt);
-}
-
-/* Every session of the pool on one worker gone, the mappings kept with
- * their blocks and their bitmaps cleared: a flow resumes with the same
- * port by the keyed choice (ADR 0062 point 11). Under the barrier. */
-static void
-pool_sessions_clear_thread (cgnat_per_thread_t *pt, u32 pool_index, f64 now)
-{
-  cgnat_main_t *cm = &cgnat_main;
-  cgnat_pool_t *p = pool_elt_at_index (cm->pools, pool_index);
-  cgnat_pool_per_thread_t *pp;
-  cgnat_session_t *s;
-  cgnat_mapping_t *m;
-
-  if (pool_index >= vec_len (pt->pools))
-    return;
-  pp = &pt->pools[pool_index];
-  pool_foreach (s, pp->sessions)
-    cgnat_session_free (pt, p, s, now, 0);
-  /* The rest ring starts at the clear for every port (rfc6888 REQ-8's
-   * state loss sentence) with the first-choice exception in the take. */
-  pool_foreach (m, pt->mappings)
-    if (m->pool_index == pool_index)
-      for (u32 b = 0; b < m->n_blocks; b++)
-	for (u32 i = 0; i < vec_len (m->rest_until[b]); i++)
-	  m->rest_until[b][i] = cgnat_rest_deadline (now, p->port_reuse_timeout);
-}
-
-void
-cgnat_pool_sessions_clear (u32 pool_index)
-{
-  cgnat_main_t *cm = &cgnat_main;
-  f64 now = vlib_time_now (cm->vlib_main);
-  for (u32 t = 0; t < vec_len (cm->per_thread); t++)
-    pool_sessions_clear_thread (&cm->per_thread[t], pool_index, now);
 }
 
 void
@@ -189,6 +104,7 @@ cgnat_pool_free_thread (cgnat_per_thread_t *pt, u32 pool_index)
 	  {
 	    /* A withdrawn mapping's tally and pending entry went with
 	     * its delete command. */
+	    cm->port_bytes -= port_bytes (ports_of_key (cm, kv.key));
 	    hash_unset (cm->owner_pending, kv.key);
 	    pt->n_mappings--;
 	  }
@@ -199,58 +115,31 @@ cgnat_pool_free_thread (cgnat_per_thread_t *pt, u32 pool_index)
 	  }
 	pool_put (pt->mappings, m);
       }
-  pool_free (pt->pools[pool_index].sessions);
-  clib_memset (&pt->pools[pool_index], 0, sizeof (pt->pools[0]));
-  for (u32 l = 0; l < CGNAT_N_LRU; l++)
-    pt->lru[pool_index * CGNAT_N_LRU + l] = CGNAT_LIST_EMPTY;
-  cgnat_tables_remake_thread (pt);
 }
 
-/*
- * The resize (ADR 0062 point 11): refused when any worker holds more
- * sessions than its new share, else every worker's pool is cleared
- * and re-made at the share under one barrier; the mappings stay.
- */
+/* Whether max_sessions leaves every worker room for the sessions it has
+ * now (ADR 0062 point 11). */
 int
-cgnat_pool_resize (u32 pool_index, u32 max_sessions)
+cgnat_pool_holds (u32 pool_index, u32 max_sessions)
 {
   cgnat_main_t *cm = &cgnat_main;
-  vlib_main_t *vm = cm->vlib_main;
   u32 n = vlib_get_n_threads ();
   u32 workers = n > 1 ? n - 1 : 1;
-  u32 share = max_sessions / workers;
-  f64 now = vlib_time_now (vm);
 
   for (u32 t = (n > 1); t < n; t++)
     {
       cgnat_per_thread_t *pt = &cm->per_thread[t];
-      u32 cap = share + (t == (u32) (n > 1) ? max_sessions % workers : 0);
+      u32 cap = max_sessions / workers + (t == (u32) (n > 1) ? max_sessions % workers : 0);
       if (pool_index < vec_len (pt->pools) &&
 	  pt->pools[pool_index].n_sessions > cap)
 	{
 	  vlib_log_warn (cm->log_class,
 			 "pool resize refused: worker %u holds %u sessions, max_sessions %u gives it %u",
 			 t, pt->pools[pool_index].n_sessions, max_sessions, cap);
-	  return VNET_API_ERROR_TABLE_TOO_BIG;
+	  return 0;
 	}
     }
-  vlib_worker_thread_barrier_sync (vm);
-  cm->barriers++;
-  for (u32 t = (n > 1); t < n; t++)
-    {
-      cgnat_per_thread_t *pt = &cm->per_thread[t];
-      u32 cap = share + (t == (u32) (n > 1) ? max_sessions % workers : 0);
-      pool_sessions_clear_thread (pt, pool_index, now);
-      pool_free (pt->pools[pool_index].sessions);
-      pt->pools[pool_index].sessions = 0;
-      pt->pools[pool_index].capacity = clib_max (cap, 1);
-      pt->pools[pool_index].n_sessions = 0;
-      pool_init_fixed (pt->pools[pool_index].sessions,
-		       pt->pools[pool_index].capacity);
-      cgnat_tables_remake_thread (pt);
-    }
-  vlib_worker_thread_barrier_release (vm);
-  return 0;
+  return 1;
 }
 
 void
@@ -324,7 +213,7 @@ owner_of_key (cgnat_main_t *cm, u64 key, u32 *pool_index)
   uword *p = hash_get (cm->owner_pending, key);
   if (!p)
     return CGNAT_NO_OWNER;
-  *pool_index = p[0] >> 16;
+  *pool_index = (u16) (p[0] >> 16);
   return (u16) p[0];
 }
 
@@ -342,7 +231,8 @@ cgnat_mapping_upsert (const cgnat_mapping_args_t *a)
   cgnat_main_t *cm = &cgnat_main;
   cgnat_pool_t *p = cgnat_pool_by_id (a->pool_id);
   cgnat_command_t c = { .is_add = 1 };
-  u32 fib_index;
+  u32 fib_index, ports = 0, had;
+  u64 key;
   u16 owner;
   int rv;
 
@@ -392,6 +282,7 @@ cgnat_mapping_upsert (const cgnat_mapping_args_t *a)
       blk->outside = a->blocks[b].outside;
       blk->port_start = a->blocks[b].port_start;
       blk->n_ports = n_ports;
+      ports += n_ports;
       blk->prefix_index = pfx;
       blk->address_offset =
 	clib_net_to_host_u32 (a->blocks[b].outside.as_u32) -
@@ -400,14 +291,18 @@ cgnat_mapping_upsert (const cgnat_mapping_args_t *a)
     }
   {
     u32 old_pool;
-    owner = owner_of_key (cm, cgnat_owner_key (fib_index, a->inside.as_u32),
-			  &old_pool);
+    key = cgnat_owner_key (fib_index, a->inside.as_u32);
+    owner = owner_of_key (cm, key, &old_pool);
     /* A mapping moves pools through a delete and an add (its blocks
      * belong to one pool); the control plane's driver does that, the
      * plugin refuses the shortcut rather than guess. */
     if (owner != CGNAT_NO_OWNER && old_pool != c.pool_index)
       return VNET_API_ERROR_INVALID_VALUE;
   }
+  /* VPP aborts when its heap is full, so the ports are refused before. */
+  had = ports_of_key (cm, key);
+  if (ports > had && cm->port_bytes + port_bytes (ports - had) > cm->max_port_bytes)
+    return VNET_API_ERROR_LIMIT_EXCEEDED;
   if (owner == CGNAT_NO_OWNER)
     {
       u32 seed = bng_qos_owner_seed (fib_index, a->inside.as_u32);
@@ -420,8 +315,6 @@ cgnat_mapping_upsert (const cgnat_mapping_args_t *a)
       rv = ring_push (&cm->per_thread[owner], &c);
       if (rv)
 	return rv;
-      hash_set (cm->owner_pending, cgnat_owner_key (fib_index, a->inside.as_u32),
-		((uword) c.pool_index << 16) | owner);
       cm->per_thread[owner].n_mappings++;
       p->n_mappings++;
     }
@@ -432,6 +325,9 @@ cgnat_mapping_upsert (const cgnat_mapping_args_t *a)
       if (rv)
 	return rv;
     }
+  hash_set (cm->owner_pending, key,
+	    ((uword) ports << 32) | ((uword) c.pool_index << 16) | owner);
+  cm->port_bytes += port_bytes (ports) - port_bytes (had);
   owner_interrupt (cm, owner);
   return 0;
 }
@@ -457,6 +353,7 @@ cgnat_mapping_del (u32 vrf_id, ip4_address_t inside)
   rv = ring_push (&cm->per_thread[owner], &c);
   if (rv)
     return rv;
+  cm->port_bytes -= port_bytes (ports_of_key (cm, cgnat_owner_key (fib_index, inside.as_u32)));
   hash_unset (cm->owner_pending, cgnat_owner_key (fib_index, inside.as_u32));
   cm->per_thread[owner].n_mappings--;
   if (!pool_is_free_index (cm->pools, pool_index))
@@ -567,7 +464,8 @@ sweep_slice (cgnat_per_thread_t *pt, cgnat_pool_t *p, cgnat_mapping_t *m,
     {
       cgnat_session_t *s =
 	pool_elt_at_index (pt->pools[m->pool_index].sessions, cur);
-      cgnat_eim_t *e = pool_elt_at_index (pt->eims, s->eim_index);
+      cgnat_eim_t *e =
+	pool_elt_at_index (pt->pools[m->pool_index].eims, s->eim_index);
       u32 next = s->map_next;
       if (block_mask & (1u << e->block))
 	{
@@ -654,19 +552,24 @@ mapping_install (cgnat_main_t *cm, cgnat_per_thread_t *pt,
 	    block_free (&tmp, ob);
 	  }
       /* The EIM entries that stay point at blocks by index: a stayed
-       * block may have moved slot, so they are renumbered. */
+       * block may have moved slot, so they are renumbered. By the
+       * mapping's own sessions, each entry having one at least: a walk of
+       * every entry of the worker held it for as long as millions take,
+       * at each block a subscriber was given. */
       {
-	cgnat_eim_t *e;
-	pool_foreach (e, pt->eims)
-	  if (e->mapping_index == index)
-	    {
-	      u16 port = clib_net_to_host_u16 (e->outside_port);
-	      for (u32 nb = 0; nb < c->n_blocks; nb++)
-		if (c->blocks[nb].outside.as_u32 == e->outside.as_u32 &&
-		    port >= c->blocks[nb].port_start &&
-		    port < c->blocks[nb].port_start + c->blocks[nb].n_ports)
-		  e->block = nb;
-	    }
+	cgnat_pool_per_thread_t *pp = &pt->pools[m->pool_index];
+	for (u32 cur = m->sessions.head; cur != CGNAT_LIST_END;)
+	  {
+	    cgnat_session_t *s = pool_elt_at_index (pp->sessions, cur);
+	    cgnat_eim_t *e = pool_elt_at_index (pp->eims, s->eim_index);
+	    u16 port = clib_net_to_host_u16 (e->outside_port);
+	    for (u32 nb = 0; nb < c->n_blocks; nb++)
+	      if (c->blocks[nb].outside.as_u32 == e->outside.as_u32 &&
+		  port >= c->blocks[nb].port_start &&
+		  port < c->blocks[nb].port_start + c->blocks[nb].n_ports)
+		e->block = nb;
+	    cur = s->map_next;
+	  }
       }
       m->n_blocks = c->n_blocks;
       m->ports_in_use = 0;

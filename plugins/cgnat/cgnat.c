@@ -22,8 +22,7 @@
 #include <vlib/threads.h>
 
 #include <cgnat/cgnat.h>
-/* The one translation unit that instantiates the 8_8 bihash; the 16_8
- * one is cgnat_mapping.c (one template per unit). */
+/* The one translation unit that instantiates the 8_8 bihash. */
 #include <vppinfra/bihash_template.c>
 
 cgnat_main_t cgnat_main;
@@ -197,6 +196,19 @@ pool_set_leaves (cgnat_pool_t *p, const cgnat_pool_args_t *a)
   p->port_key = a->port_key;
 }
 
+static int
+leaves_moved (const cgnat_pool_t *p, const cgnat_pool_args_t *a)
+{
+  return p->filtering != a->filtering ||
+	 p->max_sessions_per_subscriber != a->max_sessions_per_subscriber ||
+	 p->session_rate_limit != a->session_rate_limit ||
+	 p->timeout[CGNAT_LRU_UDP] != a->udp_timeout ||
+	 p->timeout[CGNAT_LRU_TCP_ESTABLISHED] != a->tcp_established_timeout ||
+	 p->timeout[CGNAT_LRU_TCP_TRANSITORY] != a->tcp_transitory_timeout ||
+	 p->timeout[CGNAT_LRU_ICMP] != a->icmp_timeout ||
+	 p->port_reuse_timeout != a->port_reuse_timeout || p->port_key != a->port_key;
+}
+
 static void
 pool_set_shape (cgnat_pool_t *p, const cgnat_pool_args_t *a,
 		u32 outside_fib_index)
@@ -233,7 +245,8 @@ cgnat_pool_upsert (const cgnat_pool_args_t *a)
   vlib_main_t *vm = cm->vlib_main;
   cgnat_pool_t *p;
   u32 outside_fib_index, inside[CGNAT_MAX_INSIDE_VRFS];
-  int rv, created = 0;
+  cgnat_store_t *store = 0;
+  int rv, created;
 
   if (!cm->qos)
     return VNET_API_ERROR_FEATURE_DISABLED;
@@ -257,38 +270,47 @@ cgnat_pool_upsert (const cgnat_pool_args_t *a)
     {
       /* The leaves that apply in place: timeouts, filtering, limits,
        * the key. Workers read them per packet as plain loads; a torn
-       * f64 is not possible on a 64-bit store, and the barrier the API
-       * holds covers the rest. */
+       * f64 is not possible on a 64-bit store, and the barrier covers
+       * the rest. An upsert that changes nothing takes none. */
+      if (!leaves_moved (p, a))
+	return 0;
+      vlib_worker_thread_barrier_sync (vm);
+      cm->barriers++;
       pool_set_leaves (p, a);
+      vlib_worker_thread_barrier_release (vm);
       return 0;
     }
-  if (!p)
+  created = p == 0;
+  if (created && pool_elts (cm->pools) >= cm->max_pools)
+    return VNET_API_ERROR_LIMIT_EXCEEDED;
+  if (!created && !cgnat_pool_holds (p - cm->pools, a->max_sessions))
+    return VNET_API_ERROR_TABLE_TOO_BIG;
+  /* What it needs of memory is taken and written before the workers are
+   * stopped, and refused here when there is not enough. */
+  rv = cgnat_store_make (created ? ~0 : p - cm->pools, a->max_sessions, &store);
+  if (rv)
+    return rv;
+
+  /* Taken here and not by the framework (cgnat_api.c, the CLI's
+   * is_mp_safe); vlib_worker_thread_barrier_sync nests, and the count is
+   * what the lab reads. */
+  vlib_worker_thread_barrier_sync (vm);
+  cm->barriers++;
+  if (created)
     {
-      if (pool_elts (cm->pools) >= cm->max_pools)
-	return VNET_API_ERROR_LIMIT_EXCEEDED;
       pool_get_aligned_zero (cm->pools, p, CLIB_CACHE_LINE_BYTES);
       hash_set (cm->pool_by_id, a->pool_id, p - cm->pools);
       p->pool_id = a->pool_id;
-      created = 1;
     }
-  else if (p->max_sessions != a->max_sessions &&
-	   (rv = cgnat_pool_resize (p - cm->pools, a->max_sessions)))
-    return rv;
-
-  /* The barrier is the API's when called from a handler and taken
-   * here when called from the CLI; vlib_worker_thread_barrier_sync
-   * nests, and the count is what the lab reads. */
-  vlib_worker_thread_barrier_sync (vm);
-  cm->barriers++;
-  if (!created)
+  else
     {
-      /* Every session of the pool goes: the blocks are the control
-       * plane's and stay with their mappings. */
-      cgnat_pool_sessions_clear (p - cm->pools);
       for (u32 i = 0; i < vec_len (p->prefixes); i++)
 	prefix_remove (cm, p, i);
       vec_reset_length (p->prefixes);
     }
+  /* Every session of a pool that was there goes: the blocks are the
+   * control plane's and stay with their mappings. */
+  cgnat_store_swap (p - cm->pools, store, vlib_time_now (vm));
   pool_set_shape (p, a, outside_fib_index);
   pool_set_leaves (p, a);
   p->max_sessions = a->max_sessions;
@@ -308,18 +330,9 @@ cgnat_pool_upsert (const cgnat_pool_args_t *a)
     /* The mappings stayed through the clear; their blocks' owner
      * entries are written into the re-made prefix tables. */
     cgnat_pool_block_owners_rebuild (p - cm->pools);
-  if (created)
-    {
-      u32 n = vlib_get_n_threads ();
-      u32 share = a->max_sessions / clib_max (n - (n > 1), 1);
-      for (u32 t = (n > 1); t < n; t++)
-	cgnat_pool_init_thread (&cm->per_thread[t], p - cm->pools,
-				share + (t == (n > 1) ?
-					   a->max_sessions % clib_max (n - (n > 1), 1) :
-					   0));
-    }
   p->valid = 1;
   vlib_worker_thread_barrier_release (vm);
+  cgnat_store_free (store);
   vlib_log_notice (cm->log_class, "pool %u %s: %u outside prefixes, blocks of %u, %u sessions",
 		   a->pool_id, created ? "created" : "reshaped", a->n_prefixes,
 		   a->block_size, a->max_sessions);
@@ -333,15 +346,19 @@ cgnat_pool_del (u32 pool_id)
   vlib_main_t *vm = cm->vlib_main;
   cgnat_pool_t *p = cgnat_pool_by_id (pool_id);
   u32 n = vlib_get_n_threads ();
+  cgnat_store_t *store = 0;
 
   if (!p)
     return 0;
+  /* With no memory for the other pools' tables beside this one's, the
+   * tables are emptied where they are: a pool can always be deleted. */
+  cgnat_store_make (p - cm->pools, 0, &store);
   vlib_worker_thread_barrier_sync (vm);
   cm->barriers++;
   /* A mapping still on its owner's ring is installed here, so the free
    * below sees every mapping of the pool and the tallies stay whole. */
   cgnat_rings_drain_under_barrier ();
-  cgnat_pool_sessions_clear (p - cm->pools);
+  cgnat_store_swap (p - cm->pools, store, vlib_time_now (vm));
   for (u32 i = 0; i < vec_len (p->prefixes); i++)
     prefix_remove (cm, p, i);
   vec_free (p->prefixes);
@@ -353,6 +370,7 @@ cgnat_pool_del (u32 pool_id)
   pool_put (cm->pools, p);
   inside_bitmap_rebuild (cm);
   vlib_worker_thread_barrier_release (vm);
+  cgnat_store_free (store);
   vlib_log_notice (cm->log_class, "pool %u deleted", pool_id);
   return 0;
 }
@@ -625,6 +643,7 @@ VLIB_CLI_COMMAND (cgnat_pool_command, static) = {
   .short_help =
     "cgnat pool id <n> [del] outside-table <t> inside-table <t> [inside-table ...] outside <prefix> [outside ...] [ports <a>-<b>] [block-size <n>] [max-blocks <n>] [max-sessions-per-subscriber <n>] [rate-limit <n>] [max-sessions <n>] [port-reuse <s>] [udp-timeout <s>] [tcp-established-timeout <s>] [tcp-transitory-timeout <s>] [icmp-timeout <s>] [address-dependent] [key <hex>]",
   .function = cgnat_pool_command_fn,
+  .is_mp_safe = 1,
 };
 
 static clib_error_t *
@@ -718,8 +737,6 @@ cgnat_config (vlib_main_t *vm, unformat_input_t *input)
 	;
       else if (unformat (input, "max-mappings %u", &cm->max_mappings))
 	;
-      else if (unformat (input, "max-sessions %u", &cm->max_sessions))
-	;
       else if (unformat (input, "command-ring %u", &cm->ring_size))
 	;
       else
@@ -782,9 +799,10 @@ cgnat_init (vlib_main_t *vm)
   if (cm->max_pools == 0)
     cm->max_pools = 64;
   if (cm->max_mappings == 0)
-    cm->max_mappings = 65536;
-  if (cm->max_sessions == 0)
-    cm->max_sessions = 1 << 20;
+    cm->max_mappings = 1 << 18;
+  /* A quarter of VPP's heap for the mappings' ports, whatever their
+   * number: the rest of it is everything else's. */
+  cm->max_port_bytes = clib_mem_get_heap_size (clib_mem_get_heap ()) / 4;
   if (cm->ring_size == 0)
     cm->ring_size = 4096;
   cm->pool_by_id = hash_create (0, sizeof (uword));
@@ -808,8 +826,8 @@ cgnat_init (vlib_main_t *vm)
   /* The owner rule, through bng_qos's exported symbol (bng_qos.h);
    * absent, every upsert is refused and the capability says so. */
   cm->qos = bng_qos_get_main ();
-  vlib_log_notice (cm->log_class, "ready: up to %u pools, %u mappings, tables for %u sessions per worker, bng_qos %s",
-		   cm->max_pools, cm->max_mappings, cm->max_sessions,
+  vlib_log_notice (cm->log_class, "ready: up to %u pools, %u mappings and %U of their ports, bng_qos %s",
+		   cm->max_pools, cm->max_mappings, format_memory_size, (uword) cm->max_port_bytes,
 		   cm->qos ? "loaded" : "absent");
   return 0;
 }

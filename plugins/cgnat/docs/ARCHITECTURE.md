@@ -154,15 +154,20 @@ byte order, as the packet carries it; the block arithmetic converts at
 its edge. Per worker, per pool, a fixed session pool sized at pool
 upsert from `max_sessions` divided across the workers: the capacity
 check comes first and a full pool is a counted refusal, never a
-`pool_get` past the end from a worker. Per worker:
+`pool_get` past the end from a worker. All of a pool's memory is made
+with it (`cgnat_memory.c`, osvbng ADR 0138): the sessions and the EIM
+entries in a heap of their own, never VPP's, the tables in mappings of
+their own, every page written before the barrier, and a pool the
+machine has not the memory for refused. Per worker, the first two also
+per pool:
 
-- the EIM table, (fib, protocol, inside address, inside port) to the
+- the EIM index (`cgnat_ref.h`), (fib, protocol, inside address, inside port) to the
   endpoint-independent mapping entry (rfc4787 REQ-1): the outside port
   that inside endpoint was given, shared by its sessions to every
   remote, freed with its last session (rfc7857 5), and for
   address-dependent filtering the few remote addresses it has talked
   to (rfc4787 REQ-8, rfc7857 6);
-- the reverse table, (outside address, outside port, protocol) to the
+- the outside index, (outside address, outside port, protocol) to the
   EIM entry, for an inbound packet with no session;
 - the in2out session table keyed by the inside 6-tuple and the out2in
   session table keyed by the outside 5-tuple, both to the session:
@@ -171,10 +176,10 @@ check comes first and a full pool is a counted refusal, never a
   linear probing, a delete closing its gap by backward shift so no
   tombstone accumulates; written and read by the owner alone, so no
   bucket and no lock. Each is a power of two at least twice the sum
-  of the worker's pool shares and is remade, the live sessions
-  reinserted, under the barrier a pool's create, delete or resize
-  already takes; the memory is an anonymous mapping populated on first
-  touch, 64 MB a table at a million sessions of capacity. Until 1.3
+  of the worker's pool shares. One made larger, or without a pool that
+  went, is made before the barrier and swapped in under it with the
+  sessions of the worker's other pools entered again; 64 MB a table at a
+  million sessions of capacity. Until 1.3
   these were two `bihash_16_8`, whose bucket word, lock and key-value
   page put the create row over its budget at a million sessions
   (docs/PERF.md);
