@@ -1,0 +1,193 @@
+Problem: an X520 (82599) could stop receiving for good, every kind of traffic on the port, as it was given its first L2TP call rules under load (osvbng #906). Patch 0021 makes them once it has seen where a tunnel's session ids are, with the port already busy. The first rule has DPDK set up Flow Director: it cuts the receive packet buffer to make room for the rules, and starts the unit, which a port start does before receive is enabled. Done with frames in that buffer it hangs the receive unit: rx_good_packets stood still, rx_missed_errors counted everything that arrived, the link stayed up and every ring had free descriptors, until the port was started again.
+Fix: a DPDK patch in VPP's external build. Each change of Flow Director's memory, flexible offset or masks first stops what enters the buffer and waits for it to empty, some 0.1 ms, and then stops receive. Where the buffer does not empty, since nobody reads a full ring, the rule is refused and receive goes on: bng_l2tp keeps spreading the calls in software. It cannot empty while the workers are held, so bng_l2tp makes the rules with them running.
+Upstream: not submitted: worth proposing to dpdk.org against net/ixgbe, where any first flow rule created on a busy port meets it.
+Upstream-Status: local-only
+
+diff --git a/build/external/patches/dpdk_26.03/0002-net-ixgbe-stop-receive-while-flow-director-is-set-up.patch b/build/external/patches/dpdk_26.03/0002-net-ixgbe-stop-receive-while-flow-director-is-set-up.patch
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/build/external/patches/dpdk_26.03/0002-net-ixgbe-stop-receive-while-flow-director-is-set-up.patch
+@@ -0,0 +1,182 @@
++net/ixgbe: stop receive while Flow Director is set up
++
++A port start sets up Flow Director before it enables receive. A flow rule
++created on a running port sets it up then: ixgbe_fdir_configure() takes
++Flow Director's memory from the receive packet buffer, and the flexible
++offset and the masks are written after it. On an 82599 with frames in that
++buffer this hangs the receive unit: rx_good_packets stands still,
++rx_missed_errors counts everything that arrives, and only a port restart
++brings receive back.
++
++Let the buffer empty and stop receive for the length of each change when it
++is enabled, and refuse the change with -EBUSY where the buffer does not
++empty because nobody reads a full ring.
++
++---
++--- a/drivers/net/intel/ixgbe/ixgbe_fdir.c
+++++ b/drivers/net/intel/ixgbe/ixgbe_fdir.c
++@@ -101,6 +101,56 @@
++ 		uint32_t fdirhash);
++ static int ixgbe_fdir_flush(struct rte_eth_dev *dev);
++ 
+++/*
+++ * Changing Flow Director's memory, its flexible offset or its masks while
+++ * the receive packet buffer holds frames can hang the receive unit, which
+++ * then delivers nothing until the port is restarted. At a port start receive
+++ * is not enabled yet; a rule created on a running port finds it enabled. So
+++ * receive is stopped first: the security block holds what arrives, and the
+++ * buffer empties into the rings before RXEN is cleared. It cannot where
+++ * nobody reads a ring that is full: receive goes on then, the change is
+++ * refused with -EBUSY, and so is the rule that asked for it.
+++ *
+++ * *rxctrl is the RXCTRL to start receive with, 0 where it was not enabled.
+++ */
+++#define FDIR_RX_EMPTY_POLL	1000
+++#define RXMEMWRAP_TC0_EMPTY	0x8
+++
+++static int
+++fdir_rx_stop(struct ixgbe_hw *hw, uint32_t *rxctrl)
+++{
+++	int i;
+++
+++	*rxctrl = IXGBE_READ_REG(hw, IXGBE_RXCTRL);
+++	if (!(*rxctrl & IXGBE_RXCTRL_RXEN)) {
+++		*rxctrl = 0;
+++		return 0;
+++	}
+++
+++	hw->mac.ops.disable_sec_rx_path(hw);
+++	for (i = 0; i < FDIR_RX_EMPTY_POLL; i++) {
+++		if (IXGBE_READ_REG(hw, IXGBE_RXMEMWRAP) & RXMEMWRAP_TC0_EMPTY)
+++			break;
+++		usec_delay(10);
+++	}
+++	if (i == FDIR_RX_EMPTY_POLL) {
+++		hw->mac.ops.enable_sec_rx_path(hw);
+++		PMD_DRV_LOG(ERR, "the receive buffer does not empty");
+++		return -EBUSY;
+++	}
+++	ixgbe_disable_rx(hw);
+++	IXGBE_WRITE_FLUSH(hw);
+++
+++	return 0;
+++}
+++
+++static void
+++fdir_rx_start(struct ixgbe_hw *hw, uint32_t rxctrl)
+++{
+++	if (rxctrl)
+++		hw->mac.ops.enable_rx_dma(hw, rxctrl);
+++}
+++
++ /**
++  * This function is based on ixgbe_fdir_enable_82599() in base/ixgbe_82599.c.
++  * It adds extra configuration of fdirctrl that is common for all filter types.
++@@ -484,17 +534,27 @@
++ int
++ ixgbe_fdir_set_input_mask(struct rte_eth_dev *dev)
++ {
+++	struct ixgbe_hw *hw = IXGBE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
++ 	enum rte_fdir_mode mode = IXGBE_DEV_FDIR_CONF(dev)->mode;
+++	uint32_t rxctrl;
+++	int ret;
+++
+++	ret = fdir_rx_stop(hw, &rxctrl);
+++	if (ret)
+++		return ret;
+++	ret = -ENOTSUP;
++ 
++ 	if (mode >= RTE_FDIR_MODE_SIGNATURE &&
++ 	    mode <= RTE_FDIR_MODE_PERFECT)
++-		return fdir_set_input_mask_82599(dev);
+++		ret = fdir_set_input_mask_82599(dev);
++ 	else if (mode >= RTE_FDIR_MODE_PERFECT_MAC_VLAN &&
++ 		 mode <= RTE_FDIR_MODE_PERFECT_TUNNEL)
++-		return fdir_set_input_mask_x550(dev);
+++		ret = fdir_set_input_mask_x550(dev);
+++	else
+++		PMD_DRV_LOG(ERR, "Not supported fdir mode - %d!", mode);
++ 
++-	PMD_DRV_LOG(ERR, "Not supported fdir mode - %d!", mode);
++-	return -ENOTSUP;
+++	fdir_rx_start(hw, rxctrl);
+++	return ret;
++ }
++ 
++ int
++@@ -504,12 +564,16 @@
++ 	struct ixgbe_hw *hw = IXGBE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
++ 	struct ixgbe_hw_fdir_info *fdir_info =
++ 		IXGBE_DEV_PRIVATE_TO_FDIR_INFO(dev->data->dev_private);
++-	uint32_t fdirctrl;
++-	int i;
+++	uint32_t fdirctrl, rxctrl;
+++	int i, ret;
++ 
++ 	if (fdir_info->flex_bytes_offset == offset)
++ 		return 0;
++ 
+++	ret = fdir_rx_stop(hw, &rxctrl);
+++	if (ret)
+++		return ret;
+++
++ 	/**
++ 	 * 82599 adapters flow director init flow cannot be restarted,
++ 	 * Workaround 82599 silicon errata by performing the following steps
++@@ -540,6 +604,7 @@
++ 			break;
++ 		msec_delay(1);
++ 	}
+++	fdir_rx_start(hw, rxctrl);
++ 
++ 	if (i >= IXGBE_FDIR_INIT_DONE_POLL) {
++ 		PMD_DRV_LOG(ERR, "Flow Director poll time exceeded!");
++@@ -636,7 +701,7 @@
++ {
++ 	struct ixgbe_hw *hw = IXGBE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
++ 	int err;
++-	uint32_t fdirctrl, pbsize;
+++	uint32_t fdirctrl, pbsize, rxctrl;
++ 	int i;
++ 	enum rte_fdir_mode mode = IXGBE_DEV_FDIR_CONF(dev)->mode;
++ 
++@@ -663,6 +728,10 @@
++ 	if (err)
++ 		return err;
++ 
+++	err = fdir_rx_stop(hw, &rxctrl);
+++	if (err)
+++		return err;
+++
++ 	/*
++ 	 * Before enabling Flow Director, the Rx Packet Buffer size
++ 	 * must be reduced.  The new value is the current size minus
++@@ -684,21 +753,24 @@
++ 	err = fdir_set_input_mask(dev, &IXGBE_DEV_FDIR_CONF(dev)->mask);
++ 	if (err < 0) {
++ 		PMD_INIT_LOG(ERR, " Error on setting FD mask");
++-		return err;
+++		goto out;
++ 	}
++ 	err = ixgbe_set_fdir_flex_conf(dev, &IXGBE_DEV_FDIR_CONF(dev)->flex_conf,
++ 				       &fdirctrl);
++ 	if (err < 0) {
++ 		PMD_INIT_LOG(ERR, " Error on setting FD flexible arguments.");
++-		return err;
+++		goto out;
++ 	}
++ 
++ 	err = fdir_enable_82599(hw, fdirctrl);
++ 	if (err < 0) {
++ 		PMD_INIT_LOG(ERR, " Error on enabling FD.");
++-		return err;
+++		goto out;
++ 	}
++-	return 0;
+++
+++out:
+++	fdir_rx_start(hw, rxctrl);
+++	return err;
++ }
++ 
++ /*
