@@ -31,6 +31,7 @@
  */
 
 #include <vlib/vlib.h>
+#include <vlib/stats/stats.h>
 #include <vnet/vnet.h>
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/feature/feature.h>
@@ -224,6 +225,7 @@ static void
 spread_enable_one (u32 sw_if_index)
 {
   bng_pppoe_main_t *pm = &bng_pppoe_main;
+  u32 said;
 
   if (clib_bitmap_get (pm->spread_enabled, sw_if_index))
     return;
@@ -231,6 +233,11 @@ spread_enable_one (u32 sw_if_index)
 				   sw_if_index, 1, 0, 0))
     return;
   pm->spread_enabled = clib_bitmap_set (pm->spread_enabled, sw_if_index, 1);
+  /* a value in the statistics segment, as dpdk's are (patch 0028); the node
+   * stays on the arc, and so does this */
+  said = vlib_stats_add_gauge ("/receive-spread/%u/software-pppoe", sw_if_index);
+  if (said != CLIB_U32_MAX)
+    vlib_stats_set_gauge (said, 1);
   vlib_log_notice (pm->log_class,
 		   "%U spreads its PPPoE sessions over the workers at receive",
 		   format_vnet_sw_if_index_name, pm->vnet_main, sw_if_index);

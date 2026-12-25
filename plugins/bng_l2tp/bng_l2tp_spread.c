@@ -37,6 +37,7 @@
  */
 
 #include <vlib/vlib.h>
+#include <vlib/stats/stats.h>
 #include <vnet/vnet.h>
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/feature/feature.h>
@@ -361,7 +362,16 @@ spread_arc (bng_l2tp_main_t *lm, u32 sw_if_index, int on)
     if (lm->ports[*device].on_arc != on &&
 	vnet_feature_enable_disable ("device-input", "bng-l2tp-spread",
 				     *device, on, 0, 0) == 0)
-      lm->ports[*device].on_arc = on;
+      {
+	bng_l2tp_port_t *d = vec_elt_at_index (lm->ports, *device);
+	d->on_arc = on;
+	/* a value in the statistics segment, as dpdk's are (patch 0028) */
+	if (d->said == 0)
+	  d->said =
+	    vlib_stats_add_gauge ("/receive-spread/%u/software-l2tp", *device);
+	if (d->said != CLIB_U32_MAX)
+	  vlib_stats_set_gauge (d->said, on);
+      }
   vec_free (devices);
 }
 
