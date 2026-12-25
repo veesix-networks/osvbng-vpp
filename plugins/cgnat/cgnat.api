@@ -19,7 +19,7 @@
  * nothing of them crosses the SCi (osvbng rule 5).
  */
 
-option version = "1.4.0";
+option version = "1.5.0";
 import "vnet/interface_types.api";
 import "vnet/ip/ip_types.api";
 
@@ -164,7 +164,11 @@ enum cgnat_filtering : u8
     @param session_rate_limit - new sessions per second one mapping
            may create (rfc6888 REQ-4 c); 0 for no limit
     @param max_sessions - translation sessions this pool may hold on
-           this instance, divided across the workers at upsert
+           this instance, divided across the workers at upsert; (1.5) 0
+           for one a port of the outside prefixes, in no more than a
+           quarter of the memory there is and at most 8 million. Where
+           there is not the memory for the number given, the pool is
+           made for as many as there is (the dump's session_capacity)
     @param port_reuse_timeout - seconds a released UDP or ICMP port
            rests before it is handed out again (rfc6888 REQ-8), and
            every port of the pool's blocks after a state loss (a
@@ -271,6 +275,8 @@ define cgnat_pool_dump
            reassembly, both directions
     @param bypassed - (1.2) inside packets to one of the pool's
            no-translate destinations, passed untranslated
+    @param session_capacity - (1.5) the sessions the pool was made for,
+           fewer than max_sessions where memory was short
     @param n_destinations - (1.2) how many of destinations are set
     @param destinations - (1.2) the no-translate destination set as
            programmed
@@ -322,6 +328,7 @@ define cgnat_pool_details
   u64 hairpinned;
   u64 fragments;
   u64 bypassed;
+  u32 session_capacity;
   u8 n_destinations;
   vl_api_cgnat_destination_t destinations[32];
 };

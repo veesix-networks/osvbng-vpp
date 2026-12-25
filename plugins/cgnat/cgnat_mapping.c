@@ -47,26 +47,15 @@ void
 cgnat_mapping_init_thread (cgnat_per_thread_t *pt, u32 thread_index)
 {
   cgnat_main_t *cm = &cgnat_main;
-  u32 n = vlib_get_n_threads ();
-  u32 workers = n > 1 ? n - 1 : 1;
-  u32 share = cm->max_mappings / workers;
 
   clib_memset (pt, 0, sizeof (*pt));
-  if (n > 1 && thread_index == 0)
+  if (vlib_get_n_threads () > 1 && thread_index == 0)
     return; /* with workers the main thread owns nothing */
-  pt->mapping_capacity = share + (thread_index <= 1 ? cm->max_mappings % workers : 0);
-  pool_init_fixed (pt->mappings, pt->mapping_capacity);
-  /* The bucket count is fixed at init: a quarter of the entries keeps
-   * the chains short. */
-  clib_bihash_init_8_8 (&pt->mapping_table, "cgnat mappings",
-			clib_max (pt->mapping_capacity / 4, 256),
-			clib_max ((u64) pt->mapping_capacity * 64, 2 << 20));
   /* The session tables follow the pools (ADR 0064): the smallest table
    * here, remade to the worker's pool shares as pools come and go. */
   cgnat_table_init (&pt->in2out_table, 0);
   cgnat_table_init (&pt->out2in_table, 0);
   pt->ring_size = cm->ring_size;
-  vec_validate (pt->ring, pt->ring_size - 1);
   pt->events_size = 256;
   vec_validate (pt->events, pt->events_size - 1);
 }
@@ -173,7 +162,7 @@ cgnat_mapping_find (u32 fib_index, ip4_address_t inside, u16 *owner,
   cgnat_main_t *cm = &cgnat_main;
   clib_bihash_kv_8_8_t kv = { .key = cgnat_owner_key (fib_index,
 						      inside.as_u32) };
-  if (clib_bihash_search_8_8 (&cm->owner_table, &kv, &kv))
+  if (!cm->mapping_heap || clib_bihash_search_8_8 (&cm->owner_table, &kv, &kv))
     return 0;
   *owner = kv.value >> 32;
   *index = (u32) kv.value;

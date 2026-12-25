@@ -7,8 +7,8 @@
  * What a pool's sessions are kept in (osvbng ADR 0138). Everything its
  * max_sessions can need is mapped and written when the pool is made or
  * resized: the sessions, their endpoint entries, and the tables that find
- * both. So a pool that would not fit is refused, by the reply to the
- * message that asked for it, and once it is there no traffic takes memory.
+ * both. So what does not fit is known then, and the pool is made for as
+ * many as do (cgnat_store_fit); once it is there no traffic takes memory.
  * None of it is on VPP's main heap: VPP aborts when that is full, and a
  * pool of 40 million sessions, taken from it, ended the dataplane at the
  * commit and at every start after.
@@ -159,6 +159,77 @@ cgnat_store_free (cgnat_store_t *st)
   vec_free (st);
 }
 
+/* What each worker would be given for a pool of max_sessions, in st when it
+ * is not 0, and the memory of it all. */
+static u64
+store_plan (u32 pool_index, u32 max_sessions, cgnat_store_t *st)
+{
+  cgnat_main_t *cm = &cgnat_main;
+  u32 n = vlib_get_n_threads (), first = n > 1;
+  u32 workers = n - first;
+  u64 need = 0;
+
+  for (u32 t = first; t < n; t++)
+    {
+      cgnat_per_thread_t *pt = &cm->per_thread[t];
+      cgnat_store_t s = { .thread = t };
+      if (max_sessions)
+	s.pool.capacity =
+	  clib_max (max_sessions / workers + (t == first ? max_sessions % workers : 0), 1);
+      s.capacity = s.pool.capacity;
+      for (u32 i = 0; i < vec_len (pt->pools); i++)
+	if (i != pool_index)
+	  s.capacity += pt->pools[i].capacity;
+      s.remake = pool_index != ~0 || (u64) pt->in2out_table.mask + 1 < 2 * s.capacity;
+      need += store_bytes (&s);
+      if (st)
+	st[t] = s;
+    }
+  return need;
+}
+
+/* The memory a pool has now, its workers' tables with it: what making it
+ * again gives back. */
+static u64
+store_held (u32 pool_index)
+{
+  cgnat_main_t *cm = &cgnat_main;
+  u64 held = 0;
+  for (u32 t = vlib_get_n_threads () > 1; t < vec_len (cm->per_thread); t++)
+    {
+      cgnat_per_thread_t *pt = &cm->per_thread[t];
+      cgnat_store_t s = { .remake = 1, .capacity = pt->in2out_table.capacity };
+      if (pool_index < vec_len (pt->pools))
+	s.pool.capacity = pt->pools[pool_index].capacity;
+      held += store_bytes (&s);
+    }
+  return held;
+}
+
+/*
+ * How many sessions a pool is made for (osvbng ADR 0139): what was asked, or
+ * as many as there is memory for, so that a machine with less has fewer
+ * sessions and never no NAT. With nothing asked (0) it is one for each outside
+ * port of the pool, in no more than a quarter of the memory there is, and at
+ * most eight million: their memory is written before the pool forwards, a
+ * second of a dataplane's start. again is set when the pool's present memory
+ * has to be given back first.
+ */
+u32
+cgnat_store_fit (u32 pool_index, u32 asked, u64 outside_ports, int *again)
+{
+  u64 have = memory_available (), held = pool_index == ~0 ? 0 : store_held (pool_index);
+  u64 want = asked ? asked : clib_min (clib_max (outside_ports, 1), 8000000);
+  u64 budget;
+
+  have -= clib_min (have, CGNAT_MEMORY_SPARE);
+  budget = asked ? have + held : (have + held) / 4;
+  while (want > 1 && store_plan (pool_index, want, 0) > budget)
+    want -= clib_max (want / 16, 1);
+  *again = store_plan (pool_index, want, 0) > have;
+  return want;
+}
+
 /*
  * What a pool's change needs, beside the traffic: a store of max_sessions
  * for each worker, none for a pool that goes (max_sessions 0), and new
@@ -170,34 +241,17 @@ cgnat_store_make (u32 pool_index, u32 max_sessions, cgnat_store_t **out)
 {
   cgnat_main_t *cm = &cgnat_main;
   u32 n = vlib_get_n_threads (), first = n > 1;
-  u32 workers = n - first;
   cgnat_store_t *st = 0, *s;
-  u64 need = 0, have;
+  u64 need, have;
   int ok = 1;
 
   vec_validate (st, n - 1);
-  for (u32 t = first; t < n; t++)
-    {
-      cgnat_per_thread_t *pt = &cm->per_thread[t];
-      s = &st[t];
-      s->thread = t;
-      if (max_sessions)
-	s->pool.capacity =
-	  clib_max (max_sessions / workers + (t == first ? max_sessions % workers : 0), 1);
-      s->capacity = s->pool.capacity;
-      for (u32 i = 0; i < vec_len (pt->pools); i++)
-	if (i != pool_index)
-	  s->capacity += pt->pools[i].capacity;
-      s->remake = pool_index != ~0 || (u64) pt->in2out_table.mask + 1 < 2 * s->capacity;
-      need += store_bytes (s);
-    }
+  need = store_plan (pool_index, max_sessions, st);
   have = memory_available ();
-  if (need + CGNAT_MEMORY_SPARE > have)
+  if (need > have)
     {
-      vlib_log_err (cm->log_class,
-		    "%u sessions need %U of memory and there is %U, with %U left for everything else",
-		    max_sessions, format_memory_size, (uword) need, format_memory_size, (uword) have,
-		    format_memory_size, (uword) CGNAT_MEMORY_SPARE);
+      vlib_log_err (cm->log_class, "%u sessions need %U of memory and there is %U", max_sessions,
+		    format_memory_size, (uword) need, format_memory_size, (uword) have);
       vec_free (st);
       return VNET_API_ERROR_INVALID_MEMORY_SIZE;
     }
@@ -321,4 +375,55 @@ cgnat_store_swap (u32 pool_index, cgnat_store_t *st, f64 now)
 	  pool_store_free (&old);
 	}
     }
+}
+
+/*
+ * The mappings' own memory, made with the first pool: a user plane with no
+ * CGNAT has none of it. It is not of VPP's heap, and takes of the machine what
+ * the mappings in it need, page by page, but for its free list. The workers
+ * read none of it before a mapping is installed.
+ */
+int
+cgnat_mappings_make (void)
+{
+  cgnat_main_t *cm = &cgnat_main;
+  u32 n = vlib_get_n_threads (), first = n > 1, workers = n - first;
+  clib_mem_heap_t *heap, *old;
+
+  if (cm->mapping_heap)
+    return 1;
+  heap = clib_mem_create_heap (
+    0, (u64) (cm->max_mappings + n) * (sizeof (cgnat_mapping_t) + CLIB_CACHE_LINE_BYTES) + (4 << 20), 1,
+    "cgnat mappings");
+  if (!heap)
+    return 0;
+  for (u32 t = first; t < n; t++)
+    {
+      cgnat_per_thread_t *pt = &cm->per_thread[t];
+      pt->mapping_capacity =
+	cm->max_mappings / workers + (t == first ? cm->max_mappings % workers : 0);
+      old = clib_mem_set_heap (heap);
+      pool_init_fixed (pt->mappings, pt->mapping_capacity);
+      clib_mem_set_heap (old);
+      /* The pool is made by writing all of it. Its pages go back, and are
+       * zero when a mapping takes one: some 768 bytes each, 200 MB for a
+       * list that may never hold more than a few. */
+      {
+	uword page = clib_mem_get_page_size ();
+	uword from = round_pow2 (pointer_to_uword (pt->mappings), page);
+	uword to = pointer_to_uword (pt->mappings + pt->mapping_capacity) & ~(page - 1);
+	if (to > from)
+	  madvise (uword_to_pointer (from, void *), to - from, MADV_DONTNEED);
+      }
+      /* The bucket count is fixed at init: a quarter of the entries keeps
+       * the chains short. */
+      clib_bihash_init_8_8 (&pt->mapping_table, "cgnat mappings",
+			    clib_max (pt->mapping_capacity / 4, 256),
+			    clib_max ((u64) pt->mapping_capacity * 64, 2 << 20));
+      vec_validate (pt->ring, pt->ring_size - 1);
+    }
+  clib_bihash_init_8_8 (&cm->owner_table, "cgnat owners", clib_max (cm->max_mappings / 4, 1024),
+			clib_max ((u64) cm->max_mappings * 64, 8 << 20));
+  cm->mapping_heap = heap;
+  return 1;
 }

@@ -133,6 +133,18 @@ prefix_table_alloc (cgnat_pool_t *p, cgnat_prefix_t *pf)
     pf->owner_by_block[i] = CGNAT_NO_OWNER;
 }
 
+/* One more outside prefix, after those the pool has. */
+static void
+prefix_add (cgnat_main_t *cm, cgnat_pool_t *p, const fib_prefix_t *pfx)
+{
+  cgnat_prefix_t *pf;
+  vec_add2 (p->prefixes, pf, 1);
+  clib_memset (pf, 0, sizeof (*pf));
+  pf->prefix = *pfx;
+  prefix_table_alloc (p, pf);
+  prefix_install (cm, p, p - cm->pools, pf - p->prefixes);
+}
+
 static int
 args_valid (const cgnat_pool_args_t *a)
 {
@@ -146,7 +158,7 @@ args_valid (const cgnat_pool_args_t *a)
     return 0;
   if (a->max_blocks == 0 || a->max_blocks > CGNAT_MAX_BLOCKS)
     return 0;
-  if (a->max_sessions == 0 || a->max_sessions_per_subscriber == 0)
+  if (a->max_sessions_per_subscriber == 0)
     return 0;
   /* The floors of rfc4787 REQ-5, rfc5382 REQ-5 and rfc5508 REQ-2 are
    * the control plane's schema's; here only zero is refused, so a lab
@@ -163,22 +175,42 @@ args_valid (const cgnat_pool_args_t *a)
   return 1;
 }
 
+static int
+prefix_known (const cgnat_pool_t *p, const fib_prefix_t *pfx)
+{
+  for (u32 i = 0; i < vec_len (p->prefixes); i++)
+    if (fib_prefix_cmp (&p->prefixes[i].prefix, pfx) == 0)
+      return 1;
+  return 0;
+}
+
 /* Whether a change of shape invalidates the blocks and sessions on the
- * pool: the tables, the range, the block size, the prefixes. */
+ * pool: the outside table, the range, the block size, a prefix or an inside
+ * table that leaves. One that joins invalidates nothing, in whatever order
+ * they are given: an operator adds addresses to a pool that is filling up,
+ * and its sessions are the ones that must not end for it. */
 static int
 shape_moved (const cgnat_pool_t *p, const cgnat_pool_args_t *a,
-	     u32 outside_fib_index)
+	     u32 outside_fib_index, const u32 *inside)
 {
+  u32 kept = 0;
   if (p->outside_fib_index != outside_fib_index ||
       p->port_range_start != a->port_range_start ||
       p->port_range_end != a->port_range_end ||
       p->block_size != a->block_size || p->max_blocks != a->max_blocks)
     return 1;
-  if (vec_len (p->prefixes) != a->n_prefixes)
-    return 1;
   for (u32 i = 0; i < a->n_prefixes; i++)
-    if (fib_prefix_cmp (&p->prefixes[i].prefix, &a->prefixes[i]) != 0)
-      return 1;
+    kept += prefix_known (p, &a->prefixes[i]);
+  if (kept < vec_len (p->prefixes))
+    return 1;
+  for (u32 i = 0; i < p->n_inside; i++)
+    {
+      u32 j;
+      for (j = 0; j < a->n_inside && inside[j] != p->inside_fib_indices[i]; j++)
+	;
+      if (j == a->n_inside)
+	return 1;
+    }
   return 0;
 }
 
@@ -246,7 +278,9 @@ cgnat_pool_upsert (const cgnat_pool_args_t *a)
   cgnat_pool_t *p;
   u32 outside_fib_index, inside[CGNAT_MAX_INSIDE_VRFS];
   cgnat_store_t *store = 0;
-  int rv, created;
+  int rv, created, again;
+  u32 capacity;
+  u64 outside_ports = 0;
 
   if (!cm->qos)
     return VNET_API_ERROR_FEATURE_DISABLED;
@@ -264,30 +298,55 @@ cgnat_pool_upsert (const cgnat_pool_args_t *a)
     }
 
   p = cgnat_pool_by_id (a->pool_id);
-  if (p && !shape_moved (p, a, outside_fib_index) &&
-      p->max_sessions == a->max_sessions && p->n_inside == a->n_inside &&
-      !memcmp (p->inside_fib_indices, inside, a->n_inside * sizeof (u32)))
+  if (p && !shape_moved (p, a, outside_fib_index, inside) && p->max_sessions == a->max_sessions)
     {
       /* The leaves that apply in place: timeouts, filtering, limits,
        * the key. Workers read them per packet as plain loads; a torn
        * f64 is not possible on a 64-bit store, and the barrier covers
        * the rest. An upsert that changes nothing takes none. */
-      if (!leaves_moved (p, a))
+      if (!leaves_moved (p, a) && vec_len (p->prefixes) == a->n_prefixes &&
+	  p->n_inside == a->n_inside)
 	return 0;
       vlib_worker_thread_barrier_sync (vm);
       cm->barriers++;
       pool_set_leaves (p, a);
+      /* At the end, where no block's index of its prefix moves. */
+      for (u32 i = 0; i < a->n_prefixes; i++)
+	if (!prefix_known (p, &a->prefixes[i]))
+	  prefix_add (cm, p, &a->prefixes[i]);
+      p->n_inside = a->n_inside;
+      clib_memcpy_fast (p->inside_fib_indices, inside, a->n_inside * sizeof (u32));
+      inside_bitmap_rebuild (cm);
       vlib_worker_thread_barrier_release (vm);
       return 0;
     }
   created = p == 0;
   if (created && pool_elts (cm->pools) >= cm->max_pools)
     return VNET_API_ERROR_LIMIT_EXCEEDED;
-  if (!created && !cgnat_pool_holds (p - cm->pools, a->max_sessions))
+  if (!created && a->max_sessions && !cgnat_pool_holds (p - cm->pools, a->max_sessions))
     return VNET_API_ERROR_TABLE_TOO_BIG;
+  if (!cgnat_mappings_make ())
+    return VNET_API_ERROR_INVALID_MEMORY_SIZE;
+  for (u32 i = 0; i < a->n_prefixes; i++)
+    outside_ports += (1ULL << (32 - a->prefixes[i].fp_len)) * (a->port_range_end - a->port_range_start + 1);
+  capacity = cgnat_store_fit (created ? ~0 : p - cm->pools, a->max_sessions, outside_ports, &again);
+  if (again)
+    {
+      /* The pool's sessions end with its change as it is; here they end
+       * before their successors' memory is taken, which is the same. */
+      rv = cgnat_store_make (p - cm->pools, 1, &store);
+      if (rv)
+	return rv;
+      vlib_worker_thread_barrier_sync (vm);
+      cm->barriers++;
+      cgnat_store_swap (p - cm->pools, store, vlib_time_now (vm));
+      vlib_worker_thread_barrier_release (vm);
+      cgnat_store_free (store);
+      store = 0;
+    }
   /* What it needs of memory is taken and written before the workers are
-   * stopped, and refused here when there is not enough. */
-  rv = cgnat_store_make (created ? ~0 : p - cm->pools, a->max_sessions, &store);
+   * stopped. */
+  rv = cgnat_store_make (created ? ~0 : p - cm->pools, capacity, &store);
   if (rv)
     return rv;
 
@@ -314,17 +373,11 @@ cgnat_pool_upsert (const cgnat_pool_args_t *a)
   pool_set_shape (p, a, outside_fib_index);
   pool_set_leaves (p, a);
   p->max_sessions = a->max_sessions;
+  p->capacity = capacity;
   p->n_inside = a->n_inside;
   clib_memcpy_fast (p->inside_fib_indices, inside, a->n_inside * sizeof (u32));
   for (u32 i = 0; i < a->n_prefixes; i++)
-    {
-      cgnat_prefix_t *pf;
-      vec_add2 (p->prefixes, pf, 1);
-      clib_memset (pf, 0, sizeof (*pf));
-      pf->prefix = a->prefixes[i];
-      prefix_table_alloc (p, pf);
-      prefix_install (cm, p, p - cm->pools, i);
-    }
+    prefix_add (cm, p, &a->prefixes[i]);
   inside_bitmap_rebuild (cm);
   if (!created)
     /* The mappings stayed through the clear; their blocks' owner
@@ -335,7 +388,10 @@ cgnat_pool_upsert (const cgnat_pool_args_t *a)
   cgnat_store_free (store);
   vlib_log_notice (cm->log_class, "pool %u %s: %u outside prefixes, blocks of %u, %u sessions",
 		   a->pool_id, created ? "created" : "reshaped", a->n_prefixes,
-		   a->block_size, a->max_sessions);
+		   a->block_size, capacity);
+  if (capacity < a->max_sessions)
+    vlib_log_warn (cm->log_class, "pool %u: there is memory for %u of the %u sessions asked for",
+		   a->pool_id, capacity, a->max_sessions);
   return 0;
 }
 
@@ -466,7 +522,7 @@ format_cgnat_pool (u8 *s, va_list *args)
     s = format (s, " none");
   s = format (s, "\n  limits: %u sessions per subscriber, %u blocks, rate %u/s, capacity %u; timeouts udp %.0f tcp %.0f/%.0f icmp %.0f, port rest %.0f\n",
 	      p->max_sessions_per_subscriber, p->max_blocks,
-	      p->session_rate_limit, p->max_sessions, p->timeout[CGNAT_LRU_UDP],
+	      p->session_rate_limit, p->capacity, p->timeout[CGNAT_LRU_UDP],
 	      p->timeout[CGNAT_LRU_TCP_ESTABLISHED],
 	      p->timeout[CGNAT_LRU_TCP_TRANSITORY], p->timeout[CGNAT_LRU_ICMP],
 	      p->port_reuse_timeout);
@@ -807,9 +863,6 @@ cgnat_init (vlib_main_t *vm)
     cm->ring_size = 4096;
   cm->pool_by_id = hash_create (0, sizeof (uword));
   cm->owner_pending = hash_create (0, sizeof (uword));
-  clib_bihash_init_8_8 (&cm->owner_table, "cgnat owners",
-			clib_max (cm->max_mappings / 4, 1024),
-			clib_max ((u64) cm->max_mappings * 64, 8 << 20));
   cm->dpo_type = dpo_register_new_type (&cgnat_dpo_vft, cgnat_dpo_nodes);
   cm->fib_src = fib_source_allocate ("cgnat", FIB_SOURCE_PRIORITY_HI,
 				     FIB_SOURCE_BH_SIMPLE);
