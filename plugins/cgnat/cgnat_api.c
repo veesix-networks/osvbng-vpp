@@ -332,9 +332,9 @@ vl_api_cgnat_mapping_counters_t_handler (vl_api_cgnat_mapping_counters_t *mp)
  * reads its subscribers' counters every statistics interval, and a
  * call a mapping was a round trip and a barrier a subscriber (350,917
  * calls for 50,000 held 200 s on osvbng's lab box, a tenth with this).
- * Under the barrier as the single read is, since a worker grows its
- * own mapping pool; the caller bounds the list, and so the time the
- * workers stand. */
+ * No worker is held, as for the single read: a worker's mapping pool is
+ * made once at its full size (pool_init_fixed) and never moves, and the
+ * delete that frees an entry is asked for on this thread. */
 static void
 vl_api_cgnat_mapping_counters_dump_t_handler (
   vl_api_cgnat_mapping_counters_dump_t *mp)
@@ -498,6 +498,8 @@ cgnat_api_init (vlib_main_t *vm)
   _ (CGNAT_MAPPING_DEL);
   _ (CGNAT_MAPPING_DUMP);
   _ (CGNAT_MAPPING_COUNTERS);
+  _ (CGNAT_MAPPING_COUNTERS_DUMP);
+  _ (CGNAT_INTERFACE_DUMP);
   _ (CGNAT_POOL_DUMP);
   _ (WANT_CGNAT_EVENTS);
 #undef _

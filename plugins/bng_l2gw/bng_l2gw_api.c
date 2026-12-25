@@ -187,7 +187,17 @@ vl_api_bng_l2gw_line_counters_dump_t_handler (
 static clib_error_t *
 bng_l2gw_api_init (vlib_main_t *vm)
 {
-  bng_l2gw_main.msg_id_base = setup_message_id_table ();
+  bng_l2gw_main_t *gm = &bng_l2gw_main;
+  gm->msg_id_base = setup_message_id_table ();
+  /* No read holds a worker (docs, "No read holds a worker"): this thread
+   * runs the handlers, and the lines and the table they are found by are written only on this
+   * thread, and the counters are per thread. */
+#define _(id)                                                                 \
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),                            \
+			      gm->msg_id_base + VL_API_##id, 1);
+  _ (BNG_L2GW_CAPABILITIES_GET)
+  _ (BNG_L2GW_LINE_COUNTERS_DUMP)
+#undef _
   return 0;
 }
 

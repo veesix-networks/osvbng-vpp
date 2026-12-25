@@ -159,6 +159,20 @@ matter for the responder nodes and remaining punt protocols.)
   extra call is a round trip the control plane's apply rate pays. No
   reference counts a repeated add can inflate: state is set, not
   incremented.
+- **No read holds a worker** (Brandon, 2026-12-25). Reading is never a
+  reason to stop forwarding. VPP runs a message's handler with every
+  worker at the barrier unless the message is marked thread safe, so a
+  read that is not marked stops the dataplane for as long as its answer
+  takes to write: an LNS's counters were read so every minute. Every
+  `_dump`, `_get` and `_counters` message is marked in its plugin's
+  `_api.c`, and what it reads is made for it: state only the main thread
+  writes, per-thread counters, and memory that never moves under a reader
+  (a worker's own pool is `pool_init_fixed`). A read that could not be
+  marked is a design to change and not an exception.
+  `scripts/check-repo.sh` fails on one that is not. The same holds for
+  VPP's own messages the control plane reads with (patch 0027), and for
+  the CLI, whose commands hold the workers unless they are `is_mp_safe`:
+  nothing of ours runs one.
 - **Capability/version query message** in every .api so any CP can
   discover what it is talking to (research note: genericize behavior).
 - No hardcoded paths (v0's /var/run/osvbng class): every runtime

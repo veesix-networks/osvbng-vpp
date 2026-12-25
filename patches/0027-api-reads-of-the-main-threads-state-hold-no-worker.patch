@@ -1,0 +1,94 @@
+Problem: VPP runs an API message's handler with every worker held at the barrier unless the message is marked thread safe, and few reads are. The control plane's reads of tables, unnumbered interfaces, bindings, MPLS interfaces, bond members, VXLAN tunnels, linux-cp pairs and the queues' placement each stopped forwarding for as long as the answer took to write, on every restart of the user plane's agent and on every read of its load.
+Fix: those reads are marked thread safe. Each walks what only the main thread writes, and the main thread is what runs the handler, so nothing under it changes; the workers only read the same. A message that changes anything keeps the barrier.
+Upstream: not submitted yet.
+Upstream-Status: pending
+
+--- a/src/plugins/linux-cp/lcp_api.c
++++ b/src/plugins/linux-cp/lcp_api.c
+@@ -387,6 +387,11 @@ lcp_api_init (vlib_main_t *vm)
+   /* Ask for a correctly-sized block of API message decode slots */
+   lcp_msg_id_base = setup_message_id_table ();
+ 
++  /* Reads of what only the main thread writes, which runs this handler: no
++   * worker is held for them. */
++  vl_api_set_msg_thread_safe (vlibapi_get_main (),
++			      lcp_msg_id_base + VL_API_LCP_ITF_PAIR_GET, 1);
++
+   return (NULL);
+ }
+ 
+--- a/src/plugins/vxlan/vxlan_api.c
++++ b/src/plugins/vxlan/vxlan_api.c
+@@ -387,6 +387,11 @@ vxlan_api_hookup (vlib_main_t * vm)
+    */
+   msg_id_base = setup_message_id_table ();
+ 
++  /* Reads of what only the main thread writes, which runs this handler: no
++   * worker is held for them. */
++  vl_api_set_msg_thread_safe (vlibapi_get_main (),
++			      msg_id_base + VL_API_VXLAN_TUNNEL_V2_DUMP, 1);
++
+   return 0;
+ }
+ 
+--- a/src/vnet/bonding/bond_api.c
++++ b/src/vnet/bonding/bond_api.c
+@@ -433,6 +433,11 @@ bond_api_hookup (vlib_main_t * vm)
+    */
+   REPLY_MSG_ID_BASE = setup_message_id_table ();
+ 
++  /* Reads of what only the main thread writes, which runs this handler: no
++   * worker is held for them. */
++  vl_api_set_msg_thread_safe (vlibapi_get_main (),
++			      REPLY_MSG_ID_BASE + VL_API_SW_MEMBER_INTERFACE_DUMP, 1);
++
+   return 0;
+ }
+ 
+--- a/src/vnet/interface_api.c
++++ b/src/vnet/interface_api.c
+@@ -1751,6 +1751,12 @@ interface_api_hookup (vlib_main_t * vm)
+     am, REPLY_MSG_ID_BASE + VL_API_SW_INTERFACE_TAG_ADD_DEL, 1);
+   vl_api_set_msg_thread_safe (
+     am, REPLY_MSG_ID_BASE + VL_API_SW_INTERFACE_SET_INTERFACE_NAME, 1);
++  /* Reads of what only the main thread writes, which runs this handler: no
++   * worker is held for them. */
++  vl_api_set_msg_thread_safe (am,
++			      REPLY_MSG_ID_BASE + VL_API_SW_INTERFACE_GET_TABLE, 1);
++  vl_api_set_msg_thread_safe (am,
++			      REPLY_MSG_ID_BASE + VL_API_SW_INTERFACE_RX_PLACEMENT_DUMP, 1);
+ 
+   /* Do not replay VL_API_SW_INTERFACE_DUMP messages */
+   vl_api_allow_msg_replay (am, REPLY_MSG_ID_BASE + VL_API_SW_INTERFACE_DUMP,
+--- a/src/vnet/ip/ip_api.c
++++ b/src/vnet/ip/ip_api.c
+@@ -2146,6 +2146,13 @@ ip_api_hookup (vlib_main_t * vm)
+    */
+   REPLY_MSG_ID_BASE = setup_message_id_table ();
+ 
++  /* Reads of what only the main thread writes, which runs this handler: no
++   * worker is held for them. */
++  vl_api_set_msg_thread_safe (am,
++			      REPLY_MSG_ID_BASE + VL_API_IP_TABLE_DUMP, 1);
++  vl_api_set_msg_thread_safe (am,
++			      REPLY_MSG_ID_BASE + VL_API_IP_UNNUMBERED_DUMP, 1);
++
+   /*
+    * Mark the route add/del API as MP safe
+    */
+--- a/src/vnet/mpls/mpls_api.c
++++ b/src/vnet/mpls/mpls_api.c
+@@ -547,6 +547,13 @@ mpls_api_hookup (vlib_main_t * vm)
+    */
+   REPLY_MSG_ID_BASE = setup_message_id_table ();
+ 
++  /* Reads of what only the main thread writes, which runs this handler: no
++   * worker is held for them. */
++  vl_api_set_msg_thread_safe (vlibapi_get_main (),
++			      REPLY_MSG_ID_BASE + VL_API_MPLS_TABLE_DUMP, 1);
++  vl_api_set_msg_thread_safe (vlibapi_get_main (),
++			      REPLY_MSG_ID_BASE + VL_API_MPLS_INTERFACE_DUMP, 1);
++
+   return 0;
+ }
+ 

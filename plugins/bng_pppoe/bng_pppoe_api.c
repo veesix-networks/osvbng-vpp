@@ -406,13 +406,16 @@ bng_pppoe_api_init (vlib_main_t *vm)
 {
   bng_pppoe_main_t *pm = &bng_pppoe_main;
   pm->msg_id_base = setup_message_id_table ();
-  /* The session dump without the barrier, as bng_ipoe's: the pool is
-   * grown and shrunk only by this file's add and delete handlers on the
-   * main thread, and the counters are per thread. The control plane's
-   * counter poll no longer stops the workers for the length of a dump
-   * of every session. */
-  vl_api_set_msg_thread_safe (
-    vlibapi_get_main (), pm->msg_id_base + VL_API_BNG_PPPOE_SESSION_DUMP, 1);
+  /* No read holds a worker (docs, "No read holds a worker"): this thread
+   * runs the handlers, and as bng_ipoe's: the pool of sessions and the groups are written only
+   * on this thread, and the counters are per thread. */
+#define _(id)                                                                 \
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),                            \
+			      pm->msg_id_base + VL_API_##id, 1);
+  _ (BNG_PPPOE_CAPABILITIES_GET)
+  _ (BNG_PPPOE_GROUP_DUMP)
+  _ (BNG_PPPOE_SESSION_DUMP)
+#undef _
   return 0;
 }
 
