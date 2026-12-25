@@ -81,34 +81,60 @@ Upstream-Status: pending
    const u64 hashed = RTE_MBUF_F_RX_RSS_HASH | RTE_MBUF_F_RX_FDIR;
 -  u32 self = vm->thread_index, n_workers = vlib_num_workers ();
 -  int spare = n_workers >= 3;
-+  u32 self = vm->thread_index, port = ~0, self_at = 0, n_workers = 0;
++  u32 self = vm->thread_index, port = ~0, self_at = 0, n_to = 0, first = 0;
 +  const u16 *workers = 0;
-+  int spare = 0;
++  u8 flags = 0;
    u32 *from = vlib_frame_vector_args (frame), n_left = frame->n_vectors;
    vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
    u32 stay[VLIB_FRAME_SIZE], go[VLIB_FRAME_SIZE], n_stay = 0, n_go = 0;
-@@ -231,9 +236,17 @@ VLIB_NODE_FN (dpdk_spread_node)
+@@ -216,7 +221,6 @@ VLIB_NODE_FN (dpdk_spread_node)
+     {
+       struct rte_mbuf *mb = rte_mbuf_from_vlib_buffer (b[0]);
+       u32 hash = 0, t;
+-      u8 flags;
+ 
+       if (PREDICT_TRUE (n_left >= 5))
+ 	{
+@@ -225,15 +229,34 @@ VLIB_NODE_FN (dpdk_spread_node)
+ 			 CLIB_CACHE_LINE_BYTES, LOAD);
+ 	  CLIB_PREFETCH (b[4]->data, 2 * CLIB_CACHE_LINE_BYTES, LOAD);
+ 	}
+-      flags = mm->flags_by_port_id[mb->port];
++      /* what is the port's is read once for the frames of one port */
++      if (PREDICT_FALSE (mb->port != port))
++	{
++	  port = mb->port;
++	  flags = mm->flags_by_port_id[port];
++	  workers = mm->workers_by_port_id[port];
++	  n_to = vec_len (workers);
++	  self_at = vec_search (workers, self);
++	  /* over every worker of the port's but this one, or over all */
++	  if (n_to >= 3 && self_at != ~0)
++	    n_to--;
++	  else
++	    self_at = ~0;
++	  /* one after the other, as they are but where a machine numbers the
++	   * CPUs of its sockets in turn: counted then and not looked up */
++	  first = n_to && workers[vec_len (workers) - 1] - workers[0] ==
++			 vec_len (workers) - 1 ?
++		    workers[0] :
++		    0;
++	}
+       if (!(flags & DPDK_SPREAD_F_MARKS) || !(mb->ol_flags & hashed))
+ 	hash = frame_flow_hash (vlib_buffer_get_current (b[0]),
  				b[0]->current_length, flags);
        if (hash)
  	{
 -	  /* over every worker but this one, or over all */
 -	  t = 1 + (u32) (((u64) hash * (n_workers - spare)) >> 32);
 -	  t += spare && t >= self;
-+	  if (PREDICT_FALSE (mb->port != port))
-+	    {
-+	      port = mb->port;
-+	      workers = mm->workers_by_port_id[port];
-+	      n_workers = vec_len (workers);
-+	      self_at = vec_search (workers, self);
-+	      spare = n_workers >= 3 && self_at != ~0;
-+	    }
-+	  /* over every worker of the port's but this one, or over all */
-+	  t = (u32) (((u64) hash * (n_workers - spare)) >> 32);
-+	  t = workers[t + (spare && t >= self_at)];
++	  t = (u32) (((u64) hash * n_to) >> 32);
++	  t += t >= self_at;
++	  t = PREDICT_TRUE (first) ? first + t : workers[t];
  	  if (PREDICT_FALSE (b[0]->flags & VLIB_BUFFER_IS_TRACED))
  	    {
  	      dpdk_spread_trace_t *tr =
-@@ -376,6 +389,26 @@ dpdk_device_refused_rule (dpdk_device_t *xd)
+@@ -376,6 +399,26 @@ dpdk_device_refused_rule (dpdk_device_t *xd)
    dpdk_device_say (xd, &xd->said_refused, "rules-refused", ++xd->n_rules_refused);
  }
  
@@ -135,7 +161,7 @@ Upstream-Status: pending
  /* The node on each device that needs it and on no other. */
  void
  dpdk_spread_update (void)
-@@ -406,6 +439,8 @@ dpdk_spread_update (void)
+@@ -406,6 +449,8 @@ dpdk_spread_update (void)
  
        if (want == xd->spread_on && flags == mm->flags_by_port_id[xd->port_id])
  	continue;
