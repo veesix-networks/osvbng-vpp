@@ -1,0 +1,80 @@
+Problem: one frame a container port's interface refuses stops everything the port sends, for good (osvbng #910). The kernel sends an af_packet ring in order and, when the interface refuses a frame, puts it back to be sent and stays at it (tpacket_snd: ENOBUFS), whatever PACKET_LOSS says, which covers malformed frames alone. A veth refuses a frame longer than its far end takes, every time it is offered, so the port never sends again: a full size packet to a PPPoE session behind two tags, 1522 octets, did it where the bridge the access network hangs on takes 1500. Seen in tests/10-pppoe-switchover as a user plane that decapsulated and answered nobody, "tx sendto temporary failure" counting every frame.
+Fix: on ENOBUFS the first frame still to be sent is given no length, which PACKET_LOSS does step over, and the ring is sent again, until the kernel takes the rest. The frame is lost, as it would be on any port too small for it, and counted as "tx frame refused by the interface". Nothing is added to a send that succeeds.
+Upstream: not submitted: worth proposing to FD.io, whose af_packet has the same stop.
+Upstream-Status: pending
+
+--- a/src/plugins/af_packet/device.c
++++ b/src/plugins/af_packet/device.c
+@@ -30,7 +30,8 @@
+ _(FRAME_NOT_READY, "tx frame not ready")              \
+ _(TXRING_EAGAIN,   "tx sendto temporary failure")     \
+ _(TXRING_FATAL,    "tx sendto fatal failure")         \
+-_(TXRING_OVERRUN,  "tx ring overrun")
++_(TXRING_OVERRUN,  "tx ring overrun")                 \
++_(REFUSED,         "tx frame refused by the interface")
+ 
+ typedef enum
+ {
+@@ -76,6 +77,36 @@ af_packet_error_is_fatal (word error)
+   return 1;
+ }
+ 
++/* The kernel sends a ring in order and stays at a frame its interface
++ * refused (net/packet/af_packet.c tpacket_snd: ENOBUFS, the frame a send
++ * request again), so a frame that is refused every time, one longer than the
++ * far end of a veth takes, holds everything behind it for good. A frame with
++ * no length is one PACKET_LOSS steps over. Takes the first frame from *head
++ * on that is still to be sent, 0 if there is none. */
++static_always_inline u32
++af_packet_tx_give_up (af_packet_queue_t *q, u8 is_v2, u32 *head)
++{
++  u32 frame_num = q->tx_req->req.tp_frame_nr;
++  u32 frame_size = q->tx_req->req.tp_frame_size;
++
++  for (u32 i = 0; i < frame_num; i++)
++    {
++      u8 *f = q->tx_ring[0] + ((*head + i) % frame_num) * frame_size;
++      volatile u32 *status = is_v2 ? &((tpacket2_hdr_t *) f)->tp_status :
++				     &((tpacket3_hdr_t *) f)->tp_status;
++
++      if (!(*status & TP_STATUS_SEND_REQUEST))
++	continue;
++      if (is_v2)
++	((tpacket2_hdr_t *) f)->tp_len = 0;
++      else
++	((tpacket3_hdr_t *) f)->tp_len = 0;
++      *head = (*head + i + 1) % frame_num;
++      return 1;
++    }
++  return 0;
++}
++
+ #ifndef CLIB_MARCH_VARIANT
+ u8 *
+ format_af_packet_device_name (u8 * s, va_list * args)
+@@ -601,11 +632,23 @@ VNET_DEVICE_CLASS_TX_FN (af_packet_device_class) (vlib_main_t * vm,
+ 
+   if (PREDICT_TRUE (n_sent || tx_queue->is_tx_pending))
+     {
++      u32 head = tx_frame, n_refused = 0;
++      int rv;
++
+       tx_queue->next_tx_frame = tx_frame;
+       tx_queue->is_tx_pending = 0;
+ 
+-      if (PREDICT_FALSE (
+-	    sendto (tx_queue->fd, NULL, 0, MSG_DONTWAIT, NULL, 0) == -1))
++      while (PREDICT_FALSE ((rv = sendto (tx_queue->fd, NULL, 0, MSG_DONTWAIT,
++					  NULL, 0)) == -1 &&
++			    errno == ENOBUFS &&
++			    af_packet_tx_give_up (tx_queue, is_v2, &head)))
++	n_refused++;
++
++      if (PREDICT_FALSE (n_refused))
++	vlib_error_count (vm, node->node_index, AF_PACKET_TX_ERROR_REFUSED,
++			  n_refused);
++
++      if (PREDICT_FALSE (rv == -1))
+ 	{
+ 	  /* Uh-oh, drop & move on, but count whether it was fatal or not.
+ 	   * Note that we have no reliable way to properly determine the
