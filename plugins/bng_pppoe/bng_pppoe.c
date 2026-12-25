@@ -1399,11 +1399,11 @@ bng_pppoe_main_loop_enter (vlib_main_t *vm)
       vlib_node_add_next (vm, bng_pppoe_input_node.index, n->index);
   /* The frame queues want the workers to exist: one per node that
    * polices, so a packet off its owner re-enters the same node there. */
-  pm->fq_input = vlib_frame_queue_main_init (bng_pppoe_input_node.index, 0);
-  pm->fq_encap4 = vlib_frame_queue_main_init (bng_pppoe_encap4_node.index, 0);
-  pm->fq_encap6 = vlib_frame_queue_main_init (bng_pppoe_encap6_node.index, 0);
+  pm->fq_input = vlib_frame_queue_main_init (bng_pppoe_input_node.index, bng_qos_handoff_nelts ());
+  pm->fq_encap4 = vlib_frame_queue_main_init (bng_pppoe_encap4_node.index, bng_qos_handoff_nelts ());
+  pm->fq_encap6 = vlib_frame_queue_main_init (bng_pppoe_encap6_node.index, bng_qos_handoff_nelts ());
   pm->fq_bridge =
-    vlib_frame_queue_main_init (bng_pppoe_bridge_encap_node.index, 0);
+    vlib_frame_queue_main_init (bng_pppoe_bridge_encap_node.index, bng_qos_handoff_nelts ());
   /* The spread's ring is the one every worker writes at once: a card
    * that spreads PPPoE by MAC address delivers a port's frames to every
    * worker, and each hands the frames that are not its own to their

@@ -1508,12 +1508,12 @@ bng_l2tp_main_loop_enter (vlib_main_t *vm)
 
   vec_validate_aligned (lm->per_thread, vlib_get_n_threads () - 1,
 			CLIB_CACHE_LINE_BYTES);
-  lm->fq_input4 = vlib_frame_queue_main_init (bng_l2tp_input4_node.index, 0);
-  lm->fq_input6 = vlib_frame_queue_main_init (bng_l2tp_input6_node.index, 0);
-  lm->fq_encap4 = vlib_frame_queue_main_init (bng_l2tp_encap4_node.index, 0);
-  lm->fq_encap6 = vlib_frame_queue_main_init (bng_l2tp_encap6_node.index, 0);
+  lm->fq_input4 = vlib_frame_queue_main_init (bng_l2tp_input4_node.index, bng_qos_handoff_nelts ());
+  lm->fq_input6 = vlib_frame_queue_main_init (bng_l2tp_input6_node.index, bng_qos_handoff_nelts ());
+  lm->fq_encap4 = vlib_frame_queue_main_init (bng_l2tp_encap4_node.index, bng_qos_handoff_nelts ());
+  lm->fq_encap6 = vlib_frame_queue_main_init (bng_l2tp_encap6_node.index, bng_qos_handoff_nelts ());
   lm->fq_bridge =
-    vlib_frame_queue_main_init (bng_l2tp_bridge_encap_node.index, 0);
+    vlib_frame_queue_main_init (bng_l2tp_bridge_encap_node.index, bng_qos_handoff_nelts ());
   lm->fq_cp = vlib_frame_queue_main_init (bng_l2tp_cp_encap_node.index, 0);
   for (u32 i = 1, n = vlib_num_workers (); n && i < BNG_L2TP_N_BUCKETS; i++)
     lm->bucket_thread[i] = 1 + (i - 1) % n;
