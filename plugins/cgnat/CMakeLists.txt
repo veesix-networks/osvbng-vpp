@@ -8,7 +8,7 @@ add_vpp_plugin(cgnat
   cgnat_mapping.c
   cgnat_in2out.c
   cgnat_out2in.c
-  cgnat_table16.c
+  cgnat_memory.c
 
   API_FILES
   cgnat.api

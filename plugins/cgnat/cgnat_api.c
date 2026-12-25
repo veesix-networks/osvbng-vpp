@@ -490,10 +490,13 @@ cgnat_api_init (vlib_main_t *vm)
    * the barrier the design refuses (ADR 0062 point 5) under every
    * mapping call without this plugin counting it. The mapping paths
    * are built for it: a command on the owner's ring, the reads of
-   * fields the owner writes once. The pool messages keep the
-   * framework's barrier, which is the one they take anyway. */
+   * fields the owner writes once. A pool's upsert and delete take the
+   * barrier themselves, for the change and not for the memory it needs,
+   * which is gigabytes to write (cgnat_memory.c). */
 #define _(id) vl_api_set_msg_thread_safe (am, cm->msg_id_base + VL_API_##id, 1)
   _ (CGNAT_CAPABILITIES_GET);
+  _ (CGNAT_POOL_UPSERT);
+  _ (CGNAT_POOL_DEL);
   _ (CGNAT_MAPPING_UPSERT);
   _ (CGNAT_MAPPING_DEL);
   _ (CGNAT_MAPPING_DUMP);

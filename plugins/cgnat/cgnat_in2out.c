@@ -455,8 +455,8 @@ in2out_error (cgnat_main_t *cm, cgnat_per_thread_t *pt, cgnat_pool_t *p,
 {
   cgnat_pool_counters_t *c = &pt->counters[pool_index];
   cgnat_icmp_error_t err;
-  clib_bihash_kv_16_8_t kv;
   cgnat_eim_t *e;
+  u32 eim_index;
   u8 proto;
 
   if (!cgnat_icmp_error_parse (b, ip, l4, &err))
@@ -471,14 +471,12 @@ in2out_error (cgnat_main_t *cm, cgnat_per_thread_t *pt, cgnat_pool_t *p,
       c->icmp_error_no_mapping_drops++;
       return ACTION_ICMP_ERROR_NO_MAPPING;
     }
-  cgnat_eim_key (&kv, m->fib_index, proto, m->inside.as_u32,
-		 err.inner_dst_port);
-  if (clib_bihash_search_inline_16_8 (&pt->eim_table, &kv))
+  e = cgnat_eim_find (pt, m, proto, err.inner_dst_port, &eim_index);
+  if (!e)
     {
       c->icmp_error_no_mapping_drops++;
       return ACTION_ICMP_ERROR_NO_MAPPING;
     }
-  e = pool_elt_at_index (pt->eims, (u32) kv.value);
   cgnat_icmp_error_revert_inside (ip, &err, e->outside, e->outside_port);
   *outside_port = err.inner_src_port;
   c->icmp_errors_translated++;
@@ -876,7 +874,7 @@ VLIB_NODE_FN (cgnat_in2out_node)
 	     * CGNAT_SESSION_F_INBOUND); once per such session. */
 	    if (PREDICT_FALSE (s0->flags & CGNAT_SESSION_F_INBOUND))
 	      {
-		cgnat_eim_note_remote (pool_elt_at_index (pt->eims, s0->eim_index),
+		cgnat_eim_note_remote (pool_elt_at_index (pt->pools[s0->pool_index].eims, s0->eim_index),
 				       s0->remote);
 		s0->flags &= ~CGNAT_SESSION_F_INBOUND;
 	      }

@@ -191,22 +191,21 @@ out2in_slow (cgnat_main_t *cm, cgnat_per_thread_t *pt, cgnat_pool_t *p,
 	     u16 src_port, f64 now, u8 *action)
 {
   cgnat_pool_counters_t *c = &pt->counters[pool_index];
-  clib_bihash_kv_8_8_t rkv = {
-    .key = cgnat_reverse_key (ip->dst_address.as_u32, dst_port, proto),
-  };
   cgnat_eim_t *e;
+  u32 eim_index;
   cgnat_mapping_t *m;
   cgnat_session_t *s, *old;
   u64 key[2];
   u8 tcp_state = 0;
 
-  if (clib_bihash_search_inline_8_8 (&pt->reverse_table, &rkv))
+  e = cgnat_eim_of_outside (pt, pool_index, ip->dst_address.as_u32, dst_port,
+			    proto, &eim_index);
+  if (!e)
     {
       c->no_mapping_drops++;
       *action = ACTION_NO_PORT;
       return 0;
     }
-  e = pool_elt_at_index (pt->eims, (u32) rkv.value);
   if (p->filtering == 2 && !cgnat_eim_knows_remote (e, ip->src_address))
     {
       c->filtered_drops++;
@@ -252,13 +251,14 @@ out2in_slow (cgnat_main_t *cm, cgnat_per_thread_t *pt, cgnat_pool_t *p,
       /* The free may have emptied the entry and freed it (its last
        * session was the expired one): then the port is no longer open
        * and the packet is dropped as such. */
-      if (clib_bihash_search_inline_8_8 (&pt->reverse_table, &rkv))
+      e = cgnat_eim_of_outside (pt, pool_index, ip->dst_address.as_u32,
+				dst_port, proto, &eim_index);
+      if (!e)
 	{
 	  c->no_mapping_drops++;
 	  *action = ACTION_NO_PORT;
 	  return 0;
 	}
-      e = pool_elt_at_index (pt->eims, (u32) rkv.value);
       m = pool_elt_at_index (pt->mappings, e->mapping_index);
     }
   if (proto == CGNAT_PROTO_TCP && cgnat_has_l4 (ip))
@@ -273,7 +273,7 @@ out2in_slow (cgnat_main_t *cm, cgnat_per_thread_t *pt, cgnat_pool_t *p,
   else if (proto == CGNAT_PROTO_TCP)
     tcp_state = CGNAT_TCP_ESTABLISHED;
   s = cgnat_session_create (pt, p, pool_index, m, e->mapping_index, e,
-			    (u32) rkv.value, ip->src_address, src_port, proto,
+			    eim_index, ip->src_address, src_port, proto,
 			    tcp_state, 1 /* inbound */, now);
   if (!s)
     {
@@ -300,18 +300,15 @@ out2in_error (cgnat_main_t *cm, cgnat_per_thread_t *pt, cgnat_pool_t *p,
 {
   cgnat_pool_counters_t *c = &pt->counters[pool_index];
   u8 proto = cgnat_proto_of (err->inner_proto);
-  clib_bihash_kv_8_8_t rkv = {
-    .key = cgnat_reverse_key (err->inner->src_address.as_u32,
-			      err->inner_src_port, proto),
-  };
-  cgnat_eim_t *e;
+  u32 eim_index;
+  cgnat_eim_t *e = cgnat_eim_of_outside (pt, pool_index, err->inner->src_address.as_u32,
+					 err->inner_src_port, proto, &eim_index);
 
-  if (clib_bihash_search_inline_8_8 (&pt->reverse_table, &rkv))
+  if (!e)
     {
       c->icmp_error_no_mapping_drops++;
       return ACTION_ICMP_ERROR_NO_MAPPING;
     }
-  e = pool_elt_at_index (pt->eims, (u32) rkv.value);
   cgnat_icmp_error_revert_outside (ip, err, e->inside, e->inside_port);
   *fib_index = e->fib_index;
   if (tr)
