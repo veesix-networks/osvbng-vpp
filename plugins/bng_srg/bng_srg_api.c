@@ -499,6 +499,19 @@ bng_srg_api_init (vlib_main_t *vm)
 {
   bng_srg_main_t *sm = &bng_srg_main;
   sm->msg_id_base = setup_message_id_table ();
+  /* No read holds a worker (docs, "No read holds a worker"): this thread
+   * runs the handlers, and the groups, their members and addresses and the links are written
+   * only by this file's handlers and the processes on this thread. */
+#define _(id)                                                                 \
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),                            \
+			      sm->msg_id_base + VL_API_##id, 1);
+  _ (BNG_SRG_CAPABILITIES_GET)
+  _ (BNG_SRG_ND_DUMP)
+  _ (BNG_SRG_DUMP)
+  _ (BNG_SRG_MEMBER_DUMP)
+  _ (BNG_SRG_GATEWAY_DUMP)
+  _ (BNG_SRG_LOCAL_ADDRESS_DUMP)
+#undef _
   return 0;
 }
 

@@ -154,6 +154,15 @@ bng_qos_api_init (vlib_main_t *vm)
 {
   bng_qos_main_t *qm = &bng_qos_main;
   qm->msg_id_base = setup_message_id_table ();
+  /* No read holds a worker (docs, "No read holds a worker"): this thread
+   * runs the handlers, and the ports and their groups are made only on this thread, and what a
+   * worker writes is their counters. */
+#define _(id)                                                                 \
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),                            \
+			      qm->msg_id_base + VL_API_##id, 1);
+  _ (BNG_QOS_CAPABILITIES_GET)
+  _ (BNG_QOS_PORT_DUMP)
+#undef _
   return 0;
 }
 

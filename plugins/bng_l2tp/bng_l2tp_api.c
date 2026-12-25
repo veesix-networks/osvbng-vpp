@@ -553,6 +553,19 @@ bng_l2tp_api_init (vlib_main_t *vm)
 {
   bng_l2tp_main_t *lm = &bng_l2tp_main;
   lm->msg_id_base = setup_message_id_table ();
+  /* No read holds a worker (docs, "No read holds a worker"): this thread
+   * runs the handlers, and as bng_ipoe's: the tunnels, circuits, groups and sessions, their
+   * echoes and framed routes, are written only on this thread, and the
+   * counters are per thread. */
+#define _(id)                                                                 \
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),                            \
+			      lm->msg_id_base + VL_API_##id, 1);
+  _ (BNG_L2TP_CAPABILITIES_GET)
+  _ (BNG_L2TP_TUNNEL_DUMP)
+  _ (BNG_L2TP_SESSION_DUMP)
+  _ (BNG_L2TP_CIRCUIT_DUMP)
+  _ (BNG_L2TP_GROUP_DUMP)
+#undef _
   return 0;
 }
 

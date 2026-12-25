@@ -168,6 +168,16 @@ bng_punt_api_init (vlib_main_t *vm)
   bng_punt_main_t *pm = &bng_punt_main;
 
   pm->msg_id_base = setup_message_id_table ();
+  /* No read holds a worker (docs, "No read holds a worker"): this thread
+   * runs the handlers, and the registrations are written only by this file's handlers, and the
+   * counters are per thread. */
+#define _(id)                                                                 \
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),                            \
+			      pm->msg_id_base + VL_API_##id, 1);
+  _ (BNG_PUNT_CAPABILITIES_GET)
+  _ (BNG_PUNT_STATS_DUMP)
+  _ (BNG_PUNT_REGISTRATION_DUMP)
+#undef _
   return 0;
 }
 
