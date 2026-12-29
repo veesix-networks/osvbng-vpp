@@ -19,6 +19,8 @@
 #include <vnet/dpo/dpo.h>
 #include <vnet/feature/feature.h>
 #include <vnet/ip/ip_types.h>
+#include <vnet/ip/ip6_link.h>
+#include <vnet/ip/ip6_ll_table.h>
 #include <vlib/threads.h>
 
 #include <bng_ipoe/bng_ipoe.h>
@@ -564,6 +566,68 @@ mtu_refresh (u32 sw_if_index)
     vnet_sw_interface_get_mtu (pm->vnet_main, sw_if_index, VNET_MTU_IP6);
 }
 
+/*
+ * The route to the client's link-local, in the circuit's own link-local
+ * table, to the session's DPO (osvbng #1043; osvbng-context
+ * design/dhcpv6-ipoe.md, "The echo answered from a subscriber's
+ * link-local source"). VPP answers an Echo Request from the client's
+ * link-local to the gateway's by looking the reply's destination up in
+ * the receiving interface's link-local table, where fe80::/10 is a
+ * glean: it solicits the client, and the client's advertisement is
+ * dropped as every ND a subscriber sends is, so the reply never left
+ * and a CPE that tests its default router from its link-local saw it
+ * down. With this entry the reply leaves through bng-ipoe-encap6 with
+ * the session's rewrite, as a packet for its address does. Nothing
+ * else reads it: the upstream filter's lookups are in the session's
+ * routed table.
+ *
+ * The circuit has a link-local table once an address is on it
+ * (ip6_link_enable makes it); a circuit that has none answers no
+ * echo there and gets no entry. The table is locked while the entry is
+ * in it, since VPP gives the table back when its own last entry goes.
+ * The first session of a circuit to name a link-local holds its route;
+ * a second that names the same one gets none, and takes it only when it
+ * is linked again after the first has gone. Main thread only.
+ */
+static void
+ll_route (bng_ipoe_session_t *sess, u32 session_index, int is_add)
+{
+  bng_ipoe_main_t *pm = &bng_ipoe_main;
+  framed_key_t key;
+
+  clib_memset (&key, 0, sizeof (key));
+  key.pfx.fp_proto = FIB_PROTOCOL_IP6;
+  key.pfx.fp_len = 128;
+  key.pfx.fp_addr.ip6 = sess->client_ll;
+  if (is_add)
+    {
+      dpo_id_t dpo = DPO_INVALID;
+
+      sess->ll_fib_index = ~0;
+      if (!ip6_address_is_link_local_unicast (&sess->client_ll) ||
+	  !ip6_link_is_enabled (sess->encap_sw_if_index))
+	return;
+      key.fib_index = ip6_ll_fib_get (sess->encap_sw_if_index);
+      if (key.fib_index == ~0 || hash_get_mem (pm->ll_owner, &key))
+	return;
+      fib_table_lock (key.fib_index, FIB_PROTOCOL_IP6, pm->fib_src);
+      dpo_set (&dpo, pm->dpo_type, DPO_PROTO_IP6, session_index);
+      fib_table_entry_special_dpo_add (key.fib_index, &key.pfx, pm->fib_src,
+				       FIB_ENTRY_FLAG_NONE, &dpo);
+      dpo_reset (&dpo);
+      hash_set_mem_alloc (&pm->ll_owner, &key, session_index);
+      sess->ll_fib_index = key.fib_index;
+      return;
+    }
+  if (sess->ll_fib_index == ~0)
+    return;
+  key.fib_index = sess->ll_fib_index;
+  fib_table_entry_special_remove (key.fib_index, &key.pfx, pm->fib_src);
+  hash_unset_mem_free (&pm->ll_owner, &key);
+  fib_table_unlock (key.fib_index, FIB_PROTOCOL_IP6, pm->fib_src);
+  sess->ll_fib_index = ~0;
+}
+
 /* The session's lookup keys and routes, both families, from what the
  * session line holds. */
 static void
@@ -589,6 +653,7 @@ session_link (bng_ipoe_session_t *sess, u32 index)
       clib_bihash_add_del_24_8 (&pm->session_table6, &kv6, 1);
       routes6 (sess, index, 1);
     }
+  ll_route (sess, index, 1);
   framed_routes (sess, index, 1);
 }
 
@@ -600,6 +665,7 @@ session_unlink (bng_ipoe_session_t *sess, u32 index)
   ip6_address_t id6;
 
   framed_routes (sess, index, 0);
+  ll_route (sess, index, 0);
   if (sess->client_ip4)
     {
       clib_bihash_kv_8_8_t kv;
@@ -714,6 +780,7 @@ bng_ipoe_session_add (bng_ipoe_session_args_t *a, u32 *session_index)
   want.delegated_prefix = a->delegated_prefix;
   want.delegated_len = a->delegated_len;
   want.client_ll = a->client_ll;
+  want.ll_fib_index = ~0;
   if (want.delegated_len)
     prefix_truncate (&want.delegated_prefix, want.delegated_len);
   /*
@@ -827,6 +894,7 @@ bng_ipoe_session_add (bng_ipoe_session_args_t *a, u32 *session_index)
 	same.flags = sess->flags;
 	same.group = sess->group;
 	same.bfd_local_ip4 = sess->bfd_local_ip4;
+	same.ll_fib_index = sess->ll_fib_index;
 	if (memcmp (sess, &same, sizeof (same)))
 	  {
 	    /* The tables or the addresses moved: every route is re-made
@@ -1451,6 +1519,7 @@ bng_ipoe_init (vlib_main_t *vm)
   pm->fib_src = fib_source_allocate ("bng-ipoe", FIB_SOURCE_PRIORITY_HI,
 				     FIB_SOURCE_BH_SIMPLE);
   pm->framed_owner = hash_create_mem (0, sizeof (framed_key_t), sizeof (uword));
+  pm->ll_owner = hash_create_mem (0, sizeof (framed_key_t), sizeof (uword));
   pm->rx_counters.name = "bng-ipoe-rx";
   pm->tx_counters.name = "bng-ipoe-tx";
   pm->rx6_counters.name = "bng-ipoe-rx6";

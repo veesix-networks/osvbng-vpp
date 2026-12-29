@@ -136,13 +136,16 @@ typedef struct
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline1);
   ip6_address_t client_ip6;	 /* the IA_NA address; :: for none */
   ip6_address_t delegated_prefix; /* the IA_PD prefix; length 0 for none */
-  ip6_address_t client_ll;	 /* the client's link-local, for the dump */
+  ip6_address_t client_ll;	 /* the client's link-local: the dump, ll_route */
   u8 delegated_len;
   u8 _pad1;
   u16 group;	      /* the BFD gate's key; BNG_IPOE_NO_GROUP for none */
   u32 bfd_local_ip4;  /* network order: the address BFD is answered from */
   u32 bfd_index;      /* in bng_ipoe_main_t.bfds; BNG_IPOE_NO_BFD for none */
-  u8 _pad2[4];
+  /* The circuit's link-local table while this session holds the route
+   * to client_ll there (ll_route); ~0 while it holds none. Linked
+   * state, not the session line: an upsert keeps it. */
+  u32 ll_fib_index;
 } bng_ipoe_session_t;
 
 STATIC_ASSERT_SIZEOF (bng_ipoe_session_t, 2 * CLIB_CACHE_LINE_BYTES);
@@ -171,6 +174,11 @@ typedef struct
    */
   fib_prefix_t **framed_by_session;
   uword *framed_owner;
+  /* The session that holds the route to a client's link-local in a
+   * circuit's link-local table (ll_route), by table and address: two
+   * clients of one circuit may speak from the same link-local, and one
+   * FIB source per entry means the second would take the first's. */
+  uword *ll_owner;
 
   /* Interfaces the input nodes run on, for the dump and the CLI. */
   clib_bitmap_t *enabled_by_sw_if_index;
