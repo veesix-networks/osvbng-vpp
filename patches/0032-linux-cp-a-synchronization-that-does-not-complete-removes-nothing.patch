@@ -5,7 +5,7 @@ Upstream: not submitted from here. Ze publishes its patch under VPP's licence fo
 Upstream-Status: local-only
 
 diff --git a/src/plugins/linux-cp/lcp_nl.c b/src/plugins/linux-cp/lcp_nl.c
-index 87cb5c1..883d173 100644
+index 87cb5c1..ab5c366 100644
 --- a/src/plugins/linux-cp/lcp_nl.c
 +++ b/src/plugins/linux-cp/lcp_nl.c
 @@ -189,7 +189,7 @@ nl_register_vft (const nl_vft_t *nv)
@@ -73,7 +73,7 @@ index 87cb5c1..883d173 100644
    u8 requested;
  
    while (1)
-@@ -619,10 +645,16 @@ nl_route_process (vlib_main_t *vm, vlib_node_runtime_t *node,
+@@ -619,7 +645,10 @@ nl_route_process (vlib_main_t *vm, vlib_node_runtime_t *node,
  	   * If send a dump request while the previous one is in progress,
  	   * the request will fail and EBUSY returned
  	   */
@@ -85,13 +85,19 @@ index 87cb5c1..883d173 100644
  	  foreach_sock_type
  #undef _
  
+@@ -631,15 +660,32 @@ nl_route_process (vlib_main_t *vm, vlib_node_runtime_t *node,
+ 	   */
+ 	  lcp_nl_open_socket ();
+ 
++	  /* Only after the notification socket is open: the next attempt
++	   * closes it, and a close without an open would take the descriptor
++	   * number of the last one out of the poll set, whoever holds that
++	   * number by then
++	   */
 +	  if (is_failed)
 +	    goto sync_failed;
 +
- 	  /* Start reading notifications and enqueueing them for further
- 	   * processing. The notifications will serve as a difference between
- 	   * the snapshot made after the dump request and the actual state at
-@@ -635,11 +667,20 @@ nl_route_process (vlib_main_t *vm, vlib_node_runtime_t *node,
+ 	  /* Request the current entry set from the kernel for every data type
  	   * of interest. Thus requesting a snapshot of the current routing
  	   * state that the kernel will make and then reply with
  	   */
@@ -114,7 +120,7 @@ index 87cb5c1..883d173 100644
  #define _(stype, mtype, tname, fn)                                            \
    nl_##fn##_sync_begin ();                                                    \
    is_done = 0;                                                                \
-@@ -652,12 +693,12 @@ nl_route_process (vlib_main_t *vm, vlib_node_runtime_t *node,
+@@ -652,12 +698,12 @@ nl_route_process (vlib_main_t *vm, vlib_node_runtime_t *node,
  	  NL_ERROR ("Error receiving dump replies of type " tname             \
  		    ": %s (%d)",                                              \
  		    nl_geterror (n_msgs), n_msgs);                            \
@@ -129,7 +135,7 @@ index 87cb5c1..883d173 100644
  	}                                                                     \
        else                                                                    \
  	NL_INFO ("Processed %u dump replies of type " tname, n_msgs);         \
-@@ -697,8 +738,33 @@ nl_route_process (vlib_main_t *vm, vlib_node_runtime_t *node,
+@@ -697,8 +743,33 @@ nl_route_process (vlib_main_t *vm, vlib_node_runtime_t *node,
  	   * during synchronization
  	   */
  	  wait_time = (vec_len (nm->nl_msg_queue) != 0) ? 1e-3 : DAY_F64;
@@ -163,7 +169,7 @@ index 87cb5c1..883d173 100644
  	  /* Close netlink synchronization sockets */
  #define _(stype, mtype, tname, fn) lcp_nl_close_sync_socket (stype);
  	  foreach_sock_type
-@@ -985,12 +1051,13 @@ lcp_nl_open_socket (void)
+@@ -985,12 +1056,13 @@ lcp_nl_open_socket (void)
    NL_INFO ("Opened netlink socket %d", nl_socket_get_fd (nm->sk_route));
  }
  
@@ -179,7 +185,7 @@ index 87cb5c1..883d173 100644
  
    /* Allocate a new blocking socket for routes that will be used for dump
     * requests. Buffer sizes are left default because replies to dump requests
-@@ -999,33 +1066,53 @@ lcp_nl_open_sync_socket (nl_sock_type_t sock_type)
+@@ -999,33 +1071,53 @@ lcp_nl_open_sync_socket (nl_sock_type_t sock_type)
     */
  
    nm->sk_route_sync[sock_type] = sk_route = nl_socket_alloc ();

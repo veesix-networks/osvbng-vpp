@@ -1,0 +1,50 @@
+Problem: a label route via a VRF device (patch 0005) gains a path every time the kernel's state is read again into a FIB that already holds it (osvbng #1032). A dump names the route without NLM_F_REPLACE, so it was added with fib_table_entry_path_add2, and the path it adds is exclusive on a demux DPO made for the call: it never compares equal to the path in place, which has a DPO of its own, so it is appended. The entry then load-balances over two, three, more identical demuxes, one more for each synchronization after a notification socket error or a dump that did not complete (patch 0032), and each holds a demux object. Seen on tests/25-l3vpn after a synchronization of a running VPP: the VRF's label with two paths and "buckets:2".
+Fix: the entry is always written whole, with fib_table_entry_update, as it already was for a replacement. It is the kernel's one route for the label, as the function's comment has said since 0005; the load balance is rewritten in place, so the label forwards throughout.
+Upstream: not submitted; goes with patch 0005.
+Upstream-Status: local-only
+
+diff --git a/src/plugins/linux-cp/lcp_router.c b/src/plugins/linux-cp/lcp_router.c
+index 8eb8beb..20426b8 100644
+--- a/src/plugins/linux-cp/lcp_router.c
++++ b/src/plugins/linux-cp/lcp_router.c
+@@ -1541,8 +1541,7 @@ static void
+ lcp_router_route_vrf_label_add (lcp_router_table_t *nlt, fib_prefix_t *pfx,
+ 				fib_source_t fib_src,
+ 				fib_entry_flag_t entry_flags,
+-				lcp_router_route_path_parse_t *np,
+-				int is_replace)
++				lcp_router_route_path_parse_t *np)
+ {
+   fib_route_path_t *paths = NULL;
+   fib_route_path_t rpath = {
+@@ -1567,12 +1566,15 @@ lcp_router_route_vrf_label_add (lcp_router_table_t *nlt, fib_prefix_t *pfx,
+   pfx->fp_payload_proto = DPO_PROTO_IP4;
+   vec_add1 (paths, rpath);
+ 
+-  if (is_replace)
+-    fib_table_entry_update (nlt->nlt_fib_index, pfx, fib_src, entry_flags,
+-			    paths);
+-  else
+-    fib_table_entry_path_add2 (nlt->nlt_fib_index, pfx, fib_src,
+-			       entry_flags, paths);
++  /*
++   * Always the whole entry, whether or not the kernel called it a
++   * replacement: a dump names a route VPP already holds without
++   * NLM_F_REPLACE, and a path added beside the one in place would not
++   * be found equal to it, since each compares by a DPO of its own, so
++   * every synchronization of a FIB that kept the entry would add one.
++   */
++  fib_table_entry_update (nlt->nlt_fib_index, pfx, fib_src, entry_flags,
++			  paths);
+ 
+   LCP_ROUTER_DBG (" is vrf demux: %U", format_dpo_id, &rpath.dpo, 2);
+   dpo_reset (&rpath.dpo);
+@@ -1634,7 +1636,7 @@ lcp_router_route_add (struct rtnl_route *rr, int is_replace)
+   if (np.vrf_lookup)
+     lcp_router_route_vrf_label_add (nlt, &pfx,
+ 				    lcp_router_proto_fib_source (rproto),
+-				    entry_flags, &np, is_replace);
++				    entry_flags, &np);
+   else if (0 != vec_len (np.paths))
+     {
+       if (rtype == RTN_MULTICAST)
