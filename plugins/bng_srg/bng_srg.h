@@ -148,6 +148,13 @@
  * point 25): the link is one subscriber, so the limit is that one
  * subscriber's and nothing wider shares it. */
 #define BNG_SRG_L2TP_RS_PER_SECOND 1
+/* The Echo Requests and Neighbor Solicitations of an L2TP link the
+ * link's router answers per second per thread (osvbng #1044). They are
+ * answered on the main thread, as the link's Router Solicitation is
+ * recorded there, so a link may spend this much of it and no more: a
+ * ping a second and a host's reachability probes fit it many times
+ * over, and a flood is dropped on the worker it arrives on. */
+#define BNG_SRG_L2TP_LINK_PER_SECOND 10
 /* The session indices an L2TP link's RA may name: the per-thread
  * intake arrays are indexed by it, and the index is another plugin's
  * that nothing here can check, so one past this is refused rather than
@@ -433,7 +440,12 @@ typedef struct
    * and which second it is, indexed by bng_l2tp's session index. */
   u32 *l2tp_rs_count;
   u32 *l2tp_rs_second;
-  /* The generation of l2tp_ra_present the two above were counted
+  /* The same for the link's Echo Requests and Neighbor Solicitations
+   * (BNG_SRG_L2TP_LINK_PER_SECOND), a budget of their own so that a
+   * ping spends nothing of the solicitation's one a second. */
+  u32 *l2tp_link_count;
+  u32 *l2tp_link_second;
+  /* The generation of l2tp_ra_present the four above were counted
    * under: another one is another session on the index. */
   u8 *l2tp_rs_gen;
 } bng_srg_per_thread_t;
@@ -680,6 +692,11 @@ void bng_srg_ra_solicited (u32 sw_if_index, const u8 *src_mac,
 /* An RS bng-srg-l2tp-rs validated, recorded on the main thread: the
  * link is the session bng_l2tp names by its index. */
 void bng_srg_ra_l2tp_solicited (u32 session_index, const ip6_address_t *dst);
+/* An Echo Request or a Neighbor Solicitation bng-srg-l2tp-rs validated,
+ * answered on the main thread in its own buffer bi, at the IPv6 header.
+ * Returns 1 when the answer left with the buffer, 0 when the message
+ * is not this link's router's and the buffer is still the caller's. */
+int bng_srg_ra_l2tp_answer (vlib_main_t *vm, u32 session_index, u32 bi);
 /* The group's state changed: start the burst or stop the circuits. */
 void bng_srg_ra_group_state (bng_srg_t *srg, u8 is_active);
 /* A circuit joined or left a group in place: its RAs follow. */
