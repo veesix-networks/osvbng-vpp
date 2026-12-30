@@ -71,6 +71,27 @@ first sends frames that node drops and counts until the state is
 deleted. Without bng_l2tp the link is refused and `ra_l2tp_link` is
 false.
 
+The router of such a link answers two more messages than its Router
+Solicitation (osvbng ADR 0087's amendment of 2026-12-30, osvbng
+#1044): an Echo Request to the link's link-local and a Neighbor
+Solicitation for it. The link's link-local is the group's, and a
+session has no interface to hold it, so nothing of VPP's answers
+there. bng_l2tp hands `bng-srg-l2tp-rs` every inner packet for a
+link-local unicast address and every Neighbor Solicitation to a
+multicast group, and the node holds the two to their own validity
+(rfc4443 4.1: code 0, the checksum, the message in one buffer; rfc4861
+7.1.1 as the ND node asks it) and to ten a second a session a thread
+(`BNG_SRG_L2TP_LINK_PER_SECOND`, a budget beside the solicitation's
+one). The main thread writes the answer over the request
+(`bng_srg_ra_l2tp_answer`): the Echo Reply from the address the
+request was sent to (rfc4443 4.2), or the Neighbor Advertisement with
+R and O set, S unless the solicitation came from the unspecified
+address, and no Target Link-Layer Address option (rfc4861 7.2.4,
+4.6.1). It leaves through `bng-l2tp-cp-encap` for the session the
+request came out of, so it needs no route to the peer. Anything else
+for a link-local is dropped and counted (`packet the link's router
+does not answer`), and a backup member answers nothing.
+
 A Router Solicitation inside such a session never passes `ip6-local`
 on a circuit, so it does not reach the ND node. bng_l2tp's decap takes
 it out of the session (an ICMPv6 type 133 from a link-local or the

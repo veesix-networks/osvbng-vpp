@@ -198,21 +198,33 @@ with the session's index. Nothing here knows an RA from any other PPP
 frame, and nothing here holds a reference to that state: an RA for a
 session that is gone is dropped by the index check and counted.
 
-A Router Solicitation from the peer is the one inner packet the decap
-does not forward (osvbng ADR 0087 point 24). In the link-local source
-branch and the unspecified source branch of the IPv6 path, and only
-there, the inner packet is looked at: ICMPv6 type 133 with at least
-the eight octets of the message (rfc4861 4.1, 6.1.1), no extension
-header walked. It leaves for `bng-srg-l2tp-rs` with the buffer at the
-inner IPv6 header and the session's index in the punt slots, and
-bng_srg validates it, limits it per session and answers it. It is not
-policed, not handed to the session's owner and not in the session's
-counters: it is never forwarded. A packet with a global source never
-reaches the test. Without bng_srg the solicitation is dropped and
-counted. A solicitation behind an extension header, one shorter than
-eight octets, or one sent from a global address (rfc4861 4.1 allows
-any address of the interface) is decapsulated to `ip6-input` like any
-other packet and is not answered.
+What the peer sends to its link's router is not forwarded (osvbng ADR
+0087 point 24 and its amendment of 2026-12-30). A session has no
+interface, so the link's link-local is no address of this node's: a
+packet for it that went on to `ip6-input` was looked up in the
+link-local table of the port its tunnel arrived on, a glean, and this
+node solicited on the core link for a subscriber's address while the
+subscriber's ping of its default router went unanswered (osvbng
+#1044). So every inner packet for a link-local unicast address leaves
+by the `rs` exit, whatever its source: from a link-local, or from one
+of the session's own addresses after the source check, where a
+forwarded packet pays one test of its destination. In the link-local
+source branch and the unspecified source branch, and only there, the
+inner packet is also looked at for a solicitation to a multicast
+group: ICMPv6 type 133 or 135 with at least the eight octets of the
+message (rfc4861 4.1, 4.3), no extension header walked. What leaves
+that way goes to `bng-srg-l2tp-rs` with the buffer at the inner IPv6
+header and the session's index in the punt slots, and bng_srg
+validates it, limits it per session and answers it: a Router
+Solicitation, a Neighbor Solicitation for the link's link-local, an
+Echo Request to it, and nothing else. It is not policed, not handed to
+the session's owner and not in the session's counters: it is never
+forwarded. A packet with a global source is never looked at for a
+solicitation. Without bng_srg what would leave that way is dropped and
+counted. A solicitation to a multicast group behind an extension
+header, one shorter than eight octets, or one sent from a global
+address (rfc4861 4.1 allows any address of the interface) is
+decapsulated to `ip6-input` like any other packet and is not answered.
 
 ## Transmit
 
