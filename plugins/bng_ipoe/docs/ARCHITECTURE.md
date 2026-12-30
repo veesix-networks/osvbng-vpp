@@ -154,7 +154,16 @@ on this circuit whose MAC is the frame's source: one lookup covers the
 with nothing kept in step with the FIB. A link-local source passes
 only to a link-local or multicast destination (ND and DHCPv6 to the
 link, rfc4291 2.5.6), the unspecified source only to multicast (a DAD
-probe), a multicast source never. A session's UDP datagram to port 547
+probe), a multicast source never. The client's link-local is a /128
+with the same DPO in the circuit's own link-local table, so what the
+node answers the client there (an Echo Reply to a request from the
+client's link-local to the gateway's) leaves with the session's
+rewrite. Without it the reply met that table's fe80::/10 glean, which
+solicits the client and waits for an advertisement the user plane
+drops, and a CPE that tests its default router from its link-local saw
+it down (osvbng #1043). The first session of a circuit to name a
+link-local holds the entry; a circuit with no link-local address has
+no such table and no entry. A session's UDP datagram to port 547
 is not forwarded: it is handed to bng_punt's DHCPv6 node whatever its
 destination, and counted apart (`dhcp_punt`). A client that an
 rfc8415 server sent the Server Unicast option sends its Renew and

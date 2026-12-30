@@ -191,8 +191,12 @@ typedef struct
   u8 _pad2[12];
 
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline2);
-  ip6_address_t client_ll;	   /* the peer's link-local; dump and RA only */
-  u32 encap_sw_if_index;   /* the circuit, for the dump */
+  ip6_address_t client_ll;	   /* the peer's link-local: dump, RA, ll_route */
+  u32 encap_sw_if_index;   /* the circuit: the dump, and ll_route's table */
+  /* The circuit's link-local table while this session holds the route
+   * to client_ll there (ll_route); ~0 while it holds none. Linked
+   * state, not the session line: an upsert keeps it. */
+  u32 ll_fib_index;
 } bng_pppoe_session_t;
 
 STATIC_ASSERT_SIZEOF (bng_pppoe_session_t, 3 * CLIB_CACHE_LINE_BYTES);
@@ -264,6 +268,11 @@ typedef struct
    */
   fib_prefix_t **framed_by_session;
   uword *framed_owner;
+  /* The session that holds the route to a peer's link-local in a
+   * circuit's link-local table (ll_route), by table and address: two
+   * peers of one circuit may form the same link-local, and one FIB
+   * source per entry means the second would take the first's. */
+  uword *ll_owner;
 
   /*
    * The groups the control plane has named, interned once each for the

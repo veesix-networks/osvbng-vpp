@@ -98,7 +98,12 @@ session's address state and even without a session, so the control
 plane owns the link's in-band DHCPv6; any other IPv6 without a session
 drops (`ip6 no session`); a link-local source reaches only a link-local
 or multicast destination and an unspecified source only a multicast one
-(rfc4291 2.5.6, else `ip6 off link`); a multicast source drops; a
+(rfc4291 2.5.6, else `ip6 off link`). What the node answers the peer
+there, an Echo Reply to a request from the peer's link-local to ours,
+leaves inside the session by a /128 for the peer's link-local in the
+circuit's own link-local table, with the session's DPO; without it the
+reply met that table's fe80::/10 glean, which solicits a neighbour no
+PPP link has (osvbng #1043). A multicast source drops; a
 global source must lie in one of the session's own prefixes (the SLAAC
 /64, the delegated prefix, the IA_NA /128) or resolve in the session's
 IPv6 table to this session (a framed route) else it drops (`ip6
