@@ -183,9 +183,10 @@ format_bng_l2tp_input_trace (u8 *s, va_list *args)
   _ (HANDOFF, handoff, INFO, "handed to the owner")                           \
   _ (HANDOFF_CONGESTION, handoff_congestion, ERROR,                           \
      "dropped, the owner's frame queue is full")                              \
-  _ (RS_HANDED, rs_handed, INFO, "Router Solicitations handed to bng_srg")    \
+  _ (RS_HANDED, rs_handed, INFO,                                              \
+     "solicitations and link-local packets handed to bng_srg")                \
   _ (RS_NO_SRG, rs_no_srg, ERROR,                                             \
-     "Router Solicitations dropped, bng_srg absent")
+     "solicitations and link-local packets dropped, bng_srg absent")
 
 typedef enum
 {
@@ -263,18 +264,25 @@ ip6_prefix_match (const ip6_address_t *addr, const ip6_address_t *pfx, u8 len)
 }
 
 /*
- * Whether the packet is a Router Solicitation (rfc4861 4.1: ICMPv6
- * type 133) with the eight octets the message has at least (6.1.1),
- * in this buffer; len is the packet's octets here. No extension header
- * is walked, as for in-band DHCPv6: a solicitation behind one, or a
- * shorter one, is decapsulated like any other packet. Whether it is
- * valid is bng_srg's to judge, which owns the answer.
+ * Whether the packet is a Router Solicitation or a Neighbor
+ * Solicitation (rfc4861 4.1, 4.3: ICMPv6 types 133 and 135) with the
+ * eight octets either has at least, in this buffer; len is the
+ * packet's octets here. Both are the link's router's to answer and
+ * both may be sent to a multicast group, where the destination does
+ * not tell them from traffic. No extension header is walked, as for
+ * in-band DHCPv6: a solicitation behind one, or a shorter one, is
+ * decapsulated like any other packet. Whether it is valid is
+ * bng_srg's to judge, which owns the answer.
  */
 static_always_inline int
-inner_is_rs (const ip6_header_t *ip, u32 len)
+inner_is_solicitation (const ip6_header_t *ip, u32 len)
 {
-  return ip->protocol == IP_PROTOCOL_ICMP6 && len >= sizeof (*ip) + 8 &&
-	 ((const icmp46_header_t *) (ip + 1))->type == ICMP6_router_solicitation;
+  u8 type;
+  if (ip->protocol != IP_PROTOCOL_ICMP6 || len < sizeof (*ip) + 8)
+    return 0;
+  type = ((const icmp46_header_t *) (ip + 1))->type;
+  return type == ICMP6_router_solicitation ||
+	 type == ICMP6_neighbor_solicitation;
 }
 
 /* The local and the remote address of the datagram as the tables key
@@ -685,10 +693,14 @@ bng_l2tp_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		 * packet and gets no answer from here. */
 		if (s0 == 0xfe && (ip60->src_address.as_u8[1] & 0xc0) == 0x80)
 		  {
-		    if (ip6_address_is_link_local_unicast (&ip60->dst_address) ||
-			ip6_address_is_multicast (&ip60->dst_address))
+		    /* A link-local unicast destination is this link's
+		     * router or nobody (osvbng #1044, the rs label). */
+		    if (ip6_address_is_link_local_unicast (&ip60->dst_address))
+		      goto rs;
+		    if (ip6_address_is_multicast (&ip60->dst_address))
 		      {
-			if (PREDICT_FALSE (inner_is_rs (ip60, plen0 - hdr0)))
+			if (PREDICT_FALSE (
+			      inner_is_solicitation (ip60, plen0 - hdr0)))
 			  goto rs;
 			goto decap6;
 		      }
@@ -702,7 +714,8 @@ bng_l2tp_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		  {
 		    if (ip6_address_is_multicast (&ip60->dst_address))
 		      {
-			if (PREDICT_FALSE (inner_is_rs (ip60, plen0 - hdr0)))
+			if (PREDICT_FALSE (
+			      inner_is_solicitation (ip60, plen0 - hdr0)))
 			  goto rs;
 			goto decap6;
 		      }
@@ -736,6 +749,13 @@ bng_l2tp_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		      }
 		    error0 = BNG_L2TP_INPUT_ERROR_IP6_FRAMED;
 		  }
+		/* From one of the session's own addresses to a link-local:
+		 * the link's router again, never the routed path (the rs
+		 * label). The one test a forwarded packet pays for it, on
+		 * the header line the source checks above have read. */
+		if (PREDICT_FALSE (
+		      ip6_address_is_link_local_unicast (&ip60->dst_address)))
+		  goto rs;
 	      decap6:
 		if (sess0->mss6)
 		  {
@@ -781,6 +801,16 @@ bng_l2tp_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		 * forwarded. So it is no traffic of the session's: not
 		 * policed, not handed to the session's owner and not in the
 		 * session's counters. With bng_srg absent nothing answers.
+		 *
+		 * So is a Neighbor Solicitation, and every packet for a
+		 * link-local unicast address (osvbng #1044). A session has
+		 * no interface, so the link's link-local is no address of
+		 * this node's: a packet for it that went on to ip6-input
+		 * was looked up in the link-local table of the port its
+		 * tunnel arrived on, a glean, and this node solicited on
+		 * the core link for a subscriber's address while the
+		 * subscriber's ping of its default router went unanswered.
+		 * The other end of a PPP link is its router or nobody.
 		 */
 		if (PREDICT_FALSE (rs_next == ~0u))
 		  {

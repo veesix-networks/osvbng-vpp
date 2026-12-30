@@ -1014,16 +1014,29 @@ VLIB_NODE_FN (bng_srg_rs_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
   u32 *from = vlib_frame_vector_args (frame);
-  u32 n = frame->n_vectors;
+  u32 n = frame->n_vectors, n_free = 0;
+  u32 to_free[VLIB_FRAME_SIZE];
 
   for (u32 i = 0; i < n; i++)
     {
       vlib_buffer_t *b = vlib_get_buffer (vm, from[i]);
+      to_free[n_free++] = from[i];
       if (vnet_buffer_punt_kind (b) == BNG_PUNT_KIND_L2TP_SESSION)
 	{
-	  bng_srg_ra_l2tp_solicited (
-	    vnet_buffer_punt_handle (b),
-	    &((ip6_header_t *) vlib_buffer_get_current (b))->dst_address);
+	  ip6_header_t *ip6 = vlib_buffer_get_current (b);
+	  /* The link's Echo Request or Neighbor Solicitation, which the
+	   * worker validated: answered in its own buffer, which then
+	   * leaves for the session and is not this node's to free. */
+	  if (((icmp46_header_t *) (ip6 + 1))->type !=
+	      ICMP6_router_solicitation)
+	    {
+	      if (bng_srg_ra_l2tp_answer (vm, vnet_buffer_punt_handle (b),
+					  from[i]))
+		n_free--;
+	      continue;
+	    }
+	  bng_srg_ra_l2tp_solicited (vnet_buffer_punt_handle (b),
+				     &ip6->dst_address);
 	  continue;
 	}
       ip6_header_t *ip = vlib_buffer_get_current (b);
@@ -1050,7 +1063,7 @@ VLIB_NODE_FN (bng_srg_rs_node)
       bng_srg_ra_solicited (sw_if_index, eth->src_address, &ip->src_address,
 			    outer, inner, tpid, session_id);
     }
-  vlib_buffer_free (vm, from, n);
+  vlib_buffer_free (vm, to_free, n_free);
   return n;
 }
 
@@ -1073,8 +1086,28 @@ typedef enum
   _ (NO_RA, "RS on a session without RA parameters, dropped")                 \
   _ (LIMITED, "RS over the per-session intake limit, dropped")                \
   _ (CONGESTED, "RS dropped, the handoff queue is full")                      \
-  _ (INVALID, "RS failing rfc4861 validation, dropped")                       \
-  _ (NOT_OURS, "RS to another destination, dropped")
+  _ (INVALID, "message failing its validation, dropped")                      \
+  _ (NOT_OURS, "packet the link's router does not answer, dropped")           \
+  _ (LINK_HANDED, "echo or NS handed to the link's router")                   \
+  _ (LINK_LIMITED, "echo or NS over the per-session limit, dropped")
+
+/*
+ * An Echo Request the link's router may answer (rfc4443 4.1): code 0,
+ * the whole message in this one buffer, its checksum good. The reply
+ * is written over it, so a request in a chain of buffers is not
+ * answered; one that fits the link's MTU is in one.
+ */
+static_always_inline int
+echo_request_valid (vlib_main_t *vm, vlib_buffer_t *b, const ip6_header_t *ip)
+{
+  u16 len = clib_net_to_host_u16 (ip->payload_length);
+  if ((b->flags & VLIB_BUFFER_NEXT_PRESENT) ||
+      ((const icmp46_header_t *) (ip + 1))->code != 0 || len < 8 ||
+      len > b->current_length - sizeof (*ip))
+    return 0;
+  return (ip6_tcp_udp_icmp_validate_checksum (vm, b) &
+	  VNET_BUFFER_F_L4_CHECKSUM_CORRECT) != 0;
+}
 
 /* The groups a router answers a solicitation on: all-routers, which it
  * MUST join on an advertising interface (rfc4861 6.2.2), and all-nodes. */
@@ -1139,9 +1172,10 @@ VLIB_NODE_FN (bng_srg_l2tp_rs_node)
   bng_srg_main_t *sm = &bng_srg_main;
   bng_srg_per_thread_t *pt = &sm->per_thread[vm->thread_index];
   u32 *from = vlib_frame_vector_args (frame);
-  u32 n = frame->n_vectors, n_handed = 0, n_drop = 0, n_enq = 0;
+  u32 n = frame->n_vectors, n_handed = 0, n_drop = 0, n_enq = 0, n_link = 0;
   u32 handed[VLIB_FRAME_SIZE], drops[VLIB_FRAME_SIZE];
   u16 nexts[VLIB_FRAME_SIZE];
+  u8 handed_link[VLIB_FRAME_SIZE];
   f64 now = vlib_time_now (vm);
 
   for (u32 i = 0; i < n; i++)
@@ -1149,24 +1183,33 @@ VLIB_NODE_FN (bng_srg_l2tp_rs_node)
       vlib_buffer_t *b = vlib_get_buffer (vm, from[i]);
       ip6_header_t *ip = vlib_buffer_get_current (b);
       u32 session = vnet_buffer_punt_handle (b);
-      u8 error = BNG_SRG_L2TP_RS_ERROR_HANDED, gen;
+      u8 error = BNG_SRG_L2TP_RS_ERROR_HANDED, gen, type = 0;
       int sllao;
 
       /* The sender's test again, since the validation below reads the
-       * message by its type: an ICMPv6 Router Solicitation with its
-       * eight octets in this buffer (rfc4861 4.1). */
+       * message by its type: an ICMPv6 message with its eight octets in
+       * this buffer, one of the three this link's router answers. A
+       * packet for a link-local that is none of them is nobody's: a PPP
+       * link has no third node. */
       if (b->current_length < sizeof (*ip) + 8 ||
 	  ip->protocol != IP_PROTOCOL_ICMP6 ||
-	  ((icmp46_header_t *) (ip + 1))->type != ICMP6_router_solicitation)
-	error = BNG_SRG_L2TP_RS_ERROR_INVALID;
+	  ((type = ((icmp46_header_t *) (ip + 1))->type) !=
+	     ICMP6_router_solicitation &&
+	   type != ICMP6_neighbor_solicitation && type != ICMP6_echo_request))
+	error = BNG_SRG_L2TP_RS_ERROR_NOT_OURS;
       /* A circuit's solicitation reaches the ND node through ip6-local,
        * so it is addressed to this router or to a group it joined
-       * (6.2.2: all-routers; all-nodes as every node). The decap asks
-       * nothing of the destination, so the same is asked here: the two
+       * (6.2.2: all-routers; all-nodes as every node; 7.2.1: the
+       * solicited-node group of its addresses). The decap asks nothing
+       * of the destination, so the same is asked here: the type's
        * groups, or a link-local unicast the main thread holds against
-       * the group's own address. */
+       * the group's own address. An Echo Request is answered at that
+       * address alone. */
       else if (ip6_address_is_multicast (&ip->dst_address) ?
-		 !rs_group_is_ours (&ip->dst_address) :
+		 (type == ICMP6_router_solicitation ?
+		    !rs_group_is_ours (&ip->dst_address) :
+		    type != ICMP6_neighbor_solicitation ||
+		      !is_solicited_node (&ip->dst_address)) :
 		 !ip6_address_is_link_local_unicast (&ip->dst_address))
 	error = BNG_SRG_L2TP_RS_ERROR_NOT_OURS;
       else if (session >= vec_len (sm->l2tp_ra_present) ||
@@ -1182,18 +1225,42 @@ VLIB_NODE_FN (bng_srg_l2tp_rs_node)
 	    {
 	      pt->l2tp_rs_gen[session] = gen;
 	      pt->l2tp_rs_second[session] = 0;
+	      pt->l2tp_link_second[session] = 0;
 	    }
-	  /* The limit before the checksum: a session that floods pays
-	   * for one validation a second, not for one a packet. */
-	  if (!rs_within_budget (pt->l2tp_rs_second, pt->l2tp_rs_count,
-				 session, BNG_SRG_L2TP_RS_PER_SECOND, now))
-	    error = BNG_SRG_L2TP_RS_ERROR_LIMITED;
-	  /* 6.1.1, the unspecified source with a Source Link-Layer
-	   * Address option included; an option on a valid one is not
-	   * read. */
-	  else if ((sllao = nd_message_valid (vm, b, ip)) < 0 ||
-		   !rs_source_valid (ip, sllao))
+	  if (type == ICMP6_router_solicitation)
+	    {
+	      /* The limit before the checksum: a session that floods
+	       * pays for one validation a second, not for one a packet. */
+	      if (!rs_within_budget (pt->l2tp_rs_second, pt->l2tp_rs_count,
+				     session, BNG_SRG_L2TP_RS_PER_SECOND, now))
+		error = BNG_SRG_L2TP_RS_ERROR_LIMITED;
+	      /* 6.1.1, the unspecified source with a Source Link-Layer
+	       * Address option included; an option on a valid one is not
+	       * read. */
+	      else if ((sllao = nd_message_valid (vm, b, ip)) < 0 ||
+		       !rs_source_valid (ip, sllao))
+		error = BNG_SRG_L2TP_RS_ERROR_INVALID;
+	    }
+	  else if (!rs_within_budget (pt->l2tp_link_second,
+				      pt->l2tp_link_count, session,
+				      BNG_SRG_L2TP_LINK_PER_SECOND, now))
+	    error = BNG_SRG_L2TP_RS_ERROR_LINK_LIMITED;
+	  /* rfc4861 7.1.1 for a Neighbor Solicitation: what every ND
+	   * message is held to, a target that is not multicast, and no
+	   * Source Link-Layer Address option from the unspecified
+	   * source (a DAD probe, which the decap lets through to a
+	   * multicast group alone). */
+	  else if (type == ICMP6_neighbor_solicitation ?
+		     ((sllao = nd_message_valid (vm, b, ip)) < 0 ||
+		      !rs_source_valid (ip, sllao) ||
+		      ip6_address_is_multicast (
+			&((icmp6_neighbor_solicitation_or_advertisement_header_t
+			     *) (ip + 1))
+			   ->target_address)) :
+		     !echo_request_valid (vm, b, ip))
 	    error = BNG_SRG_L2TP_RS_ERROR_INVALID;
+	  else
+	    error = BNG_SRG_L2TP_RS_ERROR_LINK_HANDED;
 	}
 
       if (PREDICT_FALSE ((node->flags & VLIB_NODE_FLAG_TRACE) &&
@@ -1203,8 +1270,12 @@ VLIB_NODE_FN (bng_srg_l2tp_rs_node)
 	  t->session_index = session;
 	  t->error = error;
 	}
-      if (error == BNG_SRG_L2TP_RS_ERROR_HANDED)
-	handed[n_handed++] = from[i];
+      if (error == BNG_SRG_L2TP_RS_ERROR_HANDED ||
+	  error == BNG_SRG_L2TP_RS_ERROR_LINK_HANDED)
+	{
+	  handed_link[n_handed] = error == BNG_SRG_L2TP_RS_ERROR_LINK_HANDED;
+	  handed[n_handed++] = from[i];
+	}
       else
 	{
 	  /* Counted once, by error-drop. */
@@ -1222,9 +1293,16 @@ VLIB_NODE_FN (bng_srg_l2tp_rs_node)
        * here. */
       n_enq = vlib_buffer_enqueue_to_single_thread (vm, node, sm->rs_fq_index,
 						    handed, 0, n_handed);
-      if (n_enq)
+      /* The queue takes the first of them in order. */
+      for (u32 i = 0; i < n_enq; i++)
+	n_link += handed_link[i];
+      if (n_enq - n_link)
 	vlib_node_increment_counter (vm, node->node_index,
-				     BNG_SRG_L2TP_RS_ERROR_HANDED, n_enq);
+				     BNG_SRG_L2TP_RS_ERROR_HANDED,
+				     n_enq - n_link);
+      if (n_link)
+	vlib_node_increment_counter (vm, node->node_index,
+				     BNG_SRG_L2TP_RS_ERROR_LINK_HANDED, n_link);
       if (n_enq < n_handed)
 	vlib_node_increment_counter (vm, node->node_index,
 				     BNG_SRG_L2TP_RS_ERROR_CONGESTED,
@@ -1273,6 +1351,8 @@ bng_srg_l2tp_rs_set (u32 session_index, u8 present)
 	{
 	  vec_validate_init_empty (pt->l2tp_rs_count, last, 0);
 	  vec_validate_init_empty (pt->l2tp_rs_second, last, 0);
+	  vec_validate_init_empty (pt->l2tp_link_count, last, 0);
+	  vec_validate_init_empty (pt->l2tp_link_second, last, 0);
 	  vec_validate_init_empty (pt->l2tp_rs_gen, last, 0);
 	}
       vlib_worker_thread_barrier_release (vm);

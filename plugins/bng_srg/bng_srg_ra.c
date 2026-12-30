@@ -1194,6 +1194,127 @@ bng_srg_ra_l2tp_solicited (u32 session_index, const ip6_address_t *dst)
   ra_solicited_multicast (ra, vlib_time_now (sm->vlib_main));
 }
 
+/*
+ * What the router of an L2TP link answers beside its Router
+ * Solicitation (osvbng #1044): an Echo Request to the link's
+ * link-local and a Neighbor Solicitation for it. A session bng_l2tp
+ * terminates has no interface, so that address is no address of this
+ * node's and nothing of VPP's answers for it; the link's router is this
+ * RA state, and its address the group's link-local its RAs are sent
+ * from. The answer is written over the request and goes back into the
+ * session it came out of, so it needs no route to the peer and two
+ * peers with one link-local never meet.
+ *
+ * An Echo Reply (rfc4443 4.2): the request's data unchanged, from the
+ * address the request was sent to ("The source address of an Echo
+ * Reply sent in response to a unicast Echo Request message MUST be the
+ * same as the destination address of that Echo Request message"), to
+ * the request's source, which may be any address of the peer's.
+ *
+ * A Neighbor Advertisement (rfc4861 7.2.4): the target the solicited
+ * one, R set as a router's, O set, S set and the destination the
+ * solicitation's source, or S clear and all-nodes for a solicitation
+ * from the unspecified address; hop limit 255; no Target Link-Layer
+ * Address option, a PPP link having no link-layer address (4.6.1, as
+ * for a PPPoE link, ADR 0041 amendment point 3).
+ *
+ * A backup member answers neither, as it answers no solicitation
+ * (TR-459 R-108). Main thread, at the worker's intake limit.
+ */
+int
+bng_srg_ra_l2tp_answer (vlib_main_t *vm, u32 session_index, u32 bi)
+{
+  static const ip6_address_t all_nodes = {
+    .as_u8 = { 0xff, 0x02, [15] = 0x01 },
+  };
+  bng_srg_main_t *sm = &bng_srg_main;
+  bng_srg_ra_t *ra = ra_l2tp_get (session_index);
+  vlib_buffer_t *b = vlib_get_buffer (vm, bi);
+  ip6_header_t *ip = vlib_buffer_get_current (b);
+  icmp46_header_t *icmp = (icmp46_header_t *) (ip + 1);
+  const ip6_address_t *ll;
+  vlib_frame_t *f;
+  u32 *to_next;
+  int bogus = 0;
+  u8 *p;
+
+  if (!ra || sm->l2tp_cp_encap_node_idx == ~0)
+    {
+      sm->rs_dropped_no_link_ra++;
+      return 0;
+    }
+  if (!ra_may_send (ra))
+    {
+      ra->rs_dropped_backup++;
+      return 0;
+    }
+  ll = &pool_elt_at_index (sm->srgs, ra->srg_index)->ll6;
+  if (icmp->type == ICMP6_echo_request)
+    {
+      if (!ip6_address_is_equal (&ip->dst_address, ll))
+	{
+	  sm->rs_dropped_not_ours++;
+	  return 0;
+	}
+      ip->dst_address = ip->src_address;
+      ip->src_address = *ll;
+      ip->hop_limit = ra->hop_limit ? ra->hop_limit : 64;
+      icmp->type = ICMP6_echo_reply;
+      b->current_length =
+	sizeof (*ip) + clib_net_to_host_u16 (ip->payload_length);
+    }
+  else
+    {
+      icmp6_neighbor_solicitation_or_advertisement_header_t *na =
+	(void *) icmp;
+      u32 flags = ICMP6_NEIGHBOR_ADVERTISEMENT_FLAG_ROUTER |
+		  ICMP6_NEIGHBOR_ADVERTISEMENT_FLAG_OVERRIDE;
+      if (!ip6_address_is_equal (&na->target_address, ll))
+	{
+	  sm->rs_dropped_not_ours++;
+	  return 0;
+	}
+      if (ip6_address_is_unspecified (&ip->src_address))
+	ip->dst_address = all_nodes;
+      else
+	{
+	  flags |= ICMP6_NEIGHBOR_ADVERTISEMENT_FLAG_SOLICITED;
+	  ip->dst_address = ip->src_address;
+	}
+      ip->src_address = *ll;
+      ip->hop_limit = 255;
+      ip->payload_length = clib_host_to_net_u16 (sizeof (*na));
+      na->icmp.type = ICMP6_neighbor_advertisement;
+      na->icmp.code = 0;
+      na->advertisement_flags = clib_host_to_net_u32 (flags);
+      b->current_length = sizeof (*ip) + sizeof (*na);
+    }
+  icmp->checksum = 0;
+  icmp->checksum = ip6_tcp_udp_icmp_compute_checksum (vm, b, ip, &bogus);
+
+  /* The frame bng-l2tp-cp-encap takes, as an RA's (ra_send_l2tp): the
+   * PPP protocol before the packet, the session in the punt slots,
+   * where the decap put it. RX is local0, never the port the request's
+   * tunnel arrived on: the answer is this node's own. */
+  vlib_buffer_advance (b, -2);
+  p = vlib_buffer_get_current (b);
+  p[0] = BNG_PPP_PROTO_IP6 >> 8;
+  p[1] = BNG_PPP_PROTO_IP6 & 0xff;
+  b->flags &=
+    ~(VNET_BUFFER_F_L4_CHECKSUM_COMPUTED | VNET_BUFFER_F_L4_CHECKSUM_CORRECT);
+  vnet_buffer (b)->sw_if_index[VLIB_RX] = 0;
+  vnet_buffer (b)->sw_if_index[VLIB_TX] = ~0;
+  vnet_buffer_punt_kind (b) = BNG_PUNT_KIND_L2TP_SESSION;
+  vnet_buffer_punt_handle (b) = session_index;
+
+  f = vlib_get_frame_to_node (vm, sm->l2tp_cp_encap_node_idx);
+  to_next = vlib_frame_vector_args (f);
+  to_next[0] = bi;
+  f->n_vectors = 1;
+  vlib_put_frame_to_node (vm, sm->l2tp_cp_encap_node_idx, f);
+  return 1;
+}
+
 /* The RA states a group's change touches: the links of the group and
  * the circuit RAs of its circuits (ADR 0041 amendment point 1: both
  * live in one pool). */
