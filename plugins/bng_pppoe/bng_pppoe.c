@@ -19,6 +19,8 @@
 #include <vnet/fib/fib_table.h>
 #include <vnet/dpo/dpo.h>
 #include <vnet/ip/ip_types.h>
+#include <vnet/ip/ip6_link.h>
+#include <vnet/ip/ip6_ll_table.h>
 #include <vlib/threads.h>
 
 #include <bng_pppoe/bng_pppoe.h>
@@ -219,9 +221,74 @@ route6 (bng_pppoe_session_t *sess, u32 session_index, const ip6_address_t *a,
     fib_table_entry_special_remove (sess->decap_fib_index6, &pfx, pm->fib_src);
 }
 
+/*
+ * The route to the peer's link-local, in the circuit's own link-local
+ * table, to the session's DPO (osvbng #1043; bng_ipoe's ll_route is the
+ * same for an IPoE client). VPP answers an Echo Request from the peer's
+ * link-local to ours by looking the reply's destination up in the
+ * receiving interface's link-local table, where fe80::/10 is a glean,
+ * and a glean solicits a neighbour no PPP link has: the reply never
+ * left, and a CPE whose WAN holds a link-local alone, the usual PPPoE
+ * client with a delegated prefix, saw its default router down. With
+ * this entry the reply leaves through bng-pppoe-encap6 inside the
+ * session. Nothing else reads it: the upstream filter's lookups are in
+ * the session's routed table.
+ *
+ * The circuit has a link-local table once an address is on it; one
+ * that has none gets no entry. The table is locked while the entry is
+ * in it, since VPP gives the table back when its own last entry goes.
+ * The first session of a circuit to name a link-local holds its route;
+ * a second that names the same one gets none. Main thread only.
+ */
+typedef struct
+{
+  u32 fib_index;
+  fib_prefix_t pfx;
+} ll_key_t;
+
+static void
+ll_route (bng_pppoe_session_t *sess, u32 session_index, int is_add)
+{
+  bng_pppoe_main_t *pm = &bng_pppoe_main;
+  ll_key_t key;
+
+  clib_memset (&key, 0, sizeof (key));
+  key.pfx.fp_proto = FIB_PROTOCOL_IP6;
+  key.pfx.fp_len = 128;
+  key.pfx.fp_addr.ip6 = sess->client_ll;
+  if (is_add)
+    {
+      dpo_id_t dpo = DPO_INVALID;
+
+      sess->ll_fib_index = ~0;
+      if (!ip6_address_is_link_local_unicast (&sess->client_ll) ||
+	  !ip6_link_is_enabled (sess->encap_sw_if_index))
+	return;
+      key.fib_index = ip6_ll_fib_get (sess->encap_sw_if_index);
+      if (key.fib_index == ~0 || hash_get_mem (pm->ll_owner, &key))
+	return;
+      fib_table_lock (key.fib_index, FIB_PROTOCOL_IP6, pm->fib_src);
+      dpo_set (&dpo, pm->dpo_type, DPO_PROTO_IP6, session_index);
+      fib_table_entry_special_dpo_add (key.fib_index, &key.pfx, pm->fib_src,
+				       FIB_ENTRY_FLAG_NONE, &dpo);
+      dpo_reset (&dpo);
+      hash_set_mem_alloc (&pm->ll_owner, &key, session_index);
+      sess->ll_fib_index = key.fib_index;
+      return;
+    }
+  if (sess->ll_fib_index == ~0)
+    return;
+  key.fib_index = sess->ll_fib_index;
+  fib_table_entry_special_remove (key.fib_index, &key.pfx, pm->fib_src);
+  hash_unset_mem_free (&pm->ll_owner, &key);
+  fib_table_unlock (key.fib_index, FIB_PROTOCOL_IP6, pm->fib_src);
+  sess->ll_fib_index = ~0;
+}
+
 static void
 routes6 (bng_pppoe_session_t *sess, u32 session_index, int is_add)
 {
+  ll_route (sess, session_index, is_add);
   if (sess->slaac_prefix)
     {
       ip6_address_t a;
@@ -526,6 +593,7 @@ session_change (u32 index, const bng_pppoe_session_t *want,
   same.policer[0] = gone[0];
   same.policer[1] = gone[1];
   same.scheduler = sess->scheduler;
+  same.ll_fib_index = sess->ll_fib_index;
   same.flags = (same.flags & ~BNG_PPPOE_F_SCHED) | (sess->flags & BNG_PPPOE_F_SCHED);
   if (memcmp (sess, &same, sizeof (same)))
     {
@@ -666,6 +734,7 @@ bng_pppoe_session_add (bng_pppoe_session_args_t *a, u32 *session_index)
     prefix_truncate (&want.delegated_prefix, want.delegated_len);
   want.client_ip6 = a->client_ip6;
   want.client_ll = a->client_ll;
+  want.ll_fib_index = ~0;
   want.encap_sw_if_index = a->encap_sw_if_index;
   /*
    * The rewrite carries the tags, so the frame leaves on the port, not
@@ -1359,6 +1428,7 @@ bng_pppoe_init (vlib_main_t *vm)
   pm->fib_src = fib_source_allocate ("bng-pppoe", FIB_SOURCE_PRIORITY_HI,
 				     FIB_SOURCE_BH_SIMPLE);
   pm->framed_owner = hash_create_mem (0, sizeof (framed_key_t), sizeof (uword));
+  pm->ll_owner = hash_create_mem (0, sizeof (ll_key_t), sizeof (uword));
   pm->group_by_name = hash_create_string (0, sizeof (uword));
   pm->intf_output_node_idx =
     vlib_get_node_by_name (vm, (u8 *) "interface-output")->index;
