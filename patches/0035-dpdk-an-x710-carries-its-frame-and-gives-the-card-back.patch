@@ -1,0 +1,107 @@
+Problem: a port on an X710 dropped every full-size packet behind two tags (osvbng #712). VPP sizes a device as its frame less what the PMD adds to an MTU. A frame of VPP's is the packet, the Ethernet header and two tags, 1522 octets at an MTU of 1500, with no CRC; the i40e PMD adds the header, two tags and the CRC, 26. So the card was given an MTU of 1496 and a largest frame of 1522 with the CRC, 4 short of the 1526 the port must carry: `rx_oversize_errors` counted every one of them, 265,912 in a run of ten PPPoE subscribers, and nothing of VPP's did. And the card kept that limit after the port went back to its kernel driver, which warns of it and leaves it (i40e 6.12, "MFS for port 0 (1522) has been set below the default (9728)"): at an MTU of 9000 there it then discarded everything longer than 1522.
+Fix: a driver may say its overhead counts the CRC, which is then taken out of it, and net_i40e does: the card is given 1500 and takes 1526. A driver may say its device is stopped when VPP ends, and net_i40e does; a DPDK patch has the PMD's stop put back the largest frame the card takes. A VPP that is killed cannot, and the port's next start and stop put it right.
+Upstream: both are worth proposing, the first to FD.io and the second to dpdk.org against net/i40e. ice and iavf define the same overhead and were not measured: no card of theirs is in the lab.
+Upstream-Status: pending
+
+diff --git a/build/external/patches/dpdk_26.03/0003-net-i40e-a-stopped-port-has-the-cards-largest-frame.patch b/build/external/patches/dpdk_26.03/0003-net-i40e-a-stopped-port-has-the-cards-largest-frame.patch
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/build/external/patches/dpdk_26.03/0003-net-i40e-a-stopped-port-has-the-cards-largest-frame.patch
+@@ -0,0 +1,24 @@
++net/i40e: a stopped port has the card's largest frame
++
++A port start tells the card its largest frame, the MTU and the driver's
++overhead. The card keeps it when the driver is gone: bound to the kernel's
++i40e again it discards every longer frame as oversize, whatever MTU that
++driver is given, and i40e 6.12 only warns of what it found.
++
++Put back the largest frame the card takes when the port is stopped.
++
++---
++--- a/drivers/net/intel/i40e/i40e_ethdev.c
+++++ b/drivers/net/intel/i40e/i40e_ethdev.c
++@@ -2646,6 +2646,11 @@
++ 	/* Set link down */
++ 	i40e_dev_set_link_down(dev);
++ 
+++	/* A start set the largest frame from the MTU, and the card keeps it
+++	 * after the driver is gone: put back the largest it takes.
+++	 */
+++	i40e_aq_set_mac_config(hw, I40E_FRAME_SIZE_MAX, TRUE, false, 0, NULL);
+++
++ 	if (!rte_intr_allow_others(intr_handle))
++ 		/* resume to the default handler */
++ 		rte_intr_callback_register(intr_handle,
+--- a/src/plugins/dpdk/device/common.c
++++ b/src/plugins/dpdk/device/common.c
+@@ -664,6 +664,25 @@
+ 
+ VLIB_MAIN_LOOP_EXIT_FUNCTION (dpdk_double_vlan_exit);
+ 
++/* An X710 keeps the largest frame a start gave it when it goes back to
++ * its kernel driver, which then discards every longer frame as
++ * oversize whatever MTU it is given. The PMD's stop puts the card's own
++ * limit back, so a VPP that ends stops such a device. One that is
++ * killed cannot, and the port's next start and stop here put it right. */
++static clib_error_t *
++dpdk_stop_at_exit (vlib_main_t *vm)
++{
++  dpdk_device_t *xd;
++
++  vec_foreach (xd, dpdk_main.devices)
++    if (xd->driver && xd->driver->stop_at_exit &&
++	!(xd->flags & DPDK_DEVICE_FLAG_PMD_INIT_FAIL))
++      rte_eth_dev_stop (xd->port_id);
++  return 0;
++}
++
++VLIB_MAIN_LOOP_EXIT_FUNCTION (dpdk_stop_at_exit);
++
+ static void
+ dpdk_device_spread (dpdk_device_t *xd)
+ {
+--- a/src/plugins/dpdk/device/dpdk.h
++++ b/src/plugins/dpdk/device/dpdk.h
+@@ -157,6 +157,14 @@
+    * max_rx_pktlen less max_mtu does not say it (a max_mtu the device
+    * was given rather than one derived from the frame). 0 is unknown. */
+   u8 frame_overhead;
++  /* The PMD counts the CRC in what it adds to an MTU. A frame of VPP's
++   * has none, so the CRC is taken out of the overhead: left in, the
++   * device is given an MTU 4 short of the frame and has no room for a
++   * second tag. */
++  u8 frame_overhead_has_crc;
++  /* The device keeps what a start gave it when it goes back to its
++   * kernel driver, so a VPP that ends stops it (dpdk_stop_at_exit). */
++  u8 stop_at_exit;
+ } dpdk_driver_t;
+ 
+ /* dpdk_driver_t.l2_spread: a hash over the Ethernet header as one more
+--- a/src/plugins/dpdk/device/driver.c
++++ b/src/plugins/dpdk/device/driver.c
+@@ -41,6 +41,13 @@
+   {
+     .drivers = DPDK_DRIVERS ({ "net_i40e", "Intel X710/XL710 Family" }),
+     .enable_rxq_int = 1,
++    /* I40E_ETH_OVERHEAD is the header, two tags and the CRC, and the
++     * card is told the MTU plus that as its largest frame, CRC and
++     * all. */
++    .frame_overhead_has_crc = 1,
++    /* The card's largest frame outlives the PMD: i40e 6.12 warns of it
++     * and leaves it. */
++    .stop_at_exit = 1,
+     .l2_spread = DPDK_L2_SPREAD_RSS_ETH,
+     .l2tp_spread = DPDK_L2TP_SPREAD_RAW,
+     .hashes_mpls = 1,
+--- a/src/plugins/dpdk/device/init.c
++++ b/src/plugins/dpdk/device/init.c
+@@ -656,6 +656,8 @@
+        * buffer. */
+       else if (dr && dr->frame_overhead)
+ 	xd->driver_frame_overhead = dr->frame_overhead;
++      if (dr && dr->frame_overhead_has_crc)
++	xd->driver_frame_overhead -= RTE_ETHER_CRC_LEN;
+       dpdk_log_debug ("[%u] min_mtu: %u, max_mtu: %u, min_rx_bufsize: %u, "
+ 		      "max_rx_pktlen: %u, max_lro_pkt_size: %u",
+ 		      xd->port_id, di.min_mtu, di.max_mtu, di.min_rx_bufsize, di.max_rx_pktlen,
