@@ -460,6 +460,12 @@ typedef struct
    * circuit in several groups is TR-459 4.4.8 (osvbng ADR 0065). */
   u32 **if_to_srgs;
   mhash_t hw_mac_refcount;
+  /* The virtual MACs a port's device would not take as a hardware
+   * filter entry, which the port accepts in software instead
+   * (vmac_ref): the same key as hw_mac_refcount, and per hw_if_index
+   * how many, the port being promiscuous while it holds one. */
+  mhash_t hw_mac_soft;
+  u32 *hw_soft_macs;
   /* The backup gate (bng_srg_gate.c): per sw_if_index, the virtual
    * MACs no frame may leave that interface from, each six bytes in a
    * u64. Workers load an interface's vector per packet while the gate's

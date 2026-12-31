@@ -156,15 +156,33 @@ ethernet-input accepts frames to secondary addresses on L3
 interfaces, which is what makes subscriber traffic addressed to the
 gateway MAC land on the active member and nowhere else.
 
-A port can refuse the address. A DPDK port takes it as a hardware MAC
-filter entry and then skips the software DMAC check, so an Intel VF
-with its 16 filters used (one is the port's own) or a PMD with no
-filter operation (net_af_packet keeps one address) would drop what an
-active group must receive. From 1.4 the refusal is the caller's: an
-activation, or a change of an active group, adds the MAC everywhere it
-must go before anything else changes, releases what it took on the
-first refusal and fails with VNET_API_ERROR_UNSUPPORTED, the group as
-it was (osvbng ADR 0052 point 10).
+A device can refuse the address. A DPDK port takes it as a hardware
+MAC filter entry and then skips the software DMAC check, and an Intel
+VF with its 16 filters used (one is the port's own) or a PMD with no
+filter operation (net_af_packet keeps one address) has none to give.
+
+The device's filter is always tried first: it costs the workers
+nothing. Where the device has none, the port is made promiscuous and
+ethernet-input checks each unicast destination against the
+interface's primary and secondary addresses in software, so the port
+still takes only its own frames. That is what lets every port hold a
+group, which osvbng requires of every circuit (ADR 0149), on a kernel
+interface under DPDK and on a virtio port whose host gives it no MAC
+table. It costs that port the card's filtering and one compare a
+frame, so it is never chosen where the card can filter, and it is
+said: a notice in the log the first time a port goes that way, and
+`show bng srg ports` gives each port's virtual MACs with `device` or
+`software`. The port leaves promiscuous mode with its last such MAC.
+
+Where the device will not go promiscuous either (a VF its host does
+not trust), the refusal is the caller's, as from 1.4: an activation,
+or a change of an active group, adds the MAC everywhere it must go
+before anything else changes, releases what it took on the first
+refusal and fails with VNET_API_ERROR_UNSUPPORTED, the group as it
+was (osvbng ADR 0052 point 10, amended by ADR 0150). A cloud's
+network is outside this: it delivers a frame only to an address it
+assigned, whatever the guest's port accepts, so a group there rides a
+tunnel, whose inner frames the cloud does not read.
 
 The ND enable owns a circuit's IPv6 link: an access circuit is
 unnumbered, and VPP's unnumbered binding enables the ip6 feature arcs

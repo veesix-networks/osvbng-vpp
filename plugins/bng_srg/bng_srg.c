@@ -522,14 +522,87 @@ bng_srg_circuit_group_of_name (u32 sw_if_index, const u8 *name,
  * secondary list). Refcounted per (port, MAC) because circuits of one
  * group, and groups with one MAC, share ports.
  *
- * A port can refuse the add: a DPDK port takes the MAC as a hardware
+ * A device can refuse the add: a DPDK port takes the MAC as a hardware
  * filter entry (rte_eth_dev_mac_addr_add) and skips the software DMAC
- * check, so an Intel VF with its 16 filters used, or a PMD with no
- * filter operation, would leave an active group whose frames the NIC
- * drops (osvbng ADR 0052 point 10, DPP-20). The add then fails with
- * VNET_API_ERROR_UNSUPPORTED and the caller undoes what it added, so
- * a refused MAC is a refused activation, never a silent gap.
+ * check, and an Intel VF with its 16 filters used, or a PMD with no
+ * filter operation (net_af_packet, some virtio hosts), has none to
+ * give. The card's filter is always tried first, since it costs the
+ * workers nothing. Where the device has none, the port is made
+ * promiscuous and ethernet-input checks the destination against the
+ * interface's addresses in software (vmac_soft_add): every circuit is
+ * in a group (osvbng ADR 0149), so a port must be able to hold one.
+ * Where the device will not go promiscuous either, the add fails with
+ * VNET_API_ERROR_UNSUPPORTED and the caller undoes what it added, so a
+ * refused MAC is a refused activation, never an active group whose
+ * frames the NIC drops (osvbng ADR 0052 point 10 as amended by ADR
+ * 0150, DPP-20).
  */
+
+/*
+ * The virtual MAC accepted in software on a port whose device refused
+ * it as a filter entry. ACCEPT_ALL has the device deliver every frame
+ * and clears the interface's L3 status, which is what makes
+ * ethernet-input check each unicast destination against the primary
+ * and the secondary addresses (ethernet/node.c), so the port still
+ * takes only its own. It costs that port the card's filtering and one
+ * compare a frame, and it is said: a notice the first time, counted
+ * per port, shown by `show bng srg ports`. err is why the device
+ * refused, for the log.
+ */
+static int
+vmac_soft_add (bng_srg_main_t *sm, vnet_hw_interface_t *hw,
+	       const bng_srg_hw_mac_key_t *key, const mac_address_t *mac,
+	       clib_error_t *err)
+{
+  vnet_main_t *vnm = sm->vnet_main;
+
+  vec_validate_init_empty (sm->hw_soft_macs, hw->hw_if_index, 0);
+  if (sm->hw_soft_macs[hw->hw_if_index] == 0 &&
+      ethernet_set_flags (vnm, hw->hw_if_index,
+			  ETHERNET_INTERFACE_FLAG_ACCEPT_ALL) == ~0)
+    {
+      ethernet_set_flags (vnm, hw->hw_if_index,
+			  ETHERNET_INTERFACE_FLAG_DEFAULT_L3);
+      vlib_log_err (sm->log_class,
+		    "add vmac %U on %v refused: %U, and the device will not "
+		    "go promiscuous for a software filter",
+		    format_mac_address_t, mac, hw->name, format_clib_error,
+		    err);
+      return VNET_API_ERROR_UNSUPPORTED;
+    }
+  ethernet_interface_add_del_address (&ethernet_main, hw->hw_if_index,
+				      mac->bytes, 1);
+  if (sm->hw_soft_macs[hw->hw_if_index]++ == 0)
+    vlib_log_notice (sm->log_class,
+		     "%v has no hardware filter for vmac %U (%U): the port "
+		     "is promiscuous and filters in software",
+		     hw->name, format_mac_address_t, mac, format_clib_error,
+		     err);
+  uword one = 1;
+  mhash_set (&sm->hw_mac_soft, (void *) key, one, NULL);
+  return 0;
+}
+
+static void
+vmac_soft_del (bng_srg_main_t *sm, vnet_hw_interface_t *hw,
+	       const bng_srg_hw_mac_key_t *key, const mac_address_t *mac)
+{
+  vnet_main_t *vnm = sm->vnet_main;
+
+  ethernet_interface_add_del_address (&ethernet_main, hw->hw_if_index,
+				      mac->bytes, 0);
+  mhash_unset (&sm->hw_mac_soft, (void *) key, NULL);
+  if (--sm->hw_soft_macs[hw->hw_if_index] == 0)
+    {
+      ethernet_set_flags (vnm, hw->hw_if_index,
+			  ETHERNET_INTERFACE_FLAG_DEFAULT_L3);
+      vlib_log_notice (sm->log_class,
+		       "%v holds no vmac in software any more: the device "
+		       "filters again",
+		       hw->name);
+    }
+}
+
 static int
 vmac_ref (bng_srg_main_t *sm, u32 srg_index, const mac_address_t *mac,
 	  u32 sw_if_index, u8 is_add)
@@ -553,11 +626,10 @@ vmac_ref (bng_srg_main_t *sm, u32 srg_index, const mac_address_t *mac,
 	vnet_hw_interface_add_del_mac_address (vnm, hw->hw_if_index, mac->bytes, 1);
       if (err)
 	{
-	  vlib_log_err (sm->log_class, "add vmac %U on %v refused: %U",
-			format_mac_address_t, mac, hw->name, format_clib_error,
-			err);
+	  int rv = vmac_soft_add (sm, hw, &key, mac, err);
 	  clib_error_free (err);
-	  return VNET_API_ERROR_UNSUPPORTED;
+	  if (rv)
+	    return rv;
 	}
       uword one = 1;
       mhash_set (&sm->hw_mac_refcount, &key, one, NULL);
@@ -572,15 +644,20 @@ vmac_ref (bng_srg_main_t *sm, u32 srg_index, const mac_address_t *mac,
       (*refp)--;
       return 0;
     }
-  clib_error_t *err =
-    vnet_hw_interface_add_del_mac_address (vnm, hw->hw_if_index, mac->bytes, 0);
-  if (err)
+  if (mhash_get (&sm->hw_mac_soft, &key))
+    vmac_soft_del (sm, hw, &key, mac);
+  else
     {
-      vlib_log_err (sm->log_class, "remove vmac %U on %v: %U",
-		    format_mac_address_t, mac, hw->name, format_clib_error,
-		    err);
-      clib_error_free (err);
-      return 0;
+      clib_error_t *err = vnet_hw_interface_add_del_mac_address (
+	vnm, hw->hw_if_index, mac->bytes, 0);
+      if (err)
+	{
+	  vlib_log_err (sm->log_class, "remove vmac %U on %v: %U",
+			format_mac_address_t, mac, hw->name,
+			format_clib_error, err);
+	  clib_error_free (err);
+	  return 0;
+	}
     }
   mhash_unset (&sm->hw_mac_refcount, &key, NULL);
   sm->mac_removes[srg_index]++;
@@ -814,6 +891,39 @@ VLIB_CLI_COMMAND (show_bng_srg_command, static) = {
   .path = "show bng srg",
   .short_help = "show bng srg",
   .function = show_bng_srg_command_fn,
+};
+
+/* Where each port's virtual MACs are filtered: by the device, or in
+ * software where the device had no filter to give (vmac_soft_add).
+ * Main thread state only. */
+static clib_error_t *
+show_bng_srg_ports_command_fn (vlib_main_t *vm, unformat_input_t *input,
+			       vlib_cli_command_t *cmd)
+{
+  bng_srg_main_t *sm = &bng_srg_main;
+  vnet_main_t *vnm = sm->vnet_main;
+  bng_srg_hw_mac_key_t *key;
+  uword *refs;
+
+  vlib_cli_output (vm, "%-32s %-18s %-9s %s", "Port", "Virtual MAC",
+		   "Circuits", "Filter");
+  mhash_foreach (key, refs, &sm->hw_mac_refcount, ({
+		   vnet_hw_interface_t *hw =
+		     vnet_get_hw_interface (vnm, key->hw_if_index);
+		   vlib_cli_output (
+		     vm, "%-32v %-18U %-9u %s", hw->name, format_mac_address,
+		     key->mac, (u32) refs[0],
+		     mhash_get (&sm->hw_mac_soft, key) ? "software" :
+							 "device");
+		 }));
+  return 0;
+}
+
+VLIB_CLI_COMMAND (show_bng_srg_ports_command, static) = {
+  .path = "show bng srg ports",
+  .short_help = "show bng srg ports",
+  .function = show_bng_srg_ports_command_fn,
+  .is_mp_safe = 1,
 };
 
 static clib_error_t *
@@ -1217,6 +1327,8 @@ bng_srg_init (vlib_main_t *vm)
   sm->fib_source = fib_source_allocate ("bng-srg", FIB_SOURCE_PRIORITY_HI,
 					FIB_SOURCE_BH_SIMPLE);
   mhash_init (&sm->hw_mac_refcount, sizeof (uword),
+	      sizeof (bng_srg_hw_mac_key_t));
+  mhash_init (&sm->hw_mac_soft, sizeof (uword),
 	      sizeof (bng_srg_hw_mac_key_t));
   mhash_init (&sm->ra_link_by_key, sizeof (uword),
 	      sizeof (bng_srg_ra_link_key_t));
