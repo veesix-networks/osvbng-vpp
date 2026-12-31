@@ -1,30 +1,42 @@
-Problem: a DPDK port that was asked to accept every frame and whose device refused went on as if it had (osvbng #1072). dpdk_flag_change set the port's promiscuous flag and called rte_eth_promiscuous_enable without reading its answer, so a virtual function its host does not trust, or a PMD without the operation, was believed promiscuous and delivered nothing more than before. bng_srg now makes a port promiscuous to accept a resilience group's virtual MAC in software where the device has no filter entry for it, and must be told when that does not take, or the group goes active on a port that drops its frames.
-Fix: the device's answer is read. On a refusal the flag is cleared and the caller gets ~0, which ethernet_set_flags hands on. Nothing is logged here: the caller says what it could not do, and a refusal logged each time filled the dpdk log class's rate in a suite that asks for promiscuous mode in a loop, which hid the port restarts logged beside it.
+Problem: a DPDK port that was asked to accept every frame and whose device refused went on as if it had (osvbng #1072). dpdk_flag_change set the port's promiscuous flag and called rte_eth_promiscuous_enable without reading its answer, and only on a port that was up: a port that was down kept the flag and was made promiscuous at its start, where nobody reads the answer either. So a virtual function its host does not trust, or a PMD without the operation, was believed promiscuous and delivered nothing more than before. bng_srg now makes a port promiscuous to accept a resilience group's virtual MAC in software where the device has no filter entry for it, and must be told when that does not take, or the group goes active on a port that drops its frames.
+Fix: the device is asked at once, whether the port is up or down, and its answer is read. ethdev keeps the setting of a stopped port and replays it when the port starts, failing the start if the device then refuses, so the answer given while the port is down is the one that holds. On a refusal the flag is cleared and the caller gets ~0, which ethernet_set_flags hands on. Nothing is logged here: the caller says what it could not do, and a refusal logged each time filled the dpdk log class's rate in a suite that asks for promiscuous mode in a loop, which hid the port restarts logged beside it.
 Upstream: worth proposing to FD.io.
 Upstream-Status: pending
 
 --- a/src/plugins/dpdk/device/init.c
 +++ b/src/plugins/dpdk/device/init.c
-@@ -124,7 +124,21 @@
-   if (xd->flags & DPDK_DEVICE_FLAG_ADMIN_UP)
-     {
-       if (xd->flags & DPDK_DEVICE_FLAG_PROMISC)
--	rte_eth_promiscuous_enable (xd->port_id);
-+	{
-+	  /* A device that will not go promiscuous (a VF its host does not
-+	   * trust, a PMD without the operation) says so, and the caller
-+	   * is told: a port believed promiscuous that is not drops what
-+	   * it was asked to accept, in silence. Not logged here: the
-+	   * caller knows what it asked for, and a refusal a second is a
-+	   * log class's whole rate. */
-+	  int rv = rte_eth_promiscuous_enable (xd->port_id);
-+
-+	  if (rv < 0)
-+	    {
-+	      dpdk_device_flag_set (xd, DPDK_DEVICE_FLAG_PROMISC, 0);
-+	      return ~0;
-+	    }
-+	}
-       else
- 	rte_eth_promiscuous_disable (xd->port_id);
+@@ -121,13 +121,29 @@
+       return ~0;
      }
+ 
+-  if (xd->flags & DPDK_DEVICE_FLAG_ADMIN_UP)
++  if ((xd->flags & DPDK_DEVICE_FLAG_PROMISC) &&
++      !(xd->flags & DPDK_DEVICE_FLAG_PMD_INIT_FAIL))
+     {
+-      if (xd->flags & DPDK_DEVICE_FLAG_PROMISC)
+-	rte_eth_promiscuous_enable (xd->port_id);
+-      else
+-	rte_eth_promiscuous_disable (xd->port_id);
++      /* A device that will not go promiscuous (a VF its host does not
++       * trust, a PMD without the operation) says so, and the caller
++       * is told: a port believed promiscuous that is not drops what
++       * it was asked to accept, in silence. It is asked whether the
++       * port is up or not: ethdev keeps the answer of a stopped port
++       * and replays it when the port starts (eth_dev_config_restore),
++       * so a port that is down when it is asked cannot come up later
++       * as one that was never asked. Not logged here: the caller
++       * knows what it asked for, and a refusal a second is a log
++       * class's whole rate. */
++      int rv = rte_eth_promiscuous_enable (xd->port_id);
++
++      if (rv < 0)
++	{
++	  dpdk_device_flag_set (xd, DPDK_DEVICE_FLAG_PROMISC, 0);
++	  return ~0;
++	}
+     }
++  else if (xd->flags & DPDK_DEVICE_FLAG_ADMIN_UP)
++    rte_eth_promiscuous_disable (xd->port_id);
+ 
+   /* A port that joins an aggregate is given the aggregate's flags. */
+   dpdk_spread_update ();
