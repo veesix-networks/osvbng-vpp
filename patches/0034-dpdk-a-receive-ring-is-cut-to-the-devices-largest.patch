@@ -1,0 +1,24 @@
+Problem: a receive ring larger than a device takes left its port in error (osvbng #1065). `num-rx-desc 16384` on an X520, whose largest ring is 8192, failed every receive queue's setup (rte_eth_rx_queue_setup, -22), VPP could not bring the port up ("Interface in the error state"), and the user plane lost the port until the number was corrected and VPP restarted. A transmit ring past the device's limit is cut to it with a warning; a receive ring was passed on as it was.
+Fix: the receive ring is cut to the device's largest in the same place and with the same warning.
+Upstream: worth proposing to FD.io: the two rings are handled differently for no stated reason.
+Upstream-Status: pending
+
+--- a/src/plugins/dpdk/device/init.c
++++ b/src/plugins/dpdk/device/init.c
+@@ -673,6 +673,16 @@
+       else if (dr && dr->n_tx_desc)
+ 	xd->conf.n_tx_desc = dr->n_tx_desc;
+ 
++      /* A receive ring past what the device takes fails every queue's setup
++       * and leaves the port in error: it is cut as the transmit ring is. */
++      if (xd->conf.n_rx_desc > di.rx_desc_lim.nb_max)
++	{
++	  dpdk_log_warn ("[%u] Configured number of RX descriptors (%u) is "
++			 "bigger than maximum supported (%u)",
++			 port_id, xd->conf.n_rx_desc, di.rx_desc_lim.nb_max);
++	  xd->conf.n_rx_desc = di.rx_desc_lim.nb_max;
++	}
++
+       if (xd->conf.n_tx_desc > di.tx_desc_lim.nb_max)
+ 	{
+ 	  dpdk_log_warn ("[%u] Configured number of TX descriptors (%u) is "
