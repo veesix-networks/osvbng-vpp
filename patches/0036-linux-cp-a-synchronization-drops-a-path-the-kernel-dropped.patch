@@ -1,0 +1,135 @@
+Problem: a synchronization of linux-cp with the kernel left a path the kernel had dropped on a route VPP kept (osvbng #1034). A dump names every route without NLM_F_REPLACE, so its paths were added to the entry already in the FIB: the ones it held were found equal and left, new ones were added, and a next hop that left a multipath route while notifications were lost stayed. The dump had refreshed the entry, so the sweep did not take it either, and VPP went on sending part of the prefix's traffic to a next hop the kernel no longer had, until the route changed again.
+Fix: the first route a synchronization names for a prefix, in a table and from a source, is the whole entry, written in one step, so a path the dump does not name is gone and the prefix is never absent. The kernel can hold several routes for one prefix with different metrics, which are paths of one entry here; those that follow in the same dump are added, as before. What a synchronization has named is kept for its length and dropped at its end or when it stops early.
+Upstream: worth proposing to FD.io with 0032, which this completes.
+Upstream-Status: pending
+
+--- a/src/plugins/linux-cp/lcp_router.c
++++ b/src/plugins/linux-cp/lcp_router.c
+@@ -25,6 +25,7 @@
+ #include <netlink/route/link/vlan.h>
+ #include <netlink/route/link/vrf.h>
+ 
++#include <vppinfra/mhash.h>
+ #include <vnet/fib/fib_entry_src.h>
+ #include <vnet/fib/fib_path_list.h>
+ #include <vnet/fib/fib_table.h>
+@@ -59,6 +60,23 @@
+ static fib_source_t lcp_rt_fib_src;
+ static fib_source_t lcp_rt_fib_src_dynamic;
+ 
++/* A route a synchronization has named: its table, its source and its
++ * prefix, the label for MPLS. */
++typedef struct lcp_router_synced_key_t_
++{
++  ip46_address_t addr;
++  u32 fib_index;
++  u32 label;
++  u16 src;
++  u8 proto;
++  u8 len;
++} lcp_router_synced_key_t;
++
++/* The routes the synchronization in hand has named so far, and whether
++ * one is in hand. */
++static mhash_t lcp_router_synced;
++static u8 lcp_router_syncing;
++
+ #define LCP_ROUTER_DBG(...) vlib_log_debug (lcp_router_logger, __VA_ARGS__);
+ 
+ #define LCP_ROUTER_INFO(...) vlib_log_notice (lcp_router_logger, __VA_ARGS__);
+@@ -1581,6 +1599,43 @@
+   vec_free (paths);
+ }
+ 
++/*
++ * Whether this is the first time the synchronization in hand names a
++ * route. A dump names every route without NLM_F_REPLACE, and its paths
++ * added to an entry VPP kept leave a path the kernel dropped while
++ * notifications were lost: the entry was refreshed, so the sweep does
++ * not take it, and VPP forwards part of the prefix to a next hop the
++ * kernel no longer has (osvbng #1034). So the first route of a prefix in
++ * a dump is the whole entry, written in one step with no moment in which
++ * the prefix is absent. The kernel may hold more routes for one prefix,
++ * with other metrics, which are paths of the same entry here with their
++ * metric as the preference: those that follow in the dump are added.
++ */
++static int
++lcp_router_route_first_of_sync (u32 fib_index, const fib_prefix_t *pfx,
++				fib_source_t src)
++{
++  lcp_router_synced_key_t key;
++
++  if (!lcp_router_syncing)
++    return 0;
++
++  clib_memset (&key, 0, sizeof (key));
++  key.fib_index = fib_index;
++  key.src = src;
++  key.proto = pfx->fp_proto;
++  key.len = pfx->fp_len;
++  if (pfx->fp_proto == FIB_PROTOCOL_MPLS)
++    key.label = pfx->fp_label;
++  else
++    key.addr = pfx->fp_addr;
++
++  if (mhash_get (&lcp_router_synced, &key))
++    return 0;
++  mhash_set (&lcp_router_synced, &key, 1, 0);
++  return 1;
++}
++
+ static void
+ lcp_router_route_add (struct rtnl_route *rr, int is_replace)
+ {
+@@ -1670,6 +1725,8 @@
+ 	    }
+ 
+ 	  fib_src = lcp_router_proto_fib_source (rproto);
++	  if (lcp_router_route_first_of_sync (nlt->nlt_fib_index, &pfx, fib_src))
++	    is_replace = 1;
+ 
+ 	  if (pfx.fp_proto == FIB_PROTOCOL_MPLS)
+ 	    {
+@@ -1706,11 +1763,25 @@
+   vec_free (np.paths);
+ }
+ 
++/* The synchronization in hand is over, at its end or stopped before it. */
++static void
++lcp_router_route_sync_done (void)
++{
++  if (lcp_router_syncing)
++    mhash_free (&lcp_router_synced);
++  lcp_router_syncing = 0;
++}
++
+ static void
+ lcp_router_route_sync_begin (void)
+ {
+   lcp_router_table_t *nlt;
+ 
++  if (!lcp_router_syncing)
++    mhash_init (&lcp_router_synced, sizeof (uword),
++		sizeof (lcp_router_synced_key_t));
++  lcp_router_syncing = 1;
++
+   pool_foreach (nlt, lcp_router_table_pool)
+     {
+       fib_table_mark (nlt->nlt_fib_index, nlt->nlt_proto, lcp_rt_fib_src);
+@@ -1728,6 +1799,8 @@
+ {
+   lcp_router_table_t *nlt;
+ 
++  lcp_router_route_sync_done ();
++
+   pool_foreach (nlt, lcp_router_table_pool)
+     {
+       fib_table_sweep (nlt->nlt_fib_index, nlt->nlt_proto, lcp_rt_fib_src);
+@@ -1792,6 +1865,7 @@
+ lcp_router_sync_abort (void)
+ {
+   lcp_itf_pair_walk (lcp_router_pair_unmark, 0);
++  lcp_router_route_sync_done ();
+ 
+   LCP_ROUTER_INFO ("Synchronization stopped before its end");
+ }
