@@ -1,0 +1,177 @@
+Problem: a VRF deleted with an interface that held a subnet address left its IPv4 table in VPP for good (osvbng #1075). linux-cp locks a route's table for every route the kernel announces, the kernel's own included: an interface's connected, local and broadcast routes, for which nothing is mirrored but whose first is what makes the table here, with its multicast entries. The lock was given back on RTM_DELROUTE, and the kernel sends none for a device's connected and broadcast routes when the device is removed or taken down, only for its local one. So each interface removed with a /24 on it left two locks, and `show ip fib table` read `locks:[lcp-rt:1, ]` on a table nothing else held. The IPv6 table went, since the kernel announces all three of those. A route announced again, by a device coming back up or by a resynchronization, took a further lock each time.
+Fix: the kernel's own routes are recorded by table, device and prefix. One locks its table when it is first announced and not again, and the lock is given back when the route is deleted or when its device is, whichever the kernel says first. Taking no lock for them at all was tried and is wrong: the default table is then never made here and OSPF's multicast never reaches the kernel.
+Upstream: worth proposing to FD.io.
+Upstream-Status: pending
+
+--- a/src/plugins/linux-cp/lcp_router.c
++++ b/src/plugins/linux-cp/lcp_router.c
+@@ -75,6 +75,30 @@
+ /* The routes the synchronization in hand has named so far, and whether
+  * one is in hand. */
+ static mhash_t lcp_router_synced;
++
++/*
++ * The kernel's own routes that hold a lock on their table. Nothing is
++ * mirrored for them (VPP has an interface's connected, local and
++ * broadcast routes from its address), but the first one of a table is
++ * what makes the table here, with its multicast entries, so they lock
++ * it. The kernel announces their coming and not always their going: a
++ * device removed or taken down loses its connected and broadcast routes
++ * with no RTM_DELROUTE. Each is recorded by the device it leaves
++ * through, locks once however often it is announced, and is given back
++ * when it is deleted or when its device is.
++ */
++typedef struct lcp_router_kroute_key_t_
++{
++  u32 table_id;
++  u32 ifindex;
++  u8 proto;
++  u8 len;
++  u8 rtype;
++  u8 pad;
++  ip46_address_t addr;
++} lcp_router_kroute_key_t;
++
++static mhash_t lcp_router_kroutes;
+ static u8 lcp_router_syncing;
+ 
+ #define LCP_ROUTER_DBG(...) vlib_log_debug (lcp_router_logger, __VA_ARGS__);
+@@ -170,11 +194,16 @@
+   return -1;
+ }
+ 
++static void lcp_router_kroutes_link_del (u32 ifindex);
++
+ static void
+ lcp_router_link_del (struct rtnl_link *rl, void *ctx)
+ {
+   index_t lipi;
+ 
++  /* the kernel's own routes through the device went with it, unsaid */
++  lcp_router_kroutes_link_del (rtnl_link_get_ifindex (rl));
++
+   /* a VRF's table, or the record of a device asked about and found
+    * to be no VRF; either dies with the link */
+   hash_unset (lcp_router_vrf_table_db, rtnl_link_get_ifindex (rl));
+@@ -1453,6 +1482,79 @@
+   return (fef);
+ }
+ 
++static int
++lcp_router_route_skipped (uint8_t rproto, const fib_prefix_t *pfx)
++{
++  return (rproto == RTPROT_KERNEL ||
++	  (FIB_PROTOCOL_IP6 == pfx->fp_proto &&
++	   (ip6_address_is_multicast (&pfx->fp_addr.ip6) ||
++	    ip6_address_is_link_local_unicast (&pfx->fp_addr.ip6))));
++}
++
++static void
++lcp_router_kroute_mk_key (struct rtnl_route *rr, const fib_prefix_t *pfx,
++			  lcp_router_kroute_key_t *key)
++{
++  struct rtnl_nexthop *rnh = rtnl_route_nexthop_n (rr, 0);
++
++  clib_memset (key, 0, sizeof (*key));
++  key->table_id = rtnl_route_get_table (rr);
++  key->ifindex = rnh ? rtnl_route_nh_get_ifindex (rnh) : 0;
++  key->proto = pfx->fp_proto;
++  key->len = pfx->fp_len;
++  key->rtype = rtnl_route_get_type (rr);
++  key->addr = pfx->fp_addr;
++}
++
++/* 1 when the route is new to the record, and so keeps its lock */
++static int
++lcp_router_kroute_add (struct rtnl_route *rr, const fib_prefix_t *pfx)
++{
++  lcp_router_kroute_key_t key;
++
++  lcp_router_kroute_mk_key (rr, pfx, &key);
++  if (mhash_get (&lcp_router_kroutes, &key))
++    return (0);
++  mhash_set (&lcp_router_kroutes, &key, 1, 0);
++  return (1);
++}
++
++/* 1 when the route was in the record, and so gives a lock back */
++static int
++lcp_router_kroute_del (struct rtnl_route *rr, const fib_prefix_t *pfx)
++{
++  lcp_router_kroute_key_t key;
++
++  lcp_router_kroute_mk_key (rr, pfx, &key);
++  if (!mhash_get (&lcp_router_kroutes, &key))
++    return (0);
++  mhash_unset (&lcp_router_kroutes, &key, 0);
++  return (1);
++}
++
++static void
++lcp_router_kroutes_link_del (u32 ifindex)
++{
++  lcp_router_kroute_key_t *keys = 0, *key;
++  uword *v;
++
++  mhash_foreach (key, v, &lcp_router_kroutes, ({
++		   if (key->ifindex == ifindex)
++		     vec_add1 (keys, *key);
++		 }));
++  vec_foreach (key, keys)
++    {
++      lcp_router_table_t *nlt;
++
++      mhash_unset (&lcp_router_kroutes, key, 0);
++      nlt = lcp_router_table_find (lcp_router_table_k2f (key->table_id),
++				   key->proto);
++      if (nlt)
++	lcp_router_table_unlock (nlt);
++    }
++  vec_free (keys);
++}
++
+ static void
+ lcp_router_route_del (struct rtnl_route *rr)
+ {
+@@ -1475,6 +1577,15 @@
+   entry_flags = lcp_router_route_mk_entry_flags (rtype, table_id, rproto);
+   nlt = lcp_router_table_find (lcp_router_table_k2f (table_id), pfx.fp_proto);
+ 
++  if (lcp_router_route_skipped (rproto, &pfx))
++    {
++      /* nothing was mirrored; its lock goes back unless its device's
++       * deletion already gave it */
++      if (lcp_router_kroute_del (rr, &pfx) && nlt)
++	lcp_router_table_unlock (nlt);
++      return;
++    }
++
+   LCP_ROUTER_DBG ("route del: %d:%U %U", rtnl_route_get_table (rr),
+ 		  format_fib_prefix, &pfx, format_fib_entry_flags,
+ 		  entry_flags);
+@@ -1664,11 +1775,11 @@
+ 
+   nlt = lcp_router_table_add_or_lock (table_id, pfx.fp_proto);
+   /* Skip any kernel routes and IPv6 LL or multicast routes */
+-  if (rproto == RTPROT_KERNEL ||
+-      (FIB_PROTOCOL_IP6 == pfx.fp_proto &&
+-       (ip6_address_is_multicast (&pfx.fp_addr.ip6) ||
+-	ip6_address_is_link_local_unicast (&pfx.fp_addr.ip6))))
++  if (lcp_router_route_skipped (rproto, &pfx))
+     {
++      /* one lock a route, however often the kernel announces it */
++      if (!lcp_router_kroute_add (rr, &pfx))
++	lcp_router_table_unlock (nlt);
+       LCP_ROUTER_DBG ("route skip: %d:%U %U", rtnl_route_get_table (rr),
+ 		      format_fib_prefix, &pfx, format_fib_entry_flags,
+ 		      entry_flags);
+@@ -2006,6 +2117,9 @@
+ {
+   lcp_router_logger = vlib_log_register_class ("linux-cp", "router");
+ 
++  mhash_init (&lcp_router_kroutes, sizeof (uword),
++	      sizeof (lcp_router_kroute_key_t));
++
+   nl_register_vft (&lcp_router_vft);
+ 
+   lcp_itf_pair_vft_t lcp_router_interface_del_vft = {
